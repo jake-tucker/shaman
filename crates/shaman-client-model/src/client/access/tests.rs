@@ -1009,6 +1009,9 @@ fn a_landing_where_directories_may_not_be_browsed_says_to_choose_a_workspace() {
         ],
         PostureCeiling::Unrestricted,
     ));
+    crate::landing::finding::tests::list(&mut model, &studio(), Vec::new());
+    crate::landing::finding::tests::list_sessions(&mut model, &studio(), Vec::new());
+    assert!(model.next_landing_step().is_none());
     assert!(model.landing_stands_nowhere());
     assert!(model.why_browsing_not_allowed(&studio()).is_some());
     write(&mut model, "Begin there");

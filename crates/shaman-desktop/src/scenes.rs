@@ -94,7 +94,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("landing-opening", |w| {
         attached(w, Platform::current());
         listed(w);
-        w.resolution.begin_opening_place();
+        w.model.open_where_last_worked();
     }),
     // The Sidekick's Landing: reading "Sidekick" with its robot glyph and no Worktree reading.
     ("landing-sidekick", |w| {
@@ -3989,6 +3989,11 @@ fn attached(window: &mut Window, platform: Platform) {
     window.platform = platform;
     window.server = ServerStanding::Attached;
     fixtures::settled(window, AppearanceMode::System);
+    // Its Server has said it opens in its user's home.
+    let home = window.model.landing().source_directory();
+    window
+        .model
+        .adopt_landing(shaman_protocol::ResolvedWorkspace::directory(home));
 }
 
 /// Attached to its Server, laid out for `platform`, with this machine's Sessions listed and the first open, working in

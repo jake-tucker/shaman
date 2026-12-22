@@ -927,24 +927,8 @@ impl RunLoop {
                 }));
             }
             Transition::MoveLanding {
-                origin,
-                catalog_origins,
-            } => {
-                asks.push(runtime(RuntimeRequest::MoveLanding { catalog_origins }));
-                // None is begun on a Server that does not let its directories
-                // be read.
-                if let Some(request_id) = self
-                    .application
-                    .pending_workspace_resolution(WorkspaceResolutionSurface::Landing)
-                {
-                    asks.push(runtime(RuntimeRequest::ResolveWorkspace {
-                        origin,
-                        surface: WorkspaceResolutionSurface::Landing,
-                        request_id,
-                        request: self.application.current_workspace_request(),
-                    }));
-                }
-            }
+                catalog_origins, ..
+            } => asks.push(runtime(RuntimeRequest::MoveLanding { catalog_origins })),
             Transition::MoveLandingAndResolveWorkspace {
                 origin,
                 catalog_origins,
@@ -1183,6 +1167,7 @@ impl RunLoop {
     /// Carries out what the Application's surfaces have asked since the last
     /// turn of the loop, ahead of the frame.
     fn sync(&mut self) {
+        self.sync_asked_again();
         self.sync_move_picker();
         self.sync_title_proposal();
         self.sync_interactive_owners();
@@ -1194,6 +1179,18 @@ impl RunLoop {
         let searches = Ask::discovery(&mut self.application.state.model.discovery);
         if !searches.is_empty() {
             let _ = self.carry_out(searches);
+        }
+    }
+
+    /// Asks what the last event left to be asked beside its own transition,
+    /// where taking that event didn't.
+    fn sync_asked_again(&mut self) {
+        let mut asks = Vec::new();
+        for again in self.application.take_asked_again() {
+            self.asks_for(again, &mut asks);
+        }
+        if !asks.is_empty() {
+            let _ = self.carry_out(asks);
         }
     }
 

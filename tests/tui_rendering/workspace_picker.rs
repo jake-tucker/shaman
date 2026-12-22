@@ -932,7 +932,6 @@ fn a_left_press_on_a_row_is_refused_for_an_unreachable_remote_as_enter_is() {
         };
 
         let mut keyed = picking();
-        press(&mut keyed, KeyCode::Down);
         let entered = choose_unanswered(&mut keyed);
         let mut pointed = picking();
         let pressed = press_row(&mut pointed, frame, MouseButton::Left, "atlas");

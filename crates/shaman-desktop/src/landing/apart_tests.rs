@@ -19,7 +19,8 @@ use crate::{
     fixtures,
     run::{Ask, Desktop},
     testing::{
-        Opened, a11y_node, a11y_states, asked, hand, land, opened, running, server, text_of,
+        Opened, a11y_node, a11y_states, asked, asked_where_it_opens, hand, land, opened, running,
+        server, text_of,
     },
     window::Window,
 };
@@ -283,11 +284,7 @@ fn a_session_whose_remote_ends_gives_its_draft_to_a_landing_that_stays() {
 fn where_the_window_opens_is_not_lost_to_a_session_opened_first() {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
-    let opening = rt
-        .state
-        .resolution
-        .awaited_opening_place()
-        .expect("the window asked where it opens");
+    let opening = asked_where_it_opens(&rt);
     let session = SessionReference::new(Origin::Local, fixtures::session().id);
     rt.update(move |window, _| window.open_session(session));
     settle(&mut rt);
@@ -308,16 +305,17 @@ fn where_the_window_opens_is_not_lost_to_a_session_opened_first() {
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
         },
     );
-    assert!(rt.state.resolution.is_answered());
+    assert!(!rt.state.model.landing_is_being_found());
     rt.update(|window, _| window.new_session());
     settle(&mut rt);
     assert_eq!(rt.state.model.landing().workspace().path, root);
 }
 
 /// Beginning on a machine before the answer came lets it go, since it is this
-/// machine's alone; it is asked for again as the Landing comes back.
+/// machine's alone. Coming back is choosing this one, which finds where by the
+/// rule every machine chosen does.
 #[test]
-fn where_the_window_opens_is_asked_again_as_the_landing_comes_back_unanswered() {
+fn a_landing_moved_before_the_window_opened_anywhere_comes_back_by_the_rule() {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
     land(
@@ -333,13 +331,12 @@ fn where_the_window_opens_is_asked_again_as_the_landing_comes_back_unanswered() 
 
     rt.update(|window, _| window.move_landing(Origin::Local));
 
-    assert!(
-        asked(&mut replies).iter().any(|ask| matches!(
-            ask,
-            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
-        )),
-        "a landing never told where it opens asks still"
-    );
+    assert!(rt.state.model.landing_is_being_found());
+    assert!(!rt.state.model.landing().is_opening());
+    assert!(!asked(&mut replies).iter().any(|ask| matches!(
+        ask,
+        Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
+    )));
 }
 
 /// A Workspace chosen and still being read is where the Landing will stand

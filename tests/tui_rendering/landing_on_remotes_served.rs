@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use shaman::{
-    protocol::{Origin, PROTOCOL_FLOOR, RemoteStatus},
+    protocol::{
+        LandingChoice, LandingMachine, LandingWorkspace, Origin, PROTOCOL_FLOOR, RemoteStatus,
+        Workspace,
+    },
     server::{PairingProtocol, ServerTimings},
     tui::{Application, HeadlessRun, TerminalFacts},
 };
@@ -41,6 +44,26 @@ async fn on_the_landing(paired: &PairedServers) -> Reader {
         .confirm_landing_agent_selection(opus())
         .await
         .expect("choose the agent");
+    // Where the remote comes to be begun on.
+    let remotes = client.list_remotes().await.expect("list the remotes");
+    let [remote] = remotes.as_slice() else {
+        panic!("one remote is paired with: {remotes:?}");
+    };
+    let there = Workspace::directory(
+        shaman::paths::canonical(paired.serving.workspace()).expect("read the workspace"),
+    );
+    client
+        .remember_landing_choice(&LandingChoice::Workspace(LandingWorkspace {
+            machine: LandingMachine::Remote {
+                fingerprint: remote.fingerprint.clone(),
+            },
+            workspace_id: there.id,
+            path: there.path,
+        }))
+        .await
+        .expect("remember a workspace of the remote's");
+    // One attached as it is chosen is told nothing of it.
+    let client = paired.peer.client().await;
     let application = Application::new(paired.peer.workspace(), TerminalFacts::default());
     let mut reader = Reader(HeadlessRun::new(application, client));
     reader.sees(&["Onboarding"]).await;
@@ -82,7 +105,7 @@ async fn comes_to(reader: &mut Reader, what: &str, holds: impl Fn(&ClientModel) 
 /// Whether the Remote has said where the Landing stands on it.
 fn stands_there(model: &ClientModel) -> bool {
     on_the_remote(model)
-        && model.landing().remembers(model.landing_origin())
+        && !model.landing_is_being_found()
         && model.landing().source_directory().is_absolute()
 }
 

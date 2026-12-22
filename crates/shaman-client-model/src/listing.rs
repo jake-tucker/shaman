@@ -13,7 +13,7 @@ use shaman_protocol::{
     SessionStandingInputs, SessionSummary, SessionTimestamp, StandingReading, Workspace,
 };
 
-use crate::{events::ManagedEvent, remotes};
+use crate::{events::ManagedEvent, landing::is_nowhere, remotes};
 
 mod scope;
 
@@ -204,6 +204,9 @@ struct OriginListing {
     /// working.
     working_overrides: HashMap<SessionId, bool>,
     loading: bool,
+    /// Whether its Server has answered for what this holds, by a listing or a
+    /// refusal of one.
+    answered: bool,
     /// Why this Origin's last listing failed, until one starts or lands.
     error: Option<String>,
 }
@@ -390,6 +393,7 @@ impl SessionListing {
         let listing = self.origin_mut(request.origin().clone());
         listing.sessions.clear();
         listing.loading = true;
+        listing.answered = false;
         listing.error = None;
         request
     }
@@ -475,6 +479,7 @@ impl SessionListing {
         origin.sessions = ListedSession::stamp_all(request.origin(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
+        origin.answered = true;
         origin.error = None;
         origin.pending_request = None;
         true
@@ -495,6 +500,7 @@ impl SessionListing {
         origin.sessions = ListedSession::stamp_all(request.origin(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
+        origin.answered = true;
         origin.error = None;
         origin.pending_request = None;
         true
@@ -539,6 +545,7 @@ impl SessionListing {
             return false;
         };
         origin.loading = false;
+        origin.answered = true;
         origin.error = Some(error);
         origin.pending_request = None;
         true
@@ -554,6 +561,7 @@ impl SessionListing {
             origin.sessions.clear();
             origin.working_overrides.clear();
             origin.loading = false;
+            origin.answered = false;
             origin.error = None;
             origin.pending_request = None;
         }
@@ -1035,10 +1043,28 @@ impl SessionListing {
     pub fn workspaces(&self, origin: &Origin) -> Vec<Workspace> {
         let mut workspaces = self.listed_workspaces(origin);
         let (current_origin, current) = &self.current_workspace;
-        if current_origin == origin && !workspaces.iter().any(|known| known.id == current.id) {
+        if current_origin == origin
+            && !is_nowhere(current)
+            && !workspaces.iter().any(|known| known.id == current.id)
+        {
             workspaces.push(current.clone());
         }
         workspaces
+    }
+
+    /// Whether `origin`'s Server has answered for what this holds of it and is
+    /// asked for nothing newer.
+    pub(crate) fn is_answered(&self, origin: &Origin) -> bool {
+        self.origins
+            .get(origin)
+            .is_some_and(|listing| listing.answered && listing.pending_request.is_none())
+    }
+
+    /// Whether `origin`'s Server is being asked for its Sessions.
+    pub(crate) fn is_asked(&self, origin: &Origin) -> bool {
+        self.origins
+            .get(origin)
+            .is_some_and(|listing| listing.pending_request.is_some())
     }
 
     /// The Workspaces the Sessions this listing holds for `origin` are rooted

@@ -1017,6 +1017,7 @@ fn local_work_is_untouched_while_a_remote_is_unreachable() {
         .expect("list the paired remotes");
     crate::tui_rendering::support::key(&mut application, KeyCode::Up);
     crate::tui_rendering::support::key(&mut application, KeyCode::Enter);
+    crate::tui_rendering::support::landing_is_resolved(&mut application, &std::env::temp_dir());
 
     type_terminal_text(&mut application, "local work begins");
     let begun = application
@@ -1071,7 +1072,7 @@ fn the_landing_stays_on_a_remote_that_merely_stops_answering() {
 
     let landing = rendered_application_rows(&application).join("\n");
     assert!(
-        landing.contains("On studio · ."),
+        landing.contains("On studio"),
         "a remote that becomes unreachable does not move the landing: {landing}"
     );
 }
@@ -1582,6 +1583,8 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
     let target = shaman::protocol::SessionReference::new(studio(), row.id());
     crate::tui_rendering::support::reveal_sidebar_listing(&mut application, &studio(), vec![row]);
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
+    // What it was asked before then is lost with it.
+    application.take_asked_again();
 
     // Open the unheld Session from the Sidebar while studio is Unreachable.
     crate::tui_rendering::support::key(&mut application, KeyCode::Down);
@@ -1638,11 +1641,7 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
     assert!(
         matches!(
             asked.as_slice(),
-            [
-                ApplicationTransition::AttachSession(reattached),
-                // Beneath it, the Landing had yet to hear where it stands there.
-                ApplicationTransition::ResolveWorkspace { origin, .. },
-            ] if *reattached == target && *origin == studio()
+            [ApplicationTransition::AttachSession(reattached)] if *reattached == target
         ),
         "recovering studio reattaches the waiting Session automatically: {asked:?}"
     );

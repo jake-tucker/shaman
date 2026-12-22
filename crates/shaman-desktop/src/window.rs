@@ -367,10 +367,11 @@ impl Window {
         services: Services,
         paths: &dyn Paths,
     ) -> Window {
-        // Where the window stands until its Server says where it opens (`Window::resolve_landing`), and where it falls
+        // Where the window stands until its Server says where it opens (`Window::find_where_the_landing_stands`), and where it falls
         // back on then: its user's home, as a window opened from the OS has no other place of its own.
         let home = paths.home().unwrap_or_default();
         let mut model = Box::new(ClientModel::new(Workspace::directory(home)));
+        model.open_where_last_worked();
         model.hold_paired_remote_catalogs(true);
         model.sidebar_mut().seed_scope(opening.scope);
         Window {

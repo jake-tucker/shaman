@@ -55,13 +55,6 @@ impl ClientModel {
             .why_not_allowed(PeerCapability::FilesystemRead)
     }
 
-    /// Whether `origin`'s Server can be asked what stands at a directory: it
-    /// is within reach, and lets this side ask. Where the Landing stands
-    /// there waits to be asked until it can.
-    pub fn resolves_places_on(&self, origin: &Origin) -> bool {
-        self.why_browsing_not_allowed(origin).is_none() && !self.connection.is_unreachable(origin)
-    }
-
     /// Why `origin`'s usage metrics may not be read, where they may not.
     pub fn why_metrics_not_allowed(&self, origin: &Origin) -> Option<String> {
         self.access_on(origin)
@@ -74,17 +67,6 @@ impl ClientModel {
     pub fn why_no_composer(&self) -> Option<String> {
         self.transcript_is_stale()
             .or_else(|| self.access_in_view().why_not_operated())
-    }
-
-    /// Whether the Landing stands nowhere yet: the Landing's Remote does not
-    /// let this side ask what stands at a directory there, and no Workspace it
-    /// lists has been chosen. [`CHOOSE_WORKSPACE`] is what it says then.
-    ///
-    /// [`CHOOSE_WORKSPACE`]: crate::landing::CHOOSE_WORKSPACE
-    pub fn landing_stands_nowhere(&self) -> bool {
-        self.why_browsing_not_allowed(&self.landing_origin)
-            .is_some()
-            && !self.landing.remembers(&self.landing_origin)
     }
 
     /// Where the Landing stands in `workspace` as the Landing's Server lists
@@ -312,6 +294,10 @@ impl ClientModel {
             }
         }
         self.sidebar.access_moved(&moved);
+        // What was refused or withheld there may not be now.
+        if moved.remotes.contains(&self.landing_origin) {
+            self.landing.find_again();
+        }
         let open = self.open.route().cloned();
         let setting = self.settings.notifications.events;
         applied

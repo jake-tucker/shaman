@@ -502,13 +502,7 @@ fn landing_remote_and_path_icons_are_measured_by_existing_truncation() {
     let mut app = layout.app();
     show_icons(&mut app);
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
-    app.handle_event(ApplicationEvent::WorkspaceResolved {
-        origin: Origin::Remote("studio".to_owned()),
-        surface: shaman::tui::WorkspaceResolutionSurface::Landing,
-        request_id: 2,
-        result: Ok(layout.context.clone()),
-    })
-    .unwrap();
+    crate::tui_rendering::support::landing_is_found(&mut app, layout.context.clone());
 
     let wide = text(&app);
     assert!(wide.contains("󰍹 On studio ·  "), "{wide}");
@@ -1063,13 +1057,7 @@ fn on_a_remote_the_machine_opens_connect_and_the_workspace_after_it_the_workspac
     let on_studio = || {
         let mut app = layout.app();
         crate::tui_rendering::connecting::turn_to_studio(&mut app);
-        app.handle_event(ApplicationEvent::WorkspaceResolved {
-            origin: Origin::Remote("studio".to_owned()),
-            surface: shaman::tui::WorkspaceResolutionSurface::Landing,
-            request_id: 2,
-            result: Ok(layout.context.clone()),
-        })
-        .unwrap();
+        crate::tui_rendering::support::landing_is_found(&mut app, layout.context.clone());
         app
     };
     let size = (160, 30);
@@ -1142,13 +1130,7 @@ fn a_narrow_line_cuts_the_workspace_before_the_machine_and_never_loses_it_to_a_l
     let on = |name: &str, width: u16| {
         let mut app = layout.app_in(context.clone());
         crate::tui_rendering::connecting::turn_to(&mut app, name);
-        app.handle_event(ApplicationEvent::WorkspaceResolved {
-            origin: Origin::Remote(name.to_owned()),
-            surface: shaman::tui::WorkspaceResolutionSurface::Landing,
-            request_id: 2,
-            result: Ok(context.clone()),
-        })
-        .unwrap();
+        crate::tui_rendering::support::landing_is_found(&mut app, context.clone());
         let (rows, line) = reading_line(&app, (width, 30));
         rows[line].trim().to_owned()
     };
@@ -1326,13 +1308,7 @@ fn pressing_the_subdirectory_is_refused_while_the_remote_is_unreachable() {
         }),
     })
     .unwrap();
-    app.handle_event(ApplicationEvent::WorkspaceResolved {
-        origin: Origin::Remote("studio".to_owned()),
-        surface: shaman::tui::WorkspaceResolutionSurface::Landing,
-        request_id: 2,
-        result: Ok(layout.context.clone()),
-    })
-    .unwrap();
+    crate::tui_rendering::support::landing_is_found(&mut app, layout.context.clone());
     let size = (160, 30);
     reading_cell(&app, size, "nested");
     crate::tui_rendering::support::studio_stops_answering(
@@ -1509,17 +1485,19 @@ fn a_new_worktree_intent_lets_no_stale_binding_through_a_moved_sessions_composer
 
 #[test]
 fn same_workspace_identity_on_another_origin_has_independent_execution_memory() {
-    use shaman::tui::WorkspaceResolutionSurface;
+    use crate::tui_rendering::support::landing_server_answers;
     let layout = Layout::new();
     let mut app = layout.app();
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
-    app.handle_event(ApplicationEvent::WorkspaceResolved {
-        origin: Origin::Remote("studio".to_owned()),
-        surface: WorkspaceResolutionSurface::Landing,
-        request_id: 2,
-        result: Ok(layout.at(&layout.main)),
-    })
-    .unwrap();
+    let studio = Origin::Remote("studio".to_owned());
+    crate::tui_rendering::support::last_chosen(
+        &mut app,
+        &[
+            (Origin::Local, &layout.context.workspace),
+            (studio, &layout.context.workspace),
+        ],
+    );
+    landing_server_answers(&mut app, layout.at(&layout.main));
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     let ApplicationTransition::ResolveWorkspace {
         origin, request, ..
@@ -1563,6 +1541,7 @@ fn same_workspace_identity_on_another_origin_has_independent_execution_memory() 
             ..
         }
     ));
+    landing_server_answers(&mut app, layout.context.clone());
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     let ApplicationTransition::ResolveWorkspace {
         origin, request, ..
@@ -2836,13 +2815,7 @@ fn a_lost_remote_refuses_a_removal_in_the_selector_and_escape_steps_out() {
     let layout = Layout::new();
     let mut app = layout.app();
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
-    app.handle_event(ApplicationEvent::WorkspaceResolved {
-        origin: Origin::Remote("studio".to_owned()),
-        surface: shaman::tui::WorkspaceResolutionSurface::Landing,
-        request_id: 2,
-        result: Ok(layout.context.clone()),
-    })
-    .unwrap();
+    crate::tui_rendering::support::landing_is_found(&mut app, layout.context.clone());
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
     onto_the_first_worktree(&mut app);
@@ -2907,13 +2880,7 @@ fn a_lost_remote_refuses_a_worktree_in_the_selector_and_escape_closes_it() {
     let layout = Layout::new();
     let mut app = layout.app();
     crate::tui_rendering::connecting::turn_to_studio(&mut app);
-    app.handle_event(ApplicationEvent::WorkspaceResolved {
-        origin: Origin::Remote("studio".to_owned()),
-        surface: shaman::tui::WorkspaceResolutionSurface::Landing,
-        request_id: 2,
-        result: Ok(layout.context.clone()),
-    })
-    .unwrap();
+    crate::tui_rendering::support::landing_is_found(&mut app, layout.context.clone());
     let transition = command(&mut app, SemanticCommandId::WorktreeList);
     answer(&mut app, transition, layout.context.clone());
     crate::tui_rendering::support::studio_stops_answering(

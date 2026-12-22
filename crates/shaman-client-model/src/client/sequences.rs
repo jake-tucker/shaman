@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use shaman_protocol::{
     CompactSessionRequest, MoveDestination, MoveOutcome, MoveSessionRequest, Origin,
-    SessionReference, Workspace,
+    SessionReference,
 };
 
 use super::{AvailabilityContext, ClientModel, CommandAvailability};
@@ -16,6 +16,7 @@ use crate::{
     destination::DestinationPurpose,
     draft::{DraftKey, LeftBehind},
     entrance::{Applied, ClientTransition},
+    landing::finding::Way,
     moves::move_pending_acknowledgement,
     submission::ProvisionalSession,
 };
@@ -84,11 +85,17 @@ impl ClientModel {
 
     /// Moves the Landing to `origin`, as the reader chose, and shows it
     /// there: the Session open is left, as leaving one for the Landing leaves
-    /// it.
+    /// it. Which Workspace it comes to stand in there is found
+    /// ([`crate::landing::finding`]); one already there stays where it stands.
     pub(crate) fn move_landing(&mut self, origin: Origin) -> Applied {
         let (_, released) = self.leave_session();
         self.block_session_events();
-        let left_behind = self.stand_landing_on(origin);
+        let left_behind = if origin == self.landing_origin {
+            LeftBehind::default()
+        } else {
+            let leaving = self.repository_left();
+            self.stand_landing_on(origin, Way::Chosen { leaving })
+        };
         self.selections.forget_session_selections();
         self.keys.close();
         self.subagent_picker.close();
@@ -101,13 +108,13 @@ impl ClientModel {
         }
     }
 
-    /// Stands the Landing on `origin`, where it last stood there, touching
+    /// Stands the Landing on `origin`, finding where there by `way`, touching
     /// nothing of a Session that may be open: its Worktree intent, the Approval
     /// Posture chosen there for the next Session and the Session a Prompt on
     /// its way was asking that Server for are let go of,
     /// the Attachments its draft binds, stored there, are left behind as plain
     /// labels, and whatever was open to choose where it stands closes.
-    pub(crate) fn stand_landing_on(&mut self, origin: Origin) -> LeftBehind {
+    pub(crate) fn stand_landing_on(&mut self, origin: Origin, way: Way) -> LeftBehind {
         self.submissions.forget_beginning();
         self.landing.unsaid = None;
         self.landing.take_new_worktree();
@@ -122,16 +129,7 @@ impl ClientModel {
         } else {
             LeftBehind::default()
         };
-        // Where it never stood there, that Server says where this is, or, not
-        // letting this side ask, it stands nowhere.
-        let directory = self
-            .why_browsing_not_allowed(&origin)
-            .is_none()
-            .then(|| PathBuf::from("."));
-        self.landing.stand_on(
-            &origin,
-            (Workspace::directory(PathBuf::from(".")), directory),
-        );
+        self.landing.stand_on(&origin, way);
         self.follow_landing_to(origin);
         // What was opened to choose where it stands lists the Server it left.
         let chose_there = |purpose: Option<&DestinationPurpose>| {

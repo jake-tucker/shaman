@@ -20,6 +20,11 @@ impl ClientModel {
         }
     }
 
+    /// The Workspace last chosen on `origin`.
+    pub(crate) fn last_chosen_on(&self, origin: &Origin) -> Option<&LandingWorkspace> {
+        self.remembered.workspace_on(&self.landing_machine(origin)?)
+    }
+
     /// Remembers the machine the Landing stands on, as the one last chosen,
     /// answering what its own Server is to be told.
     pub(crate) fn remember_landing_machine(&mut self) -> Option<LandingChoice> {

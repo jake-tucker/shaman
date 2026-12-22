@@ -154,6 +154,9 @@ fn one_second_grace_hides_unreachable_until_elapsed_or_refused_act_and_try_again
         "standing unreachable line stays hidden inside 1-second grace"
     );
 
+    rt.update(|w, _| w.reply(Vec::new()));
+    let _ = asked(&mut replies);
+
     // An act refused inside the grace shows the standing line and band badge at once.
     rt.update(|w, _| {
         w.composer.text = "Keep going".to_owned();
@@ -172,9 +175,10 @@ fn one_second_grace_hides_unreachable_until_elapsed_or_refused_act_and_try_again
         rt.state.composer.text, "Keep going",
         "draft stays in composer"
     );
+    let sent = asked(&mut replies);
     assert!(
-        asked(&mut replies).is_empty(),
-        "refused submit sends nothing to the Remote"
+        sent.is_empty(),
+        "refused submit sends nothing to the Remote: {sent:?}"
     );
 
     // Pressing "Try again" sends RetryCatalogOrigin and turns the button into disabled "Trying…".
@@ -901,6 +905,7 @@ fn moving_the_landing_to_already_unreachable_remote_defers_resolution_until_reco
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
             fixtures::landing_in_repository(w);
+            crate::testing::chose_on(w, remote.clone(), &fixtures::workspace());
             let _ = w.apply(ClientEvent::Catalog {
                 origin: remote,
                 event: Box::new(ManagedEvent::Recovering(RecoveryStatus {

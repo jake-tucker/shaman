@@ -13,6 +13,7 @@ use super::ClientModel;
 use crate::{
     events::ManagedEvent,
     issues::plain::one_line_within,
+    landing::is_nowhere,
     pull_request_statuses::checks_words,
     pull_request_work::{
         CheckoutFrom, LandInCheckout, PullRequestLook, PullRequestWork, SessionLinks,
@@ -111,7 +112,10 @@ impl ClientModel {
                 &snapshot.session.workspace.id,
             ));
         }
-        if self.open.route().is_some() || self.provisional().is_some() {
+        if self.open.route().is_some()
+            || self.provisional().is_some()
+            || is_nowhere(self.landing.workspace())
+        {
             return None;
         }
         Some((&self.landing_origin, &self.landing.workspace().id))

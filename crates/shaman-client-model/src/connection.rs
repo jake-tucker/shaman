@@ -444,6 +444,11 @@ impl Connection {
             .collect()
     }
 
+    /// Whether `origin`'s Server has stopped answering, drawn yet or not.
+    pub fn is_recovering(&self, origin: &Origin) -> bool {
+        self.recovering.contains_key(origin)
+    }
+
     /// Every Origin recovering, drawn yet or not, with how its recovery
     /// stands.
     pub fn recoveries(&self) -> impl Iterator<Item = (&Origin, &RecoveryStatus)> {

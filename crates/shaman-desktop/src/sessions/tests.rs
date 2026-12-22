@@ -1133,6 +1133,12 @@ fn looking_into_a_remote_leaves_what_the_sidebar_is_narrowed_to() {
             crate::fixtures::remote("studio", "aa", RemoteStatus::Available),
         ])),
     );
+    rt.update({
+        let studio = studio.clone();
+        move |window, _| {
+            crate::testing::chose_on(window, studio, &crate::fixtures::workspace());
+        }
+    });
     let _ = asked(&mut replies);
     let local_work = work(&rt);
     rt.update({
@@ -1254,10 +1260,6 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
         rt.state.model.sidebar().scope(),
         &ListingScope::Origin(studio.clone()),
         "and leaves the Sidebar narrowed as it was"
-    );
-    assert!(
-        !rt.state.model.landing().remembers(&studio),
-        "and says nothing of where a landing on studio would stand"
     );
     let asks = asked(&mut replies);
     assert!(
@@ -1637,7 +1639,7 @@ fn opening_rows_elsewhere_preserves_the_landing_and_its_answered_opening_across_
         &mut rt,
         crate::fixtures::in_a_repository(&chosen_path, &chosen_path, "main"),
     );
-    assert!(rt.state.resolution.is_answered());
+    assert!(!rt.state.model.landing_is_being_found());
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 
     // List a local Session and a Remote Session.
@@ -1699,7 +1701,7 @@ fn opening_rows_elsewhere_preserves_the_landing_and_its_answered_opening_across_
     crate::testing::land(&mut rt, crate::start::StartEvent::Running(replier));
     let reconnect_asks = asked(&mut reconnected_replies);
     assert!(
-        rt.state.resolution.is_answered(),
+        !rt.state.model.landing_is_being_found(),
         "where the window opens stays answered across what is opened"
     );
     assert!(

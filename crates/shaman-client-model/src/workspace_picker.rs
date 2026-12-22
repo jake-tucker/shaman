@@ -15,7 +15,8 @@ use shaman_protocol::{
 };
 
 use crate::{
-    destination::DestinationPurpose, matching::fuzzy_matches, workspaces::WorkspaceListRequest,
+    destination::DestinationPurpose, landing::is_nowhere, matching::fuzzy_matches,
+    workspaces::WorkspaceListRequest,
 };
 
 /// The Workspaces each Server lists from its Workspace Registry, as this client
@@ -78,7 +79,7 @@ impl RegistryListing {
     fn current(&self) -> Option<&Workspace> {
         match &self.moving {
             Some((_, workspace)) => workspace.as_ref(),
-            None => Some(&self.current_workspace),
+            None => Some(&self.current_workspace).filter(|current| !is_nowhere(current)),
         }
     }
 
@@ -591,6 +592,13 @@ impl WorkspacePicker {
         for workspace in self.listing.copies_mut(&origin, workspace_id) {
             workspace.description = description.clone();
         }
+    }
+
+    /// The Workspaces `origin`'s Server lists, in the order it lists them,
+    /// once it has.
+    pub fn heard(&self, origin: &Origin) -> Option<&[Workspace]> {
+        let listing = self.listing.heard.get(origin)?;
+        Some(&listing.workspaces)
     }
 
     pub fn listed_workspaces(&self, origin: &Origin) -> Vec<Workspace> {

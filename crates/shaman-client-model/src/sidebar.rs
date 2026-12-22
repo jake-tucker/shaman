@@ -24,7 +24,7 @@ use crate::{
 
 pub mod shelves;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod words;
 
 /// The listing the Sidebar draws, and what it asks for to keep it true.
@@ -188,6 +188,26 @@ impl SidebarListing {
             .retain(|request| request.origin() != &origin);
         self.awaiting_dispatch
             .push(self.listing.catch_up_origin(origin));
+    }
+
+    /// The Workspaces Sessions of `origin` work in, the most recently active
+    /// first, once its Server has said; none at all for one the listing leaves
+    /// out.
+    pub(crate) fn workspaces_worked_in(&self, origin: &Origin) -> Option<Vec<Workspace>> {
+        if !self.origins.contains(origin) {
+            return Some(Vec::new());
+        }
+        self.listing
+            .is_answered(origin)
+            .then(|| self.listing.listed_workspaces(origin))
+    }
+
+    /// Asks for the Sessions of `origin` where nothing has yet, as a Sidebar
+    /// never shown has not.
+    pub(crate) fn want_sessions_of(&mut self, origin: Origin) {
+        if !self.listing.is_asked(&origin) {
+            self.catch_up_origin(origin);
+        }
     }
 
     /// Takes what an event of `origin`'s Session catalog says of the rows

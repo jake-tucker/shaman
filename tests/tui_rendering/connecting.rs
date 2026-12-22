@@ -73,10 +73,14 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
 
     let landing = rendered_application_rows(&application).join("\n");
     assert!(!landing.contains("Begin on"));
-    assert!(landing.contains("On studio · ."), "{landing}");
     let rows = landing.lines().collect::<Vec<_>>();
     let composer_bottom = rows.iter().position(|row| row.contains('└')).unwrap();
-    assert_eq!(rows[composer_bottom + 1].trim(), "On studio · .");
+    let beneath = rows[composer_bottom + 1].trim();
+    assert!(beneath.starts_with("On studio · "), "{beneath}");
+    assert!(
+        !beneath.contains("Workspace"),
+        "none is named yet: {beneath}"
+    );
     assert!(!rows.last().unwrap().contains("studio"));
     type_terminal_text(&mut application, "draft");
     application
@@ -90,7 +94,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
         let rendered = compact.join("\n");
         assert!(rendered.contains("draft"), "{rendered}");
         assert!(rendered.contains("refused"), "{rendered}");
-        assert!(rendered.contains("On studio · ."), "{rendered}");
+        assert!(rendered.contains("On studio · "), "{rendered}");
     }
 
     application
@@ -217,6 +221,13 @@ fn choosing_local_again_restores_the_local_landing_and_workspace() {
     let local_workspace = std::env::current_dir().expect("read local workspace");
     let mut application =
         super::support::access_ready(Application::new(&local_workspace, Default::default()));
+    super::support::last_chosen(
+        &mut application,
+        &[(
+            Origin::Local,
+            &Workspace::directory(local_workspace.clone()),
+        )],
+    );
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -291,6 +302,10 @@ fn choosing_local_again_restores_the_local_landing_and_workspace() {
             .contains("studio ·")
     );
 
+    super::support::landing_server_answers(
+        &mut application,
+        shaman::protocol::ResolvedWorkspace::directory(local_workspace.clone()),
+    );
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::SessionList,
@@ -568,7 +583,6 @@ fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
             )]),
         })
         .unwrap();
-    press(&mut application, KeyCode::Down);
     let ApplicationTransition::DetachSessionAndResolveWorkspace {
         origin, request_id, ..
     } = press(&mut application, KeyCode::Enter)
@@ -609,6 +623,83 @@ fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
         request.scope(),
         &shaman::tui::SessionListScope::CurrentWorkspace((remote_only).into())
     );
+}
+
+/// A machine chosen with no Workspace is begun on in the clone it lists of the
+/// repository the Landing leaves. Until it lists one the Landing says it is
+/// being found and holds a prompt, and a Workspace chosen meanwhile stands.
+#[test]
+fn a_machine_chosen_is_begun_on_in_its_clone_of_the_repository_left() {
+    let clone = |name: &str| {
+        let mut workspace =
+            Workspace::directory(crate::tui_rendering::support::named_workspace_path(name));
+        workspace.repository = Some(Box::new(shaman::protocol::Repository {
+            id: shaman::protocol::RepositoryId(name.to_owned()),
+            system: "git".to_owned(),
+            metadata_directory: workspace.path.join(".git"),
+            location: shaman::protocol::RepositoryLocation::Main {
+                root: workspace.path.clone(),
+            },
+            availability: shaman::protocol::SourceControlAvailability::Available,
+            capabilities: shaman::protocol::SourceControlCapabilities::discovery_only(),
+            origin_url: Some("git@host:acme/widget.git".to_owned()),
+        }));
+        workspace
+    };
+    let lists = |application: &mut Application, workspaces| {
+        application
+            .handle_event(ApplicationEvent::OriginCatalog {
+                origin: Origin::Remote("studio".to_owned()),
+                event: ManagedEvent::WorkspaceListing(
+                    crate::tui_rendering::support::workspace_listing(workspaces),
+                ),
+            })
+            .expect("list the workspaces there");
+    };
+    for chosen_meanwhile in [false, true] {
+        let mut application = super::support::access_application();
+        super::support::workspace_is_chosen(&mut application, &clone("here"));
+        application.take_asked_again();
+        turn_to_studio(&mut application);
+        assert!(application.client_model().landing_is_being_found());
+        type_terminal_text(&mut application, "Steady the menu");
+        assert_eq!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::Continue
+        );
+        let held = rendered_application_rows(&application).join("\n");
+        assert!(
+            held.contains("The workspace is still resolving; this waits until its server answers"),
+            "{held}"
+        );
+
+        application.take_asked_again();
+        lists(
+            &mut application,
+            vec![
+                Workspace::directory(crate::tui_rendering::support::named_workspace_path("notes")),
+                clone("there"),
+            ],
+        );
+        if chosen_meanwhile {
+            let notes =
+                Workspace::directory(crate::tui_rendering::support::named_workspace_path("notes"));
+            super::support::workspace_is_chosen(&mut application, &notes);
+        }
+        super::support::landing_server_answers(
+            &mut application,
+            shaman::protocol::ResolvedWorkspace {
+                workspace: clone("there"),
+                ..shaman::protocol::ResolvedWorkspace::directory(clone("there").path)
+            },
+        );
+        let landing = rendered_application_rows(&application).join("\n");
+        assert!(!landing.contains("still resolving"), "{landing}");
+        assert!(landing.contains("Steady the menu"), "{landing}");
+        let stands = &application.client_model().landing().workspace().path;
+        let named = if chosen_meanwhile { "notes" } else { "there" };
+        assert!(stands.ends_with(named), "{stands:?}");
+    }
 }
 
 #[test]
@@ -725,13 +816,12 @@ fn a_remote_workspace_pick_is_validated_by_that_remote() {
             )]),
         })
         .unwrap();
-    press(&mut application, KeyCode::Down);
 
     assert_eq!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::DetachSessionAndResolveWorkspace {
             origin: Origin::Remote("studio".to_owned()),
-            request_id: 2,
+            request_id: 1,
             request: shaman::protocol::ResolveWorkspaceRequest {
                 checkout_id: None,
                 remembered_execution_directory: None,
@@ -1088,7 +1178,7 @@ fn choosing_the_machine_begun_on_already_leaves_a_session_for_the_landing() {
 
     press(&mut application, KeyCode::Enter);
     let landing = rendered_application_rows(&application).join("\n");
-    assert!(landing.contains("On studio · ."), "{landing}");
+    assert!(landing.contains("On studio · "), "{landing}");
     assert_eq!(
         application.client_model().landing_origin(),
         &Origin::Remote("studio".to_owned())
@@ -2443,13 +2533,28 @@ fn a_remote_removed_by_another_hand_under_the_landing_returns_to_the_landing_say
             catalog_origins: HashSet::new(),
         }
     );
+    let asked = application.take_asked_again();
+    let [streams, stands] = asked.as_slice() else {
+        panic!("the streams, and where the landing stands: {asked:?}");
+    };
     assert_eq!(
-        application.take_asked_again(),
-        [ApplicationTransition::ReconcileCatalogOrigins {
+        *streams,
+        ApplicationTransition::ReconcileCatalogOrigins {
             catalog_origins: HashSet::new(),
             requests: Vec::new(),
-        }],
+        },
         "no stream is kept for the Remote removed"
+    );
+    assert!(
+        matches!(
+            stands,
+            ApplicationTransition::ResolveWorkspace {
+                origin: Origin::Local,
+                surface: WorkspaceResolutionSurface::Landing,
+                ..
+            }
+        ),
+        "{stands:?}"
     );
 
     let landing = rendered_application_rows(&application).join("\n");

@@ -2,7 +2,9 @@
 //! Landing: that Server's word as the Client opened, and every choice this
 //! Client's reader has made since.
 
-use shaman_protocol::{AgentSelection, LandingChoice, LandingMemory};
+use shaman_protocol::{
+    AgentSelection, LandingChoice, LandingMachine, LandingMemory, LandingWorkspace, Remote,
+};
 
 /// What was chosen on the Landing, as this Client knows it.
 #[derive(Clone, Debug, Default)]
@@ -37,6 +39,16 @@ impl RememberedLanding {
             self.chosen_before_heard.push(choice.clone());
         }
         self.memory.remember(choice);
+    }
+
+    /// Forgets the Workspaces of every machine this one is paired with no more.
+    pub(crate) fn follow_remotes(&mut self, remotes: &[Remote]) {
+        self.memory.follow_remotes(remotes);
+    }
+
+    /// The Workspace last chosen on `machine`.
+    pub(crate) fn workspace_on(&self, machine: &LandingMachine) -> Option<&LandingWorkspace> {
+        self.memory.workspace_on(machine)
     }
 
     /// The Agent Selection last chosen, whether or not the machine the

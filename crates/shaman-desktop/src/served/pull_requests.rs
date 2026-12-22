@@ -343,7 +343,7 @@ fn what_is_changed_is_opened_as_a_pull_request_and_watched_and_another_checked_o
     push(&mut served, checkout::SUBMIT_KEY);
     served.until("the Landing stands where it was checked out", |rt| {
         (said_by(rt, "landing-pull-request-words").as_deref() == Some("#7 · checkout")
-            && rt.state.landing_wait().is_none()
+            && !rt.state.landing_is_resolving()
             && rt
                 .state
                 .model

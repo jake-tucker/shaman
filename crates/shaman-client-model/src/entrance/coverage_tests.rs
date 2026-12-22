@@ -563,6 +563,16 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
     assert_eq!(model.composer_line(), Some("refused after rename"));
 }
 
+/// The directory the Landing's Server is asked about, for it to stand in on a
+/// machine just chosen.
+#[track_caller]
+fn found_place(model: &mut ClientModel) -> std::path::PathBuf {
+    match model.next_landing_step() {
+        Some(crate::landing::LandingStep::Resolve(request)) => request.path,
+        other => panic!("its Server is asked, not {other:?}"),
+    }
+}
+
 #[test]
 fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering() {
     let remote = |name: &str, fp: &str| shaman_protocol::Remote {
@@ -609,6 +619,7 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
     model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
         fp1_path.clone(),
     ));
+    act(&mut model, ReaderAct::RememberLandingWorkspace);
     act(&mut model, ReaderAct::MoveLanding(b.clone()));
     model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(fp2_path));
 
@@ -644,9 +655,9 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         "draft on fp-2",
         "fp-2's draft moved `b -> a` without clobbering `a -> c`"
     );
-    // Turning to `c` restores fp-1's Landing workspace from `ClientModel::landing`.
+    // Turning to `c` finds fp-1's Landing workspace, chosen there as `a`.
     act(&mut model, ReaderAct::MoveLanding(c.clone()));
-    assert_eq!(model.landing().workspace().path, fp1_path);
+    assert_eq!(found_place(&mut model), fp1_path);
 
     // Coalesced swap: fp-1 (`c`) and fp-2 (`a`) swap names in one push!
     let swap = lifecycle_at(
@@ -818,6 +829,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
             fp2_path.clone(),
         ));
+        act(&mut model, ReaderAct::RememberLandingWorkspace);
         model
             .drafts_mut()
             .draft_mut(DraftKey::Session(SessionReference::new(
@@ -883,7 +895,7 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         );
         act(&mut model, ReaderAct::MoveLanding(studio_origin.clone()));
         assert_eq!(
-            model.landing().workspace().path,
+            found_place(&mut model),
             fp2_path,
             "fp-2's Landing workspace survived under its new name `studio`"
         );

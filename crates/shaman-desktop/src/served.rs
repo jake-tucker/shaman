@@ -1052,12 +1052,13 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
     served.rt.update({
         let directory = directory.clone();
         move |window, _| {
-            *window.model.landing_mut() = shaman_client_model::landing::Landing::at(directory);
+            stand_in(window, directory);
         }
     });
-    served.until("the Landing's place is resolved", |rt| {
-        rt.state.resolution.is_answered().then_some(())
-    });
+    served.until(
+        "the Landing's place is resolved",
+        stands_where_it_was_launched,
+    );
     let named = text_of(&served.rt, "reading-workspace-text");
     assert!(
         named.ends_with("scripted"),
@@ -1151,7 +1152,7 @@ fn the_window_opens_in_the_workspace_most_recently_worked_in_on_its_server() {
     tokio.block_on(server.begin(&directory, "Begin here"));
     let mut served = Served::on(&server);
     served.until("the window is told where it opens", |rt| {
-        rt.state.resolution.is_answered().then_some(())
+        (!rt.state.model.landing_is_being_found()).then_some(())
     });
     served.pump();
     let named = text_of(&served.rt, "reading-workspace-text");
@@ -1171,6 +1172,21 @@ fn the_window_opens_in_the_workspace_most_recently_worked_in_on_its_server() {
     drop(server);
 }
 
+/// Stands the Landing in `directory`, as a Client launched there would, its Server asked what stands there.
+fn stand_in(window: &mut Window, directory: PathBuf) {
+    *window.model.landing_mut() = shaman_client_model::landing::Landing::at(directory);
+    window.model.find_where_it_launched();
+    window.reply(Vec::new());
+}
+
+fn stands_where_it_was_launched(rt: &Runtime<Window>) -> Option<()> {
+    rt.state
+        .model
+        .landing()
+        .resolved_checkout(&shaman_protocol::Origin::Local)
+        .map(|_| ())
+}
+
 /// A window attached to `server`, its Landing standing in a Workspace of its own, resolved; answers the window and the
 /// directory that holds the Workspace.
 fn on_its_landing(server: &TestServer) -> (Served, tempfile::TempDir) {
@@ -1178,11 +1194,12 @@ fn on_its_landing(server: &TestServer) -> (Served, tempfile::TempDir) {
     let directory = workspace(&holder);
     let mut served = Served::on(server);
     served.rt.update(move |window, _| {
-        *window.model.landing_mut() = shaman_client_model::landing::Landing::at(directory);
+        stand_in(window, directory);
     });
-    served.until("the Landing's place is resolved", |rt| {
-        rt.state.resolution.is_answered().then_some(())
-    });
+    served.until(
+        "the Landing's place is resolved",
+        stands_where_it_was_launched,
+    );
     (served, holder)
 }
 
@@ -2412,6 +2429,9 @@ fn unreachable_remote_refused_act_inside_grace_and_landing_on_two_servers() {
 
     // Inject a long grace so it never expires on its own: refusal inside grace must reveal the line immediately.
     let mut served = Served::on_with_grace(&local, Duration::from_secs(60));
+    let holder = tempfile::tempdir().expect("workspace holder");
+    let studio_ws =
+        shaman::paths::canonical(workspace(&holder)).expect("read the workspace canonically");
     let remote = shaman::protocol::Origin::Remote("studio".to_owned());
 
     served.until("paired Remote studio appears", |rt| {
@@ -2424,8 +2444,11 @@ fn unreachable_remote_refused_act_inside_grace_and_landing_on_two_servers() {
             .then_some(())
     });
     served.rt.update({
-        let remote = remote.clone();
-        move |w, _| w.move_landing(remote)
+        let (remote, there) = (remote.clone(), studio_ws.clone());
+        move |w, _| {
+            crate::testing::chose_on(w, remote.clone(), &there);
+            w.move_landing(remote);
+        }
     });
     served.until("Landing reading for studio resolves", |rt| {
         rt.state
@@ -2587,7 +2610,8 @@ fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on
     tokio.block_on(local.pair_with("studio", &studio, proxy.address));
 
     let holder = tempfile::tempdir().expect("workspace holder");
-    let studio_ws = workspace(&holder);
+    let studio_ws =
+        shaman::paths::canonical(workspace(&holder)).expect("read the workspace canonically");
     let mut served = Served::on(&local);
     let remote = shaman::protocol::Origin::Remote("studio".to_owned());
 
@@ -2601,8 +2625,11 @@ fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on
             .then_some(())
     });
     served.rt.update({
-        let remote = remote.clone();
-        move |w, _| w.move_landing(remote)
+        let (remote, there) = (remote.clone(), studio_ws.clone());
+        move |w, _| {
+            crate::testing::chose_on(w, remote.clone(), &there);
+            w.move_landing(remote);
+        }
     });
     served.until("Landing reading for studio resolves", |rt| {
         rt.state
@@ -2612,20 +2639,6 @@ fn unreachable_remote_provisional_beginning_caught_on_its_way_asks_again_once_on
             .is_some_and(|p| p.is_absolute())
             .then_some(())
     });
-    served.rt.update({
-        let studio_ws = studio_ws.clone();
-        move |w, _| {
-            w.model.adopt_landing(shaman::protocol::ResolvedWorkspace {
-                workspace: shaman::protocol::Workspace::directory(studio_ws.clone()),
-                execution_directory: Some(shaman::protocol::ExecutionDirectory { path: studio_ws }),
-                execution_status: shaman::protocol::ExecutionDirectoryStatus::Available,
-                checkout: None,
-                checkouts: Vec::new(),
-            });
-        }
-    });
-    served.pump();
-
     // Pause forwarding so the CreateSession request is caught in flight before reaching studio.
     proxy.set_paused(true);
     served.rt.update(|w, _| {

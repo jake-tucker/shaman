@@ -4,9 +4,10 @@
 //! the Execution Directory and whether it can be worked in, the Worktree it is in, and a pending Worktree intent, with
 //! the rules that move it into a Worktree made for the Prompt and back once the claim is let go, as
 //! `worktree.afterCreation` says. A window opened from the operating system has no directory of its own to begin in,
-//! so as its first run attaches it asks its Server where it opens ([`Resolution`]): in the Workspace most recently
-//! worked in there, or in its user's home where none can be opened. It hands the model the answer, and until then its
-//! Landing names no Workspace beside its Spinner and begins no Session.
+//! so as its first run attaches it asks its Server where it opens: in the Workspace most recently worked in there, or in
+//! its user's home where none can be opened. That, and where it stands on a machine it is moved to, is found by the
+//! model's rule, whose steps the window carries out (`Window::find_where_the_landing_stands`); until it is, the Landing
+//! names no Workspace beside its Spinner and begins no Session.
 //!
 //! **The Landing** stands the composer in the middle of the main view, [`WIDTH`] wide, the same box as at a Session's
 //! foot, with the readings the model gives in one line beneath it: the machine the Landing stands on while there is
@@ -36,7 +37,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
-use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy, LandingReading, LandingWait};
+use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy, LandingReading, LandingStep};
 use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
     creation_stopped_answering,
@@ -46,8 +47,7 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::{LettingGo, WorkspaceResolutionSurface};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    Origin, PrepareCheckoutResult, PromptId, RecentWorkspaceRequest, ResolvedWorkspace,
-    SessionSnapshot, Workspace, WorkspacePaths,
+    PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot, Workspace, WorkspacePaths,
 };
 
 use crate::machine_choice::{BEGIN_ON, with_access_entries, with_machines};
@@ -99,71 +99,33 @@ pub(crate) struct ChosenWorkspace {
 }
 
 /// The window's pending workspace resolutions across surfaces, plus the Workspace chosen in a picker while its Server
-/// resolves it so the Landing can name it beside a Spinner and keep Send waiting, and whether its Server has yet to
-/// say where the window opens, which keeps Send waiting beside a Spinner with no Workspace to name.
+/// resolves it so the Landing can name it beside a Spinner and keep Send waiting.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Resolution {
     asked: u64,
-    landing_asked: bool,
-    /// Whether the Landing moved to another Server before this window was told where it opens, which it asks still as
-    /// the Landing comes back to this machine.
-    opening_owed: bool,
     pending: HashMap<WorkspaceResolutionSurface, u64>,
     chosen_workspace: Option<ChosenWorkspace>,
-    /// The ask that says where the window opens, while it is the one awaited: until it is answered the Landing
-    /// stands nowhere a reader could be told of.
-    opening_place: Option<u64>,
-    /// A Remote the Landing moved to whose workspace could not be resolved yet because that Remote was Unreachable, queued
-    /// to resolve once that Remote answers.
-    deferred_remote_landing: Option<Origin>,
 }
 
 impl Resolution {
-    /// Whether its Server has answered where the Landing stands on startup.
-    pub(crate) fn is_answered(&self) -> bool {
-        self.landing_asked
-            && !self
-                .pending
-                .contains_key(&WorkspaceResolutionSurface::Landing)
-    }
-
     /// Numbers a new ask for `surface`, superseding any older ask on the same surface and what
     /// [`WorkspaceResolutionSurface::let_go_by`] says gives way to it.
     pub(crate) fn begin(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
         self.asked += 1;
-        if surface == WorkspaceResolutionSurface::Landing {
-            self.landing_asked = true;
-        }
         self.let_go(LettingGo::AskedAfter(surface));
         self.pending.insert(surface, self.asked);
         self.asked
     }
 
-    /// Numbers the ask that says where the window opens, as its run attaches: the Landing names no Workspace beside
-    /// its Spinner and keeps Send waiting until its Server answers, or the reader goes somewhere of their own choosing.
-    pub(crate) fn begin_opening_place(&mut self) -> u64 {
-        let id = self.begin(WorkspaceResolutionSurface::Landing);
-        self.opening_place = Some(id);
-        self.opening_owed = false;
-        id
-    }
-
-    /// The ask that says where the window opens, while its answer is still awaited.
-    pub(crate) fn awaited_opening_place(&self) -> Option<u64> {
-        self.opening_place
-            .filter(|id| self.pending.get(&WorkspaceResolutionSurface::Landing) == Some(id))
-    }
-
-    /// Whether the window has yet to learn where it opens: it has asked nothing of where it stands, or what it
-    /// waits on is that very ask. Once it has been told, or the reader has gone somewhere of their own choosing, it
-    /// never asks again.
-    pub(crate) fn has_yet_to_open(&self) -> bool {
-        self.opening_owed || !self.landing_asked || self.awaited_opening_place().is_some()
-    }
-
     /// Whether a resolution ask is currently in flight for `surface`.
     pub(crate) fn is_pending(&self, surface: WorkspaceResolutionSurface) -> bool {
         self.pending.contains_key(&surface)
+    }
+
+    /// The number of the ask awaited for `surface`.
+    #[cfg(test)]
+    pub(crate) fn awaited(&self, surface: WorkspaceResolutionSurface) -> Option<u64> {
+        self.pending.get(&surface).copied()
     }
 
     /// Whether the reader's own choice of where to begin is still to be answered.
@@ -244,11 +206,8 @@ impl Resolution {
     }
 
     /// Drops every pending ask of the Landing's as it moves to another Server, answering the surfaces dropped so the
-    /// runtime can abort them; what the open Session might Move to is asked of its own Server still. Where the window
-    /// opens, not answered yet, is asked again as the Landing comes back to this machine; answered, it never is.
+    /// runtime can abort them; what the open Session might Move to is asked of its own Server still.
     pub(crate) fn landing_moved(&mut self) -> Vec<WorkspaceResolutionSurface> {
-        self.opening_owed = self.has_yet_to_open();
-        self.deferred_remote_landing = None;
         self.let_go(LettingGo::LandingMoved)
     }
 
@@ -256,35 +215,6 @@ impl Resolution {
     /// longer.
     pub(crate) fn landed(&mut self) {
         self.pending.remove(&WorkspaceResolutionSurface::Landing);
-    }
-
-    /// Defers resolving `origin`'s Landing workspace until `origin` answers again.
-    pub(crate) fn defer_remote_landing(&mut self, origin: Origin) {
-        self.deferred_remote_landing = Some(origin);
-    }
-
-    /// Takes the deferred Landing workspace resolution for `origin` when `origin` answers again.
-    pub(crate) fn take_deferred_remote_landing(&mut self, origin: &Origin) -> bool {
-        if self.deferred_remote_landing.as_ref() == Some(origin) {
-            self.deferred_remote_landing = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Clears a deferred Landing resolution for a removed Remote.
-    pub(crate) fn remove_deferred_remote(&mut self, origin: &Origin) {
-        if self.deferred_remote_landing.as_ref() == Some(origin) {
-            self.deferred_remote_landing = None;
-        }
-    }
-
-    /// Re-keys any deferred Landing resolution across a pushed Remote rename.
-    pub(crate) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
-        if let Some(origin) = &mut self.deferred_remote_landing {
-            renames.apply_origin(origin);
-        }
     }
 }
 
@@ -369,7 +299,7 @@ impl Reading {
 }
 
 /// The readings beneath the Landing's composer, as the model reads them: naming a chosen Workspace beside a Spinner
-/// while its Server resolves it, and the Spinner alone while its Server has yet to say where the window opens.
+/// while its Server resolves it, and the Spinner alone while the Landing has yet to find where it stands.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
     let paths = window
         .model
@@ -381,7 +311,7 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .is_none();
     window
         .model
-        .landing_readings(window.landing_wait())
+        .landing_readings(window.workspace_landed_in())
         .into_iter()
         .map(|reading| Reading::of(window, reading, paths.as_ref()))
         .map(|mut reading| {
@@ -853,24 +783,24 @@ impl Window {
     /// "Try again" on a refused Provisional Session's row: the refused Prompt asked for again, whatever the composer
     /// holds, which stays where it is.
     pub(crate) fn try_again(&mut self) {
-        let landing = self.model.landing_place(self.landing_wait());
+        let landing = self.model.landing_place(self.workspace_landed_in());
         self.apply_and_reply(ClientEvent::Reader(ReaderAct::RetryClaim { landing }));
         self.show_draft();
     }
 
-    /// What the Landing waits on its Server to say before a Session may begin from it, where it waits: a Workspace
-    /// chosen in a picker still resolving, or where the window opens. A Prompt written to an open Session waits on
-    /// nothing of the Landing's.
-    pub(crate) fn landing_wait(&self) -> Option<LandingWait<'_>> {
+    /// The Workspace chosen for the Landing that its Server has yet to resolve. A Prompt written to an open Session
+    /// waits on nothing of the Landing's.
+    pub(crate) fn workspace_landed_in(&self) -> Option<&Workspace> {
         if self.model.open().route().is_some() {
             return None;
         }
-        if let Some(workspace) = self.resolution.resolving_workspace() {
-            return Some(LandingWait::Chosen(workspace));
-        }
-        self.resolution
-            .awaited_opening_place()
-            .map(|_| LandingWait::Opening)
+        self.resolution.resolving_workspace()
+    }
+
+    /// Whether the Landing, in view, is still to stand somewhere a Session may begin.
+    pub(crate) fn landing_is_resolving(&self) -> bool {
+        self.workspace_landed_in().is_some()
+            || (self.model.open().route().is_none() && self.model.landing_is_being_found())
     }
 
     /// Drops every resolution `by` lets go of and returns the runtime asks to abort them.
@@ -882,48 +812,40 @@ impl Window {
             .collect()
     }
 
-    /// A run has attached: until its Server has answered where the Landing stands, it asks. A window that has yet to
-    /// learn where it opens asks that, naming where the Landing stands meanwhile, its user's home, as the directory
-    /// to open in where no Workspace worked in can be opened. One that opened before this run, whose last run ended
-    /// with where its Landing stands unanswered, asks only that again: nothing but its opening moves the Landing to
-    /// where work last was.
-    pub(crate) fn resolve_landing(&mut self) -> Option<Ask> {
-        if self.resolution.is_answered() || *self.model.landing_origin() != Origin::Local {
-            return None;
+    /// Takes the next step toward a Landing that stands somewhere on its machine, by the model's rule, where nothing
+    /// asked is still to be answered. A place the reader chose comes first, and is where it stands once it is
+    /// resolved; what a Server that stopped answering was asked is let go of, to be asked again as it answers.
+    pub(crate) fn find_where_the_landing_stands(&mut self) -> Vec<Ask> {
+        let mut asks = Vec::new();
+        let surface = WorkspaceResolutionSurface::Landing;
+        if !self.model.landing_server_answers() && self.resolution.cancel(surface) {
+            asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
+                surface,
+            )));
         }
-        if self.resolution.has_yet_to_open() {
-            return Some(self.ask_where_it_opens());
+        if self.resolution.is_pending(surface) || self.resolution.awaits_a_choice() {
+            return asks;
         }
-        Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            origin: Origin::Local,
-            surface: WorkspaceResolutionSurface::Landing,
-            request_id: self.resolution.begin(WorkspaceResolutionSurface::Landing),
-            request: self.model.landing().launch_request(),
-        }))
-    }
-
-    fn ask_where_it_opens(&mut self) -> Ask {
-        Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
-            request_id: self.resolution.begin_opening_place(),
-            request: RecentWorkspaceRequest {
-                fallback: self.model.landing().source_directory(),
-            },
-        })
-    }
-
-    /// Asks `origin`'s Server where the Landing stands there now that it has moved to it: this machine's says where the
-    /// window opens, where it has yet to.
-    pub(crate) fn resolve_landing_on(&mut self, origin: Origin) -> Ask {
-        if origin == Origin::Local && self.resolution.has_yet_to_open() {
-            return self.ask_where_it_opens();
+        match self.model.next_landing_step() {
+            Some(LandingStep::Stand(place)) => self.adopt_found_landing(*place),
+            Some(LandingStep::Resolve(request)) => {
+                asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                    origin: self.model.landing_origin().clone(),
+                    surface,
+                    request_id: self.resolution.begin(surface),
+                    request,
+                }));
+            }
+            Some(LandingStep::Recent(request)) => {
+                asks.push(Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
+                    request_id: self.resolution.begin(surface),
+                    request,
+                }));
+            }
+            // It may wait on the Sessions there.
+            None => asks.extend(self.listing_asks()),
         }
-        let request = self.model.landing().current_request(&origin);
-        Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            origin,
-            surface: WorkspaceResolutionSurface::Landing,
-            request_id: self.resolution.begin(WorkspaceResolutionSurface::Landing),
-            request,
-        })
+        asks
     }
 
     /// Stands the Landing in `resolved` and updates the Sidebar's current Workspace to match.
@@ -944,9 +866,14 @@ impl Window {
         }
     }
 
-    /// Stands the Landing in `resolved`, where its Server says the window opens, and has the Sidebar take that as
-    /// where the window opened (see [`shaman_client_model::sidebar::SidebarListing::adopt_opening_workspace`]).
-    fn adopt_opening_place(&mut self, resolved: ResolvedWorkspace) {
+    /// Stands the Landing in `resolved`, where it was found to stand. Where the window has yet to open anywhere, the
+    /// Sidebar takes that as where it opened (see
+    /// [`shaman_client_model::sidebar::SidebarListing::adopt_opening_workspace`]).
+    fn adopt_found_landing(&mut self, resolved: ResolvedWorkspace) {
+        if !self.model.landing().is_opening() {
+            self.adopt_resolved_landing(resolved);
+            return;
+        }
         self.model.adopt_landing(resolved);
         let workspace = self.model.landing().workspace().clone();
         let origin = self.model.landing_origin().clone();
@@ -962,8 +889,6 @@ impl Window {
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
     ) -> Vec<Ask> {
-        let opening_place = surface == WorkspaceResolutionSurface::Landing
-            && self.resolution.awaited_opening_place() == Some(request_id);
         if !self.resolution.accept(surface, request_id) {
             return Vec::new();
         }
@@ -971,24 +896,10 @@ impl Window {
             self.resolution.landed();
         }
         match surface {
-            WorkspaceResolutionSurface::Landing => match result {
-                Ok(resolved) => {
-                    self.resolution
-                        .take_deferred_remote_landing(&self.model.landing_origin().clone());
-                    if opening_place {
-                        self.adopt_opening_place(resolved);
-                    } else {
-                        self.adopt_resolved_landing(resolved);
-                    }
-                }
-                Err(error) => {
-                    let origin = self.model.landing_origin().clone();
-                    if !self.model.resolves_places_on(&origin) {
-                        self.resolution.defer_remote_landing(origin);
-                    } else {
-                        self.model.say_at_landing(error);
-                    }
-                }
+            WorkspaceResolutionSurface::Landing => match self.model.answer_landing_step(result) {
+                Some(Ok(resolved)) => self.adopt_found_landing(resolved),
+                Some(Err(error)) => self.model.say_at_landing(error),
+                None => {}
             },
             WorkspaceResolutionSurface::WorkspacePicker => {
                 let chosen = self.resolution.take_chosen_workspace(request_id);

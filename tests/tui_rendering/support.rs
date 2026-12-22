@@ -664,31 +664,172 @@ pub fn answer_workspace_resolution(
         .expect("deliver the server's workspace resolution")
 }
 
-/// Has the Landing's Server say it stands in `directory`, where it was asked
-/// and has yet to say: no Prompt begins a Session there until then.
+/// Has the Landing, moved to a machine it has yet to find where to stand on,
+/// find `directory` there: no Prompt begins a Session there until then.
 pub fn landing_is_resolved(application: &mut Application, directory: &std::path::Path) {
+    landing_is_found(
+        application,
+        shaman::protocol::ResolvedWorkspace::directory(directory.to_path_buf()),
+    );
+}
+
+/// As [`landing_is_resolved`], its Server answering that it stands in `place`:
+/// the Workspace last chosen on that machine, as the Client is told it is.
+pub fn landing_is_found(application: &mut Application, place: shaman::protocol::ResolvedWorkspace) {
     let origin = application.client_model().landing_origin().clone();
-    // The ask awaited has one of the first few ids; an answer to any other is
-    // passed over.
-    for request_id in 0..8 {
-        application
-            .handle_event(ApplicationEvent::WorkspaceResolved {
-                origin: origin.clone(),
+    last_chosen(application, &[(origin, &place.workspace)]);
+    landing_server_answers(application, place);
+}
+
+/// Tells the Client as it opens which Workspace was last chosen on each
+/// machine, those paired with listed already.
+pub fn last_chosen(application: &mut Application, chosen: &[(Origin, &Workspace)]) {
+    use shaman::protocol::{LandingChoice, LandingMachine, LandingMemory, LandingWorkspace};
+    let mut memory = LandingMemory::default();
+    for (origin, workspace) in chosen {
+        let machine = match origin.remote_name() {
+            Some(name) => LandingMachine::Remote {
+                fingerprint: application
+                    .client_model()
+                    .remotes()
+                    .named(name)
+                    .expect("the remote is listed")
+                    .fingerprint
+                    .clone(),
+            },
+            None => LandingMachine::ThisMachine,
+        };
+        memory.remember(LandingChoice::Workspace(LandingWorkspace {
+            machine,
+            workspace_id: workspace.id.clone(),
+            path: workspace.path.clone(),
+        }));
+    }
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::LandingMemory(
+            Box::new(memory),
+        )))
+        .expect("tell what was chosen");
+}
+
+/// The Landing's Server answers that it stands in `place`, having been asked
+/// since anything was last taken of what the Application asks again.
+pub fn landing_server_answers(
+    application: &mut Application,
+    place: shaman::protocol::ResolvedWorkspace,
+) {
+    let landing = application.client_model().landing_origin().clone();
+    let asked = application.take_asked_again();
+    let request_id = asked
+        .iter()
+        .find_map(|asked| match asked {
+            ApplicationTransition::ResolveWorkspace {
+                origin,
                 surface: shaman::tui::WorkspaceResolutionSurface::Landing,
                 request_id,
-                result: Ok(shaman::protocol::ResolvedWorkspace::directory(
-                    directory.to_path_buf(),
-                )),
-            })
-            .expect("resolve where the landing stands");
+                ..
+            } if *origin == landing => Some(*request_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the landing's server is asked: {asked:?}"));
+    application
+        .handle_event(ApplicationEvent::WorkspaceResolved {
+            origin: landing,
+            surface: shaman::tui::WorkspaceResolutionSurface::Landing,
+            request_id,
+            result: Ok(place),
+        })
+        .expect("resolve where the landing stands");
+}
+
+/// The reader chooses `workspace` in the Workspace Picker, on the machine the
+/// Landing stands on, and its Server answers.
+pub fn workspace_is_chosen(application: &mut Application, workspace: &Workspace) {
+    let ApplicationTransition::ListWorkspaces(request) = application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            shaman::tui::SemanticCommandId::WorkspaceList,
+        )))
+        .expect("open the workspace picker")
+    else {
+        panic!("opening the picker lists the workspaces");
+    };
+    application
+        .handle_event(ApplicationEvent::WorkspacesListed {
+            request,
+            listing: workspace_listing(vec![workspace.clone()]),
+        })
+        .expect("list the one workspace");
+    type_terminal_text(
+        application,
+        &workspace
+            .path
+            .file_name()
+            .expect("it is named")
+            .to_string_lossy(),
+    );
+    let ApplicationTransition::DetachSessionAndResolveWorkspace {
+        origin, request_id, ..
+    } = key(application, KeyCode::Enter)
+    else {
+        panic!("choosing a workspace asks its server to resolve it");
+    };
+    application
+        .handle_event(ApplicationEvent::WorkspaceResolved {
+            origin,
+            surface: shaman::tui::WorkspaceResolutionSurface::WorkspacePicker,
+            request_id,
+            result: Ok(shaman::protocol::ResolvedWorkspace {
+                workspace: workspace.clone(),
+                ..shaman::protocol::ResolvedWorkspace::directory(workspace.path.clone())
+            }),
+        })
+        .expect("resolve the workspace");
+}
+
+/// The Landing's machine lists no Workspace, and no Session worked in any.
+pub fn nothing_is_there(application: &mut Application) {
+    let landing = application.client_model().landing_origin().clone();
+    let mut asked = Vec::new();
+    for event in [
+        ManagedEvent::WorkspaceListing(workspace_listing(Vec::new())),
+        // Has the Sessions there listed anew.
+        ManagedEvent::SessionCreated(shaman::protocol::SessionCreated {
+            session_id: SessionId::new(),
+        }),
+    ] {
+        asked.push(
+            application
+                .handle_event(ApplicationEvent::OriginCatalog {
+                    origin: landing.clone(),
+                    event,
+                })
+                .expect("tell what is there"),
+        );
+        asked.extend(application.take_asked_again());
     }
+    let request = asked
+        .into_iter()
+        .filter_map(|asked| match asked {
+            ApplicationTransition::ListSessions(request) if *request.origin() == landing => {
+                Some(request)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("the sessions there are asked for");
+    application
+        .handle_event(ApplicationEvent::SessionsListed {
+            request,
+            sessions: Vec::new(),
+        })
+        .expect("list no session");
 }
 
 pub fn enter_session(
     application: &mut Application,
     workspace: &std::path::Path,
 ) -> (SessionId, SessionSnapshot) {
-    if application.client_model().landing_origin() != &Origin::Local {
+    if application.client_model().landing_is_being_found() {
         landing_is_resolved(application, workspace);
     }
     application

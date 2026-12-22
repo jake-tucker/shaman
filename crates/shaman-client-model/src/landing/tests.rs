@@ -194,26 +194,6 @@ fn following_a_session_that_moved_keeps_the_worktree_intent() {
 }
 
 #[test]
-fn each_origin_keeps_where_its_landing_last_stood() {
-    let mut model = model();
-    model.adopt_landing(in_a_repository(root(), root(), "main"));
-    act(&mut model, ReaderAct::MoveLanding(studio()));
-    let far = PathBuf::from("/studio/work");
-    model.landing_mut().stand_on(
-        &studio(),
-        (Workspace::directory(far.clone()), Some(far.clone())),
-    );
-    assert_eq!(model.landing().execution_directory(), Some(far.as_path()));
-    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
-    model.landing_mut().stand_on(
-        &Origin::Local,
-        (Workspace::directory(PathBuf::from(".")), None),
-    );
-    assert_eq!(model.landing().execution_directory(), Some(root()));
-    assert_eq!(model.landing().workspace().path, root());
-}
-
-#[test]
 fn the_readings_are_the_workspace_then_its_checkout_state_then_a_pending_intent() {
     let mut model = model();
     model.adopt_landing(in_a_repository(root(), &root().join("crates"), "main"));
@@ -255,7 +235,7 @@ fn the_machine_leads_and_a_workspace_resolving_is_named_alone() {
     let mut model = model();
     act(&mut model, ReaderAct::MoveLanding(studio()));
     let chosen = Workspace::directory(PathBuf::from("/studio/chosen"));
-    let readings = model.landing_readings(Some(LandingWait::Chosen(&chosen)));
+    let readings = model.landing_readings(Some(&chosen));
     assert_eq!(readings[0], machine(&studio(), "On studio"));
     assert!(
         matches!(&readings[1], LandingReading::Workspace { workspace, .. } if workspace.path == chosen.path)
@@ -297,11 +277,7 @@ fn the_machine_is_said_first_while_there_is_another_to_choose_whatever_the_landi
         (gone, None),
         (
             ResolvedWorkspace::directory(root().to_path_buf()),
-            Some(LandingWait::Chosen(&chosen)),
-        ),
-        (
-            ResolvedWorkspace::directory(root().to_path_buf()),
-            Some(LandingWait::Opening),
+            Some(&chosen),
         ),
     ] {
         let mut model = model();
@@ -352,6 +328,9 @@ fn a_landing_that_stands_nowhere_says_its_machine_and_to_choose_a_workspace() {
     studio_alone.capabilities = Some(vec![PeerCapability::SessionsRead]);
     own_lifecycle(&mut model, ManagedEvent::Remotes(vec![studio_alone]));
     act(&mut model, ReaderAct::MoveLanding(studio()));
+    finding::tests::list(&mut model, &studio(), Vec::new());
+    finding::tests::list_sessions(&mut model, &studio(), Vec::new());
+    assert!(model.next_landing_step().is_none());
     let readings = model.landing_readings(None);
     assert_eq!(
         readings,
@@ -428,7 +407,7 @@ fn a_prompt_waits_where_a_remote_has_yet_to_say_where_it_would_begin() {
     assert_eq!(send(&mut model), ClientTransition::Continue);
     assert_eq!(
         model.composer_line(),
-        Some("studio hasn't said where this would begin; choose a workspace to begin in")
+        Some("The workspace is still resolving; this waits until its server answers")
     );
     assert_eq!(
         model.drafts().text(&crate::draft::DraftKey::Landing),
@@ -437,6 +416,7 @@ fn a_prompt_waits_where_a_remote_has_yet_to_say_where_it_would_begin() {
     assert!(model.provisional().is_none());
 
     model.adopt_landing(in_a_repository(root(), root(), "main"));
+    assert_eq!(model.composer_line(), None, "it holds no longer");
     assert!(matches!(
         send(&mut model),
         ClientTransition::CreateSession { .. }

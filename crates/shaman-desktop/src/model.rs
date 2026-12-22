@@ -126,7 +126,7 @@ impl Window {
     }
 
     /// A run began, its client just attached: the window lists this machine's Sessions, asks its Server where its Landing
-    /// stands where it has never asked, and stays in the Session it had open, if any, as a run that ended left it,
+    /// stands where it has yet to be told, and stays in the Session it had open, if any, as a run that ended left it,
     /// asking the new run to attach it afresh. A Session keeps its id
     /// across Servers, so it is attached afresh from whichever Server this run's is, and the reading judged as after
     /// the loss the run's end noted: what a stop withdrew comes back to the composer. One this run's Server does not
@@ -158,7 +158,6 @@ impl Window {
                 asks.push(owed::opening(route.clone()));
             }
         }
-        asks.extend(self.resolve_landing());
         if self.metrics.is_open() {
             asks.extend(self.ask_metrics_reads(true));
         }
@@ -181,6 +180,7 @@ impl Window {
         self.model.reset_pairing();
         self.close_invite();
         self.replier = None;
+        self.resolution.cancel(WorkspaceResolutionSurface::Landing);
         self.restart.clear();
         self.update.surface = crate::update::Surface::Closed;
         self.close_wsl_quietly();
@@ -235,6 +235,7 @@ impl Window {
             // What the model asks of the updater stays its own until a run can carry it out.
             return;
         }
+        asks.extend(self.find_where_the_landing_stands());
         asks.extend(self.update_asks());
         asks.extend(self.wsl_asks());
         asks.extend(self.relay_asks());
@@ -289,6 +290,7 @@ impl Window {
             let request = self.model.sidebar_mut().retry_origin(origin);
             asks.push(Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request)));
         }
+        asks.extend(self.find_where_the_landing_stands());
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
         self.collect_visible_visual_asks(&mut asks);
@@ -794,19 +796,6 @@ impl Window {
             self.visuals.clear_transient_failures_for_origin(&origin);
             self.skill_catalog.clear_origin(&origin);
             self.carry_on_pickers_after_recovery(&origin, &mut asks);
-            if *self.model.landing_origin() == origin && self.model.resolves_places_on(&origin) {
-                // One lost with the connection may have been refused before the loss was known.
-                let deferred = self.resolution.take_deferred_remote_landing(&origin);
-                if (deferred
-                    || self
-                        .resolution
-                        .is_pending(WorkspaceResolutionSurface::Landing)
-                    || !self.model.landing().remembers(&origin))
-                    && !self.resolution.awaits_a_choice()
-                {
-                    asks.push(self.resolve_landing_on(origin));
-                }
-            }
         }
         asks.extend(self.listing_asks());
         let after_origins = self.catalog_origins();
@@ -1081,7 +1070,6 @@ impl Window {
         if let Some(ask) = self.dialogs.cleanup_origin(origin) {
             self.reply(vec![ask]);
         }
-        self.resolution.remove_deferred_remote(origin);
         self.skill_catalog.clear_origin(origin);
         self.metrics.leave_machine(origin);
         self.abandon_uploads_for_origin(origin);
@@ -1101,7 +1089,6 @@ impl Window {
         }
         if ending.sent_the_landing_home {
             asks.extend(self.follow_moved_landing());
-            asks.push(self.resolve_landing_on(Origin::Local));
         }
         if ending.took_the_view {
             self.stand_at_the_landing(tx);
@@ -1193,7 +1180,6 @@ impl Window {
             if let Some(menu) = &mut self.sidebar.unreachable_menu {
                 renames.apply_origin(&mut menu.origin);
             }
-            self.resolution.rename_origins(&renames);
             if let Some(composing) = &mut self.composing {
                 renames.apply_draft_key(composing);
             }
@@ -1368,9 +1354,8 @@ impl Window {
     }
 
     /// Shows the Landing on `origin`, as choosing one of the machines `/connect` offers does, leaving the Session open
-    /// or claimed in its place. Where it stands on another, it moves: it stands where it last stood on `origin`, whose
-    /// Server is asked where that is now, or as it answers where it can't be, and Remote catalog streams are
-    /// reconciled. What the Sidebar is narrowed to is left alone.
+    /// or claimed in its place. Where it stands on another, it moves, finding where on `origin` it stands
+    /// ([`Self::find_where_the_landing_stands`]), and Remote catalog streams are reconciled. What the Sidebar is narrowed to is left alone.
     pub(crate) fn move_landing(&mut self, origin: Origin) {
         self.leave_machine_choice();
         if *self.model.landing_origin() == origin {
@@ -1389,16 +1374,11 @@ impl Window {
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
         let mut asks = self.close_all_pickers();
-        let moved = self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin.clone())));
+        let moved = self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin)));
         asks.extend(self.follow_moved_landing());
         self.composer_completion.reset();
         asks.push(owed::moving_landing(self.catalog_origins()));
         asks.extend(owed::owed(moved));
-        if self.model.resolves_places_on(&origin) {
-            asks.push(self.resolve_landing_on(origin));
-        } else {
-            self.resolution.defer_remote_landing(origin);
-        }
         self.sync_diffs();
         self.reply(asks);
         self.hand_draft_over(crate::composer::Caret::End);
@@ -1739,7 +1719,7 @@ impl Window {
         self.sync_composer_skills_and_completion();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
-            landing: self.model.landing_place(self.landing_wait()),
+            landing: self.model.landing_place(self.workspace_landed_in()),
         }));
         let submitted = applied.submitted;
         let mut asks = owed::owed(applied);

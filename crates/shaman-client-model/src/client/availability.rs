@@ -18,6 +18,7 @@ use crate::keys::FocusedSurface;
 use crate::{
     commands::{SemanticCommandId, SemanticReach, descriptor, tui_command_unavailable_message},
     compaction::compaction_refusal_text,
+    landing::CHOOSE_WORKSPACE,
     model_picker::PostureCycle,
     transcript::Grouping,
 };
@@ -599,6 +600,8 @@ impl ClientModel {
                     CommandAvailability::Unavailable(
                         "Start a new session before choosing a worktree".to_owned(),
                     )
+                } else if self.landing_stands_nowhere() {
+                    CommandAvailability::Unavailable(CHOOSE_WORKSPACE.to_owned())
                 } else {
                     CommandAvailability::Available
                 }

@@ -390,13 +390,71 @@ pub(crate) fn opens_at_home(rt: &mut Runtime<Window>) {
     );
 }
 
+/// The reader has been on `origin`, chosen the Workspace at `directory` there, and come back to where the Landing stands.
+pub(crate) fn chose_on(
+    window: &mut Window,
+    origin: shaman_protocol::Origin,
+    directory: &std::path::Path,
+) {
+    use shaman_client_model::entrance::{ClientEvent, ReaderAct};
+    let stands_on = window.model.landing_origin().clone();
+    let stands_in = shaman_protocol::ResolvedWorkspace {
+        workspace: window.model.landing().workspace().clone(),
+        ..shaman_protocol::ResolvedWorkspace::directory(window.model.landing().source_directory())
+    };
+    let _ = window.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin)));
+    window
+        .model
+        .adopt_landing(shaman_protocol::ResolvedWorkspace::directory(
+            directory.to_path_buf(),
+        ));
+    let _ = window.apply(ClientEvent::Reader(ReaderAct::RememberLandingWorkspace));
+    let _ = window.apply(ClientEvent::Reader(ReaderAct::MoveLanding(stands_on)));
+    window.model.adopt_landing(stands_in);
+}
+
+/// The Server of the machine the Landing stands on lists no Workspace, and no Session worked in any.
+pub(crate) fn nothing_is_there(rt: &mut Runtime<Window>) {
+    let origin = rt.state.model.landing_origin().clone();
+    hand(
+        rt,
+        shaman_client_runtime::RuntimeEvent::Catalog {
+            origin: origin.clone(),
+            event: ManagedEvent::WorkspaceListing(shaman_protocol::WorkspaceListing {
+                revision: shaman_protocol::WorkspaceListingRevision {
+                    run: Default::default(),
+                    changes: 1,
+                },
+                workspace_paths: Default::default(),
+                workspaces: Vec::new(),
+            }),
+        },
+    );
+    rt.update(move |window, _| {
+        let sidebar = window.model.sidebar_mut();
+        sidebar.catch_up_origin(origin.clone());
+        for request in sidebar.take_listing_requests() {
+            if *request.origin() == origin {
+                sidebar.load(&request, Vec::new());
+            }
+        }
+        window.reply(Vec::new());
+    });
+    rt.frame(0.0);
+}
+
+/// The number of the ask the window has yet to be answered where it opens.
+pub(crate) fn asked_where_it_opens(rt: &Runtime<Window>) -> u64 {
+    assert!(rt.state.model.landing().is_opening());
+    rt.state
+        .resolution
+        .awaited(shaman_client_model::workspaces::WorkspaceResolutionSurface::Landing)
+        .expect("the window asked where it opens, and waits on the answer")
+}
+
 /// The window's Server answering that it opens in `resolved`, which the window, attached, waits to be told.
 pub(crate) fn opens_in(rt: &mut Runtime<Window>, resolved: shaman_protocol::ResolvedWorkspace) {
-    let request_id = rt
-        .state
-        .resolution
-        .awaited_opening_place()
-        .expect("the window asked where it opens, and waits on the answer");
+    let request_id = asked_where_it_opens(rt);
     hand(
         rt,
         shaman_client_runtime::RuntimeEvent::WorkspaceResolved {

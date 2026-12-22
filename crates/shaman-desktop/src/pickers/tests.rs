@@ -574,11 +574,7 @@ fn choosing_a_workspace_shows_it_beside_spinner_keeps_send_waiting_and_recovers_
 fn a_workspace_chosen_before_the_window_knows_where_it_opens_is_where_it_stands() {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
-    let opening_id = rt
-        .state
-        .resolution
-        .awaited_opening_place()
-        .expect("the window asked where it opens");
+    let opening_id = crate::testing::asked_where_it_opens(&rt);
     asked(&mut replies);
 
     rt.update(|window, _| window.open_workspace_picker());
@@ -612,8 +608,8 @@ fn a_workspace_chosen_before_the_window_knows_where_it_opens_is_where_it_stands(
         })
         .expect("choosing a Workspace asks to resolve it");
     assert_eq!(
-        rt.state.resolution.awaited_opening_place(),
-        Some(opening_id),
+        crate::testing::asked_where_it_opens(&rt),
+        opening_id,
         "a choice the Server may refuse leaves the window its opening place"
     );
 

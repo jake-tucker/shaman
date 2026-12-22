@@ -8810,9 +8810,17 @@ fn an_opening_cut_off_with_this_machines_server_is_attached_again_as_one_answers
     fail_opening_session(&mut application, target, "connection reset");
     crate::tui_rendering::support::own_server_answers_as(&mut application, uuid::Uuid::new_v4());
 
-    assert_eq!(
-        application.take_asked_again(),
-        [ApplicationTransition::AttachSession(local_session(target))]
+    let asked = application.take_asked_again();
+    assert!(
+        matches!(
+            asked.as_slice(),
+            [
+                ApplicationTransition::AttachSession(attached),
+                // Nor had it said where the Landing stands.
+                ApplicationTransition::ResolveWorkspace { .. },
+            ] if *attached == local_session(target)
+        ),
+        "{asked:?}"
     );
 }
 

@@ -12,7 +12,7 @@ use shaman_client_model::working::WorkingState;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     AfterWorktreeCreation, CheckoutKind, CreateSessionRequest, ExecutionDirectory,
-    ExecutionDirectoryStatus, InitialPrompt, LandingPage, PrepareCheckoutRequest,
+    ExecutionDirectoryStatus, InitialPrompt, LandingPage, Origin, PrepareCheckoutRequest,
     PrepareCheckoutResult, SessionReference, SessionTimestamp, Workspace,
 };
 
@@ -168,16 +168,16 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
     }
 }
 
-/// Only its opening asks where the window opens. Once told, a window whose Landing goes to a Remote and back asks
-/// where it stands on its own Server, as any move does; should its run end before that is answered, the next run
-/// asks that again and never for the Workspace most recently worked in, which would move the Landing from where the
-/// reader left it.
+/// Only its opening asks where the window opens. Once told, a window whose Landing goes to a Remote and back finds
+/// where it stands on its own Server, as any move does; should its run end before that is answered, the next run asks
+/// that again and never for the Workspace most recently worked in.
 #[test]
 fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stands() {
     let root = repository_root();
     let (mut rt, mut replies) = landed_in(fixtures::in_a_repository(&root, &root, "main"));
     let studio = Origin::Remote("studio".to_owned());
     rt.update(move |window, _| {
+        window.remember_landed(LandedBy::Choice);
         fixtures::remotes(
             window,
             vec![fixtures::remote(
@@ -190,32 +190,30 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
     });
     rt.update(|window, _| window.move_landing(Origin::Local));
     settled(&mut rt);
-    asked(&mut replies);
-    assert!(
-        !rt.state.resolution.is_answered(),
-        "the turn back asked where the Landing stands, and is not answered yet"
-    );
+    let stands_in = |asks: Vec<crate::run::Ask>| {
+        assert!(
+            !asks.iter().any(|ask| matches!(
+                ask,
+                Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
+            )),
+            "the window opened long ago: {asks:?}"
+        );
+        asks.iter().find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                origin: Origin::Local,
+                surface: WorkspaceResolutionSurface::Landing,
+                request,
+                ..
+            }) => Some(request.path.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(stands_in(asked(&mut replies)).as_ref(), Some(&root));
+    assert!(rt.state.model.landing_is_being_found(), "unanswered");
 
     rt.update(|window, _| window.end_run());
     let mut replies = running(&mut rt);
-    let asks = asked(&mut replies);
-    assert!(
-        !asks.iter().any(|ask| matches!(
-            ask,
-            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
-        )),
-        "the window opened long ago: {asks:?}"
-    );
-    let stands_in = asks.iter().find_map(|ask| match ask {
-        Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            origin: Origin::Local,
-            surface: WorkspaceResolutionSurface::Landing,
-            request,
-            ..
-        }) => Some(request.path.clone()),
-        _ => None,
-    });
-    assert_eq!(stands_in, Some(root), "it asks where its Landing stands");
+    assert_eq!(stands_in(asked(&mut replies)), Some(root));
 }
 
 /// A reader who opens a Session before the window has been told where it opens has chosen nowhere for the Landing to
@@ -1104,7 +1102,7 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
     let Opened { mut rt, .. } = opened();
     let mut first_replies = running(&mut rt);
     let first = resolution_id(asked(&mut first_replies)).expect("run 1 asks for resolution");
-    assert!(!rt.state.resolution.is_answered());
+    assert!(rt.state.model.landing_is_being_found());
 
     // Run 1 ends before WorkspaceResolved arrives; run 2 asks again with a new request id.
     rt.update(|window, _| window.end_run());
@@ -1123,7 +1121,7 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
             result: Ok(ResolvedWorkspace::directory(stale_root.clone())),
         },
     );
-    assert!(!rt.state.resolution.is_answered());
+    assert!(rt.state.model.landing_is_being_found());
     assert_ne!(
         rt.state.model.landing().execution_directory(),
         Some(stale_root.as_path())
@@ -1140,7 +1138,7 @@ fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered(
             result: Ok(fixtures::in_a_repository(&root, &root, "main")),
         },
     );
-    assert!(rt.state.resolution.is_answered());
+    assert!(!rt.state.model.landing_is_being_found());
     assert_eq!(
         rt.state.model.landing().execution_directory(),
         Some(root.as_path())

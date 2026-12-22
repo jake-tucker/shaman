@@ -245,6 +245,13 @@ fn a_paused_remote_keeps_its_open_transcript_and_one_row_for_its_sessions() {
 fn looking_into_a_paused_remote_says_why_there_is_nothing_and_asks_it_nothing() {
     let (Opened { mut rt, .. }, mut replies) = asking("landing");
     grants(&mut rt, paused());
+    rt.update(|window, _| {
+        crate::testing::chose_on(
+            window,
+            Origin::Remote("studio".to_owned()),
+            &fixtures::workspace(),
+        );
+    });
     let _ = asked(&mut replies);
     rt.update(|window, _| window.move_landing(Origin::Remote("studio".to_owned())));
     settled(&mut rt);
@@ -407,12 +414,7 @@ fn where_browsing_is_not_allowed_a_listed_workspace_is_begun_in_without_asking()
             .iter()
             .any(|request| matches!(request, RuntimeRequest::ResolveWorkspace { .. }))
     );
-    assert!(
-        rt.state
-            .model
-            .landing()
-            .remembers(&Origin::Remote("studio".to_owned()))
-    );
+    assert!(!rt.state.model.landing_stands_nowhere() && !rt.state.model.landing_is_being_found());
     assert!(find(&rt, "reading-workspace").is_some());
 }
 
@@ -430,6 +432,7 @@ fn a_landing_that_stands_nowhere_there_says_to_choose_a_workspace() {
         ),
     );
     rt.update(|window, _| window.move_landing(Origin::Remote("studio".to_owned())));
+    crate::testing::nothing_is_there(&mut rt);
     settled(&mut rt);
     assert!(!runtime(&mut replies).iter().any(|request| matches!(
         request,

@@ -16,7 +16,6 @@ use crate::{
     entrance::{Applied, ClientTransition, SubmissionOutcome},
     events::SessionEvent,
     landing::CHOOSE_WORKSPACE,
-    remotes::machine_label,
     session::SessionEventTaken,
     submission::{
         ClaimState, CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt,
@@ -39,6 +38,12 @@ pub(crate) fn is_remote_unreachable_code(code: Option<SessionErrorCode>) -> bool
                 | SessionErrorCode::ServerUnreachable
         )
     )
+}
+
+/// What a reader sending a Prompt from a Landing still waiting on the
+/// Workspace `name` is told.
+pub(crate) fn still_resolving(name: &str) -> String {
+    format!("{name} is still resolving; this waits until its server answers")
 }
 
 impl ClientModel {
@@ -191,9 +196,7 @@ impl ClientModel {
         if key == DraftKey::Landing
             && let Some(name) = &landing.resolving
         {
-            self.say(format!(
-                "{name} is still resolving; this waits until its server answers"
-            ));
+            self.say(still_resolving(name));
             return nothing;
         }
         // A Session begun from an issue needs no words of the reader's own.
@@ -231,19 +234,6 @@ impl ClientModel {
             && landing.execution_directory.is_none()
         {
             self.say_where_to_begin();
-            return nothing;
-        }
-        // A Remote the Landing never stood on has yet to say where that is,
-        // and would begin the Session wherever its own Server runs.
-        if !matches!(key, DraftKey::Session(_))
-            && landing.new_worktree.is_none()
-            && landing.execution_directory.as_deref() == Some(Path::new("."))
-            && !self.landing.remembers(&self.landing_origin)
-        {
-            self.say(format!(
-                "{} hasn't said where this would begin; choose a workspace to begin in",
-                machine_label(&self.landing_origin)
-            ));
             return nothing;
         }
         if !matches!(key, DraftKey::Session(_))

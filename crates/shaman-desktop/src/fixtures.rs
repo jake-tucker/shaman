@@ -724,11 +724,14 @@ pub(crate) fn reads_branch(
     });
 }
 
-/// The window's Landing standing on `origin`, as the reader moving it does.
+/// The window's Landing standing on `origin`, as the reader moving it does, in the fixtures' Workspace there.
 pub(crate) fn landing_moved(window: &mut Window, origin: Origin) {
     let _ = window.model.apply(ClientEvent::Reader(
         shaman_client_model::entrance::ReaderAct::MoveLanding(origin),
     ));
+    window
+        .model
+        .adopt_landing(shaman_protocol::ResolvedWorkspace::directory(workspace()));
 }
 
 /// A paired Remote named `name`, keyed by `fingerprint`, standing at `status`.

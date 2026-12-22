@@ -13,8 +13,8 @@
 //!   it while the claim stands ([`ClientModel::take_checkout_prepared`]), and
 //!   once the claim is let go of the Landing goes back where it stood unless
 //!   `worktree.afterCreation` says to stay ([`ClientModel::return_landing`]).
-//! - Moving the Landing stands it where it last stood on the Server it moves
-//!   to ([`Landing::stand_on`]).
+//! - Moving the Landing finds it a Workspace to stand in on the Server it
+//!   moves to ([`finding`]).
 //!
 //! Which resolution a Client is waiting on, and the pickers that choose where
 //! to go, are still each Client's own.
@@ -33,7 +33,7 @@ use shaman_protocol::{
 
 use crate::{
     checkouts_and_paths::{CheckoutStateReading, CheckoutsAndPaths},
-    client::ClientModel,
+    client::{ClientModel, still_resolving},
     commands::SemanticCommandId,
     entrance::Applied,
     issues::plain::one_line_within,
@@ -42,13 +42,20 @@ use crate::{
     submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
 };
 
+pub(crate) mod finding;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// What the Landing says where it stands nowhere on a Remote that does not let
-/// this side ask what stands at a directory there
+pub use finding::LandingStep;
+pub(crate) use finding::is_nowhere;
+use finding::{Finding, Way, nowhere};
+
+/// What the Landing says where it stands nowhere on its machine
 /// ([`ClientModel::landing_stands_nowhere`]).
 pub const CHOOSE_WORKSPACE: &str = "Choose a workspace to start a session";
+
+/// What a Workspace still being found is called.
+const UNKNOWN_WORKSPACE: &str = "The workspace";
 
 /// An Execution Directory remembered for a Workspace, with whether it could
 /// be worked in as its Server last said.
@@ -105,6 +112,12 @@ pub struct Landing {
     /// in force then keeps it in the new Worktree; choosing a location
     /// outright forgets it.
     returns: Option<Stood>,
+    /// How the Landing is finding where to stand on its machine, until it
+    /// stands somewhere.
+    finding: Option<Finding>,
+    /// The directory a Client with none of its own to begin in opens in where
+    /// nowhere was worked in, until the Landing first stands on this machine.
+    opens_in: Option<PathBuf>,
     /// The Workspace and Execution Directory the Landing last stood in on each
     /// Origin.
     workspaces: HashMap<Origin, Workspace>,
@@ -190,6 +203,8 @@ impl Landing {
             execution_status: ExecutionDirectoryStatus::Available,
             new_worktree: None,
             returns: None,
+            finding: None,
+            opens_in: None,
             workspaces: HashMap::from([(Origin::Local, Workspace::directory(path.clone()))]),
             directories: HashMap::from([(Origin::Local, Some(path))]),
             remembered: HashMap::new(),
@@ -454,9 +469,14 @@ impl Landing {
         self.checkouts.get(origin)
     }
 
-    /// Whether the Landing remembers where it stood on `origin`.
-    pub fn remembers(&self, origin: &Origin) -> bool {
-        self.workspaces.contains_key(origin)
+    /// Whether the Landing has yet to stand anywhere on this machine since a
+    /// Client with no directory of its own opened, and is finding where.
+    pub fn is_opening(&self) -> bool {
+        self.opens_in.is_some()
+            && self
+                .finding
+                .as_ref()
+                .is_some_and(|finding| finding.is_by(&Way::Home))
     }
 
     /// The Checkout State of the Worktree the Landing stands in on `origin`:
@@ -484,9 +504,13 @@ impl Landing {
 
     /// Where the Directory Browser is rooted as it opens on `origin`'s Server,
     /// the Landing standing on `current`: the directory the Landing
-    /// would begin a Session in there.
+    /// would begin a Session in there, or its user's home where the Landing
+    /// stands nowhere.
     pub fn browse_root(&self, current: &Origin, origin: &Origin) -> PathBuf {
         if origin == current {
+            if is_nowhere(&self.workspace) {
+                return PathBuf::from("~");
+            }
             return self.source_directory();
         }
         self.directories
@@ -499,18 +523,6 @@ impl Landing {
                     .map(|workspace| workspace.path.clone())
             })
             .unwrap_or_default()
-    }
-
-    /// What a Client asks its own Server as it first attaches: where the
-    /// directory the Landing stands in is.
-    pub fn launch_request(&self) -> ResolveWorkspaceRequest {
-        ResolveWorkspaceRequest {
-            checkout_id: None,
-            remembered_execution_directory: None,
-            workspace_id: None,
-            base: None,
-            path: self.source_directory(),
-        }
     }
 
     /// What resolving where the Landing stands on `origin` asks of its Server:
@@ -570,6 +582,10 @@ impl Landing {
     /// Stands the Landing in `context` on `origin`, as its Server resolved it,
     /// remembering it there; a Worktree intent stands.
     pub fn stand_in(&mut self, origin: &Origin, context: ResolvedWorkspace) {
+        self.finding = None;
+        if *origin == Origin::Local {
+            self.opens_in = None;
+        }
         self.execution_status = context.execution_status.clone();
         self.checkouts
             .insert(origin.clone(), ResolvedCheckout::of(&context));
@@ -651,17 +667,33 @@ impl Landing {
         moved
     }
 
-    /// Stands the Landing where it last stood on `origin` or, where it never
-    /// stood there, in `fallback`.
-    pub fn stand_on(&mut self, origin: &Origin, fallback: (Workspace, Option<PathBuf>)) {
-        let (workspace, directory) = fallback;
-        self.workspace = self.workspaces.get(origin).cloned().unwrap_or(workspace);
+    /// Has the Landing find where on `origin` it stands, by `way`: where it
+    /// last stood there meanwhile, where nobody chose for it to be there, and
+    /// nowhere otherwise.
+    pub(crate) fn stand_on(&mut self, origin: &Origin, way: Way) {
+        let stood = self
+            .workspaces
+            .get(origin)
+            .filter(|_| way == Way::Home)
+            .cloned();
+        self.execution_directory = stood
+            .as_ref()
+            .and_then(|_| self.directories.get(origin).cloned().flatten());
+        self.workspace = stood.unwrap_or_else(nowhere);
         self.execution_status = self
             .remembered(origin, &self.workspace.id)
             .map_or(ExecutionDirectoryStatus::Available, |remembered| {
                 remembered.status.clone()
             });
-        self.execution_directory = self.directories.get(origin).cloned().unwrap_or(directory);
+        self.finding = Some(Finding::new(way));
+    }
+
+    /// Has a Landing yet to stand anywhere find where from the start, what its
+    /// Server said until now standing no longer.
+    pub(crate) fn find_again(&mut self) {
+        if let Some(finding) = &mut self.finding {
+            finding.begin_again();
+        }
     }
 
     /// Forgets everything remembered of `origin`, whose Pairing ended.
@@ -731,20 +763,6 @@ impl Landing {
     }
 }
 
-/// What a Landing waits on its Server to say before a Session may begin
-/// from it. Which a Client is waiting on is its own to know; what the
-/// Landing reads meanwhile, and what a Prompt sent meanwhile is told, are
-/// written here once.
-#[derive(Clone, Copy, Debug)]
-pub enum LandingWait<'a> {
-    /// A Workspace chosen in a picker, still resolving: the Landing names
-    /// it alone.
-    Chosen(&'a Workspace),
-    /// Where a Client that opened with no directory of its own opens: the
-    /// Landing has no Workspace to name yet.
-    Opening,
-}
-
 /// What put the Landing in a Workspace whose Server is asked to resolve it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LandedBy {
@@ -768,8 +786,8 @@ pub enum LandingReading<'a> {
         workspace: &'a Workspace,
         label: String,
     },
-    /// The Landing waits on its Server to say where it stands (see
-    /// [`LandingWait`]).
+    /// The Landing waits on its Server to say where it stands: in the
+    /// Workspace chosen, or in one yet to be found.
     Resolving,
     /// The Execution Directory cannot be worked in.
     Unavailable,
@@ -821,18 +839,19 @@ impl ClientModel {
     }
 
     /// Where the Landing stands, as the model is handed it for a Prompt
-    /// submitted from it, `wait` being what it waits on its Server to say,
-    /// where it does: a Workspace chosen by the name a reader knows it by,
-    /// and one a Client has yet to open in as the workspace it is.
-    pub fn landing_place(&self, wait: Option<LandingWait<'_>>) -> LandingPlace {
-        self.landing.place(wait.map(|wait| {
-            match wait {
-                LandingWait::Chosen(workspace) => self
-                    .checkouts_and_paths()
-                    .workspace_name(self.landing_origin(), &workspace.path),
-                LandingWait::Opening => "The workspace".to_owned(),
-            }
-        }))
+    /// submitted from it, `chosen` being a Workspace its Server has yet to
+    /// resolve, by the name a reader knows it by.
+    pub fn landing_place(&self, chosen: Option<&Workspace>) -> LandingPlace {
+        let resolving = chosen
+            .map(|workspace| {
+                self.checkouts_and_paths()
+                    .workspace_name(self.landing_origin(), &workspace.path)
+            })
+            .or_else(|| {
+                self.landing_is_being_found()
+                    .then(|| UNKNOWN_WORKSPACE.to_owned())
+            });
+        self.landing.place(resolving)
     }
 
     /// Whether the Landing goes on standing in a Worktree created for the
@@ -857,14 +876,12 @@ impl ClientModel {
     /// its claim, the Landing first going back where that claim moved it
     /// from. Answers the claim let go of.
     ///
-    /// What the reader was told while a Remote had yet to say where the
-    /// Landing stands on it holds no longer.
+    /// What a reader who tried to begin sooner was told holds no longer.
     pub fn adopt_landing(&mut self, context: ResolvedWorkspace) -> Option<ProvisionalSession> {
-        if !self.landing.remembers(self.landing_origin()) {
-            self.landing.unsaid = None;
-            if self.open().route().is_none() {
-                self.clear_composer_line();
-            }
+        if self.composer_line().is_some_and(|said| {
+            said == CHOOSE_WORKSPACE || said == still_resolving(UNKNOWN_WORKSPACE)
+        }) {
+            self.clear_composer_line();
         }
         let released = if self.landing.leaves_intent(&context) {
             // Moving within the Workspace is choosing where in it to work;
@@ -987,9 +1004,10 @@ impl ClientModel {
     /// Landing stands on, where it says so
     /// ([`Self::landing_says_its_machine`]), then the Workspace by its
     /// presented root, or the way to choose one where the Landing stands
-    /// nowhere. While the Landing waits on a Workspace chosen, they name it
-    /// alone, its Server yet to answer, and while it waits to be told where it
-    /// opens they name none.
+    /// nowhere. While its Server has yet to resolve the Workspace `chosen`,
+    /// they name it alone, and while one is still being found they name none:
+    /// that it is, or nothing where that Server is out of reach, which is said
+    /// elsewhere.
     /// Otherwise they go on: `unavailable` where the Execution Directory cannot
     /// be worked in; the Worktree's Checkout State, where it has one; the
     /// subdirectory, while the Landing stands in one; and a pending Worktree
@@ -998,7 +1016,7 @@ impl ClientModel {
     /// way to choose a working copy.
     pub fn landing_readings<'a>(
         &'a self,
-        wait: Option<LandingWait<'a>>,
+        chosen: Option<&'a Workspace>,
     ) -> Vec<LandingReading<'a>> {
         let origin = self.landing_origin();
         let known = self.checkouts_and_paths();
@@ -1017,18 +1035,22 @@ impl ClientModel {
                     .map_or_else(|| THIS_MACHINE.to_owned(), |name| format!("On {name}")),
             });
         }
+        if let Some(workspace) = chosen {
+            readings.push(LandingReading::Workspace {
+                workspace,
+                label: label(workspace),
+            });
+            readings.push(LandingReading::Resolving);
+            return readings;
+        }
         if self.landing_stands_nowhere() {
             readings.push(LandingReading::ChooseWorkspace);
             return readings;
         }
-        if let Some(wait) = wait {
-            if let LandingWait::Chosen(workspace) = wait {
-                readings.push(LandingReading::Workspace {
-                    workspace,
-                    label: label(workspace),
-                });
+        if self.landing_is_being_found() {
+            if self.landing_server_answers() {
+                readings.push(LandingReading::Resolving);
             }
-            readings.push(LandingReading::Resolving);
             return readings;
         }
         let landing = &self.landing;

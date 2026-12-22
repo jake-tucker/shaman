@@ -765,6 +765,7 @@ fn everything_else_stays_live_while_a_relay_needs_a_login_or_is_unreachable() {
         .expect("list the paired remotes");
     press(&mut application, KeyCode::Up);
     press(&mut application, KeyCode::Enter);
+    crate::tui_rendering::support::landing_is_resolved(&mut application, &std::env::temp_dir());
     type_terminal_text(&mut application, "local work begins");
     assert_ne!(
         application

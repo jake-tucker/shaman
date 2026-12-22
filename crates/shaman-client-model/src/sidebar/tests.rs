@@ -20,7 +20,7 @@ fn workspace(name: &str) -> Workspace {
     Workspace::directory(root().join(name))
 }
 
-fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListItem {
+pub(crate) fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListItem {
     SessionListItem::Readable(Box::new(SessionSummary {
         linked_issues: Vec::new(),
         linked_pull_requests: Vec::new(),

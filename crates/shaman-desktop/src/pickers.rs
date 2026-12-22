@@ -21,7 +21,7 @@ use shaman_client_model::entrance::{
     SemanticSessionCommand,
 };
 use shaman_client_model::keys::FocusedSurface;
-use shaman_client_model::landing::LandedBy;
+use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy};
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
@@ -591,14 +591,10 @@ impl Window {
         self.reply(asks);
     }
 
-    /// Where the Directory Browser starts when opened: the Landing's current Execution Directory, or its Workspace
-    /// path when there is no working copy yet.
+    /// Where the Directory Browser starts when opened: where the Landing stands.
     fn directory_browser_start(&self) -> PathBuf {
-        let landing = self.model.landing();
-        landing
-            .execution_directory()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| landing.workspace().path.clone())
+        let origin = self.model.landing_origin();
+        self.model.landing().browse_root(origin, origin)
     }
 
     /// Opens the Worktree Selector for the Landing's Repository ("Choose worktree").
@@ -611,7 +607,11 @@ impl Window {
                 .say("Start a new session before choosing a worktree".to_owned());
             return;
         }
-        if self.landing_wait().is_some() {
+        if self.landing_is_resolving() {
+            return;
+        }
+        if self.model.landing_stands_nowhere() {
+            self.model.say(CHOOSE_WORKSPACE.to_owned());
             return;
         }
         self.leave_aside();

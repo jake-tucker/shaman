@@ -7,8 +7,8 @@ use std::path::Path;
 use crate::tui_rendering::support::{
     SIZES, add_activity, application_looking_at_studio, approval_activity, assert_says,
     assert_says_nothing_of, buffer_rows, deliver_remotes, deliver_settings, invoke, key,
-    landing_is_resolved, left_click_at, model_descriptor, named_workspace_path,
-    navigable_session_snapshot, remote_granting, rendered_application_buffer,
+    landing_is_resolved, last_chosen, left_click_at, model_descriptor, named_workspace_path,
+    navigable_session_snapshot, nothing_is_there, remote_granting, rendered_application_buffer,
     rendered_application_rows_at, said, text_position, type_terminal_text, workspace_listing,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -143,7 +143,7 @@ fn a_remote_that_limits_nothing_is_worked_with_as_ever() {
     for grant in [None, Some(PeerGrantPreset::Full.grant())] {
         let mut application = looking_at(grant);
         let landing = said(&application, (140, 40));
-        assert!(landing.contains("On studio · ."), "{landing}");
+        assert!(landing.contains("On studio · "), "{landing}");
         assert!(landing.contains("Type a prompt"), "{landing}");
         open_session(
             &mut application,
@@ -543,8 +543,17 @@ fn moving_the_landing_to_a_remote_whose_directories_are_not_read_asks_for_none()
             }),
         })
         .expect("probe the remote");
+    // Chosen while it let its directories be read, and listed no longer.
+    last_chosen(
+        &mut application,
+        &[(
+            studio(),
+            &Workspace::directory(named_workspace_path("atlas")),
+        )],
+    );
     key(&mut application, KeyCode::Down);
     key(&mut application, KeyCode::Enter);
+    nothing_is_there(&mut application);
     let landing = said(&application, (140, 40));
     assert!(
         landing.contains("On studio · Choose a workspace to start a session"),
@@ -575,37 +584,41 @@ fn moving_the_landing_to_a_remote_whose_directories_are_not_read_asks_for_none()
     );
 }
 
-/// Asked where to work before its grant was heard to stop, the Remote refuses:
-/// the Landing stands nowhere until it may be asked again, which it then is.
+/// Asked where to work before its grant was heard to stop, the Remote refuses,
+/// which is the reader's to hear nothing of: it is asked again once it may be.
 #[test]
 fn a_landing_refused_as_it_was_being_resolved_is_resolved_once_that_is_allowed_again() {
     let mut application = looking_at(Some(PeerGrantPreset::Full.grant()));
-    // Turning to it is what `looking_at` did, and its answer is awaited.
-    grants(&mut application, without(PeerCapability::FilesystemRead));
-    application.take_asked_again();
-    for request_id in 0..8 {
+    let atlas = Workspace::directory(named_workspace_path("atlas"));
+    last_chosen(&mut application, &[(studio(), &atlas)]);
+    let asks_where = |application: &mut Application| {
         application
-            .handle_event(ApplicationEvent::WorkspaceResolved {
-                origin: studio(),
-                surface: WorkspaceResolutionSurface::Landing,
-                request_id,
-                result: Err(NO_BROWSING.to_owned()),
+            .take_asked_again()
+            .into_iter()
+            .find_map(|asked| match asked {
+                ApplicationTransition::ResolveWorkspace {
+                    origin, request_id, ..
+                } if origin == studio() => Some(request_id),
+                _ => None,
             })
-            .expect("hear it is refused");
-    }
-    assert!(
-        said(&application, (140, 40)).contains("On studio · Choose a workspace to start a session")
-    );
+    };
+    let request_id = asks_where(&mut application).expect("it is asked");
+    grants(&mut application, without(PeerCapability::FilesystemRead));
+    application
+        .handle_event(ApplicationEvent::WorkspaceResolved {
+            origin: studio(),
+            surface: WorkspaceResolutionSurface::Landing,
+            request_id,
+            result: Err(NO_BROWSING.to_owned()),
+        })
+        .expect("hear it is refused");
+    assert_eq!(asks_where(&mut application), None);
+    let landing = said(&application, (140, 40));
+    assert!(landing.contains("On studio"), "{landing}");
+    assert!(!landing.contains(NO_BROWSING), "{landing}");
 
     grants(&mut application, PeerGrantPreset::Full.grant());
-    let asked = application.take_asked_again();
-    assert!(
-        asked.iter().any(|asked| matches!(
-            asked,
-            ApplicationTransition::ResolveWorkspace { origin, .. } if *origin == studio()
-        )),
-        "{asked:?}"
-    );
+    assert!(asks_where(&mut application).is_some());
 }
 
 /// A bare repository's own path is no directory to work in.

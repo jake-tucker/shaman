@@ -637,6 +637,7 @@ fn move_landing_to_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
     }
+    crate::tui_rendering::connecting::hear_studio(application);
     assert_eq!(
         invoke(application, SemanticCommandId::ConnectOpen),
         ApplicationTransition::BeginConnecting

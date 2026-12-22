@@ -29,6 +29,7 @@ use crate::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
+    landing::finding::Way,
     landing_memory::RememberedLanding,
     listing::SessionListRequest,
     model_picker::{
@@ -94,6 +95,7 @@ pub use attaching::{images_held, images_refused};
 pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, PaneVisibility};
 pub use pull_request_work::{GitPill, LinksPill, RowBadge, RowPullRequest};
 pub use selecting::AgentInView;
+pub(crate) use submitting::still_resolving;
 pub use working::SubagentInterventionCounts;
 
 /// The Remote in view, the open Session's or else the Landing's, while the
@@ -1039,6 +1041,7 @@ impl ClientModel {
                         hydrated: self.open.projection().is_some(),
                     });
         }
+        self.remembered.follow_remotes(self.remotes.listed());
         self.hear_grants(&granted);
         self.settle_access(now, &mut applied);
         applied.notifications.extend(
@@ -1166,7 +1169,7 @@ impl ClientModel {
             self.block_session_events();
         }
         if landing_there {
-            let at_landing = self.stand_landing_on(Origin::Local);
+            let at_landing = self.stand_landing_on(Origin::Local, Way::Home);
             left_behind.in_draft.extend(at_landing.in_draft);
             left_behind.elsewhere.extend(at_landing.elsewhere);
             applied.landing_sent_home = Some(LandingSentHome {

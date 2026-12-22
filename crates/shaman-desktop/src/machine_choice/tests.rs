@@ -16,8 +16,8 @@ use crate::fixtures;
 use crate::landing::MACHINE_KEY;
 use crate::run::{Ask, Desktop, OwnAnswer, OwnRequest};
 use crate::testing::{
-    Opened, Opening, a11y_node, a11y_states, asked, element, find, hand, hand_own, land, opens_in,
-    press, rect, remembered, running, server, text_of, within,
+    Opened, Opening, a11y_node, a11y_states, asked, chose_on, element, find, hand, hand_own, land,
+    opens_in, press, rect, remembered, running, server, text_of, within,
 };
 use crate::window::Window;
 
@@ -373,7 +373,7 @@ fn a_landing_with_no_session_to_begin_says_its_machine_alone_and_opens_the_list(
         press(&mut rt, &machine_key(&Origin::Local));
         settle(&mut rt);
         assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
-        assert!(find(&rt, "reading-workspace").is_some());
+        assert!(find(&rt, "reading-resolving").is_some());
     }
 }
 
@@ -499,6 +499,7 @@ fn a_machine_lost_as_it_is_chosen_is_asked_where_it_would_begin_as_it_answers_ag
         );
         settle(rt);
     };
+    rt.update(|window, _| chose_on(window, studio(), &fixtures::workspace()));
     asks_where(&mut replies);
     connect(&mut rt);
     press(&mut rt, &machine_key(&studio()));
@@ -533,7 +534,7 @@ fn a_machine_lost_as_it_is_chosen_is_asked_where_it_would_begin_as_it_answers_ag
         second,
         Ok(fixtures::in_a_repository(&root, &root, "main")),
     );
-    assert!(rt.state.model.landing().remembers(&studio()));
+    assert!(!rt.state.model.landing_is_being_found());
     assert_eq!(
         rt.state.model.composer_line(),
         None,
