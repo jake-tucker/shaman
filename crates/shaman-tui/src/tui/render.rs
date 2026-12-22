@@ -8541,7 +8541,7 @@ fn execution_context(state: &TuiState, show_icons: bool, width: usize) -> String
 
 /// The columns the Workspace keeps on the execution line whatever the machine
 /// before it is called: enough for the end of a path to be known by.
-const PROJECT_KEEPS: usize = 12;
+const WORKSPACE_KEEPS: usize = 12;
 
 /// One reading on the execution line, and what a press on it invokes where
 /// the Landing makes it a way in: `None` for the parts that are not choices.
@@ -8568,7 +8568,7 @@ impl ExecutionReading {
 
 /// The readings [`execution_context`] says, in order, with the Workspace's
 /// path already cut to leave the rest of the line `width`. The machine before
-/// it is cut only once the path is down to [`PROJECT_KEEPS`] columns, which
+/// it is cut only once the path is down to [`WORKSPACE_KEEPS`] columns, which
 /// are its own whatever the machine is called.
 ///
 /// The Workspace is a way into the Workspace Picker, the Checkout State and a
@@ -8654,7 +8654,7 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
         (icon, label, press)
     });
     let mut budget = width.saturating_sub(trailing_width);
-    let mut project_keeps = 1;
+    let mut workspace_keeps = 1;
     if let Some(mut machine) = machine {
         let tag = state
             .model
@@ -8662,14 +8662,14 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
             .tag()
             .map_or_else(String::new, |tag| format!(" [{tag}]"));
         let room = width.saturating_sub(tag.width() + " · ".width());
-        project_keeps = workspace
+        workspace_keeps = workspace
             .as_ref()
             .map_or(trailing_width, |(icon, label, _)| {
                 icon_label(show_icons, *icon, label).width()
             })
-            .min(PROJECT_KEEPS)
+            .min(WORKSPACE_KEEPS)
             .min(room / 2);
-        machine.text = truncate_to_width(&machine.text, room - project_keeps);
+        machine.text = truncate_to_width(&machine.text, room - workspace_keeps);
         budget = budget.saturating_sub(machine.text.width() + tag.width() + " · ".width());
         readings.push(machine);
         readings.push(ExecutionReading::inert(tag));
@@ -8677,7 +8677,7 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
     }
     if let Some((icon, label, press)) = workspace {
         let path_budget = budget
-            .max(project_keeps)
+            .max(workspace_keeps)
             .saturating_sub(icon_label(show_icons, icon, "").width())
             .max(1);
         let path = truncate_from_left_to_width(&label, path_budget);
