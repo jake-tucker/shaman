@@ -38,6 +38,31 @@ pub fn why_not_begin_on(name: &str, status: RemoteStatus) -> Option<String> {
     RemoteLeftReason::from_terminal_status(status).map(|reason| reason.notice_text(name))
 }
 
+/// What comes of choosing the Remote `name`, last known to be of `status`, as
+/// the machine new Sessions begin on.
+pub fn choose_to_begin_on(name: &str, status: RemoteStatus) -> RemoteChosen {
+    match status {
+        // Updating either side heals it, which nothing here hears of: no
+        // Client follows a Remote it can't speak with.
+        RemoteStatus::Behind | RemoteStatus::Ahead => RemoteChosen::AskAgain,
+        _ => why_not_begin_on(name, status).map_or(RemoteChosen::Begin, RemoteChosen::Refused),
+    }
+}
+
+/// A Remote chosen as the machine new Sessions begin on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteChosen {
+    /// The Landing moves there at once.
+    Begin,
+    /// One side was last known to be too old for the other: it is asked again
+    /// there and then, and the Landing moves there unless its answer gives a
+    /// reason not to ([`why_not_begin_on`]). A reader who has closed the list
+    /// it was chosen from, or chosen again there, is moved nowhere by it.
+    AskAgain,
+    /// It can't, for the reason given.
+    Refused(String),
+}
+
 /// The machines a reader chooses among, wherever a surface has them choose
 /// one: this one, then each of the Remotes `spoken_with`, in the order the
 /// Server lists them. None at all where that leaves nothing to choose between.
@@ -340,16 +365,6 @@ impl KnownRemotes {
         self.listed()
             .iter()
             .any(|remote| speaks_with(remote.status))
-    }
-
-    /// Why the Landing can't be moved to `origin`, where it can't: see
-    /// [`why_not_begin_on`]. One no longer listed was removed.
-    pub fn why_not_begin_on(&self, origin: &Origin) -> Option<String> {
-        let name = origin.remote_name()?;
-        self.named(name).map_or_else(
-            || Some(RemoteLeftReason::RemovedFromThisMachine.notice_text(name)),
-            |remote| why_not_begin_on(name, remote.status),
-        )
     }
 
     /// Whether the Server has listed its Remotes yet.
@@ -718,48 +733,42 @@ mod tests {
 
     #[test]
     fn a_remote_out_of_reach_can_be_begun_on_and_one_ended_or_too_old_cannot() {
-        let mut known = KnownRemotes::default();
-        let listed = [
-            ("near", RemoteStatus::Available),
-            ("silent", RemoteStatus::Unavailable),
-            ("gone", RemoteStatus::Revoked),
-            ("older", RemoteStatus::Behind),
-            ("newer", RemoteStatus::Ahead),
-        ];
-        known.hear(
-            listed
-                .iter()
-                .map(|(name, status)| Remote {
-                    status: *status,
-                    ..remote(name, name)
-                })
-                .collect(),
-        );
-        assert_eq!(known.why_not_begin_on(&Origin::Local), None);
-        for (name, why) in [
-            ("near", None),
-            ("silent", None),
+        for (name, status, why) in [
+            ("near", RemoteStatus::Available, None),
+            ("silent", RemoteStatus::Unavailable, None),
             (
                 "gone",
+                RemoteStatus::Revoked,
                 Some("gone removed this machine. Pair again with a fresh invite using `/pair`."),
             ),
             (
                 "older",
+                RemoteStatus::Behind,
                 Some("older runs an older Shaman. Update it there to reach it."),
             ),
             (
                 "newer",
+                RemoteStatus::Ahead,
                 Some("Update Shaman on this machine to reach newer."),
             ),
-            ("unlisted", Some("unlisted was removed from this machine.")),
         ] {
-            assert_eq!(
-                known
-                    .why_not_begin_on(&Origin::Remote(name.to_owned()))
-                    .as_deref(),
-                why
-            );
+            assert_eq!(why_not_begin_on(name, status).as_deref(), why);
         }
+    }
+
+    #[test]
+    fn only_a_remote_an_update_would_heal_is_asked_again_as_it_is_chosen() {
+        use RemoteStatus::{Ahead, Available, Behind, Revoked, Unavailable};
+        for status in [Available, Unavailable] {
+            assert_eq!(choose_to_begin_on("studio", status), RemoteChosen::Begin);
+        }
+        for status in [Behind, Ahead] {
+            assert_eq!(choose_to_begin_on("studio", status), RemoteChosen::AskAgain);
+        }
+        let RemoteChosen::Refused(why) = choose_to_begin_on("studio", Revoked) else {
+            panic!("a pairing that ended is not asked after");
+        };
+        assert!(why.contains("removed this machine"), "{why}");
     }
 
     #[test]

@@ -363,6 +363,15 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         );
         press(&mut rt, "machine-remote-studio");
         settle(&mut rt);
+        // Asked again as it is chosen, it answers as it did.
+        crate::testing::hand_own(
+            &mut rt,
+            crate::run::OwnAnswer::ChosenRemoteAnswered {
+                fingerprint: "aa".to_owned(),
+                answered: Some(status),
+            },
+        );
+        settle(&mut rt);
         assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
         assert_eq!(
             element(&rt, "machine-remote-studio").label.as_deref(),

@@ -36,6 +36,7 @@ use shaman_client_model::{
     keys::{InterruptTarget, QueuedPromptStep},
     model_picker::PostureCycle,
     remote_access::AccessMoved,
+    remotes::RemoteChosen,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     subagent_picker::SubagentPickerRow,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure},
@@ -4476,6 +4477,12 @@ pub enum ApplicationEvent {
         name: String,
         result: Result<crate::protocol::RemoteHealth, String>,
     },
+    /// The Remote [`ApplicationTransition::AskChosenRemote`] asks answered as
+    /// of the status `answered`, or could not be asked.
+    ChosenRemoteAnswered {
+        fingerprint: String,
+        answered: Option<crate::protocol::RemoteStatus>,
+    },
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
     IncomingConnectivity(Box<crate::protocol::LocalConnectivitySnapshot>),
     ServingStandingRead(crate::protocol::ServingStanding),
@@ -5178,6 +5185,12 @@ pub enum ApplicationTransition {
     /// Explicitly runs a bounded connectivity check for one Remote in
     /// `/connect` (replaces automatic diagnostic polling on open, ADR-0124).
     CheckRemoteConnectivity(String, u64),
+    /// Asks a Remote chosen in `/connect` to begin on how it stands now, one
+    /// side having been too old for the other when last heard of.
+    AskChosenRemote {
+        name: String,
+        fingerprint: String,
+    },
     /// Answers the offer to pair back `id` as its reader did.
     AnswerOffer {
         id: uuid::Uuid,
@@ -6881,6 +6894,16 @@ impl Application {
                 self.state.connect_overlay.remote_probed(&name, result);
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::ChosenRemoteAnswered {
+                fingerprint,
+                answered,
+            } => Ok(self
+                .state
+                .connect_overlay
+                .take_answer(&fingerprint, answered)
+                .map_or(ApplicationTransition::Continue, |name| {
+                    self.begin_on_chosen(Origin::Remote(name))
+                })),
             ApplicationEvent::RemoteConnectivityUpdated(snapshots) => {
                 self.state.remote_connectivity = snapshots
                     .into_iter()
@@ -8765,6 +8788,41 @@ impl Application {
             SidebarPress::NewSession => self.new_session_from_sidebar(),
             SidebarPress::Answered | SidebarPress::Elsewhere => Ok(ApplicationTransition::Continue),
         }
+    }
+
+    /// Has the Landing begin on `origin`, chosen in `/connect`, asking a Remote
+    /// again first where that may move it to answer otherwise than it last
+    /// did.
+    fn choose_machine(&mut self, origin: Origin) -> ApplicationTransition {
+        let overlay = &mut self.state.connect_overlay;
+        let asked = overlay.asked().map(|remote| remote.fingerprint.clone());
+        match overlay.choose_selected() {
+            RemoteChosen::Begin => self.begin_on_chosen(origin),
+            RemoteChosen::Refused(_) => ApplicationTransition::Continue,
+            RemoteChosen::AskAgain => overlay
+                .asked()
+                // Chosen again, it is asked already.
+                .filter(|remote| asked.as_ref() != Some(&remote.fingerprint))
+                .map_or(ApplicationTransition::Continue, |remote| {
+                    ApplicationTransition::AskChosenRemote {
+                        name: remote.name.clone(),
+                        fingerprint: remote.fingerprint.clone(),
+                    }
+                }),
+        }
+    }
+
+    /// Closes `/connect` and shows the Landing on `origin`, chosen there.
+    fn begin_on_chosen(&mut self, origin: Origin) -> ApplicationTransition {
+        self.state
+            .connect_overlay
+            .close(&mut self.state.model.discovery);
+        let shown =
+            self.state.model.open().route().is_none() && self.state.model.provisional().is_none();
+        if shown && *self.state.model.landing_origin() == origin {
+            return ApplicationTransition::Continue;
+        }
+        self.begin_on(origin)
     }
 
     /// Shows the Landing on `origin`, the machine the reader chose to begin
@@ -12218,18 +12276,7 @@ impl Application {
                 let Some(origin) = self.state.connect_overlay.selected_origin() else {
                     return Ok(ApplicationTransition::Continue);
                 };
-                if self.state.connect_overlay.refuse_to_begin_on_selected() {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                self.state
-                    .connect_overlay
-                    .close(&mut self.state.model.discovery);
-                let shown = self.state.model.open().route().is_none()
-                    && self.state.model.provisional().is_none();
-                if shown && *self.state.model.landing_origin() == origin {
-                    return Ok(ApplicationTransition::Continue);
-                }
-                Ok(self.begin_on(origin))
+                Ok(self.choose_machine(origin))
             }
             SemanticCommandId::ConnectRestoreOrder => {
                 self.state.model.restore_invite_order();

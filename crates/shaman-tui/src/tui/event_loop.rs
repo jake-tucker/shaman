@@ -2302,6 +2302,13 @@ impl RunLoop {
                 };
                 ApplicationEvent::RemoteProbed { name, result }
             }
+            PairingResult::ChosenRemoteAnswered {
+                fingerprint,
+                answered,
+            } => ApplicationEvent::ChosenRemoteAnswered {
+                fingerprint,
+                answered,
+            },
             PairingResult::RemoteConnectivityUpdated(snapshots) => {
                 ApplicationEvent::RemoteConnectivityUpdated(snapshots)
             }

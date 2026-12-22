@@ -903,36 +903,155 @@ fn a_remote_that_cannot_be_reached_can_be_begun_on() {
     assert!(landing.contains("studio is unreachable"), "{landing}");
 }
 
-/// A Remote whose Pairing ended, or that one side is too old to speak with, is
-/// refused over the list, which says why; the Landing stays, and the next key
-/// takes the refusal away.
+/// Studio, asked again as it was chosen, answers as of `answered`, or could not
+/// be asked.
+fn studio_answers(
+    application: &mut Application,
+    answered: Option<RemoteStatus>,
+) -> ApplicationTransition {
+    application
+        .handle_event(ApplicationEvent::ChosenRemoteAnswered {
+            fingerprint: studio_remote().fingerprint,
+            answered,
+        })
+        .unwrap()
+}
+
+fn asks_studio_again(transition: &ApplicationTransition) -> bool {
+    matches!(
+        transition,
+        ApplicationTransition::AskChosenRemote { name, .. } if name == "studio"
+    )
+}
+
+/// The list stands open, saying `why` studio can't be begun on, until the next
+/// key takes that away.
+fn refused_on_the_list(application: &mut Application, why: &str) {
+    let refused = rendered_application_rows_at(application, 120, 30).join("\n");
+    assert!(refused.contains("Begin on"), "the list stays: {refused}");
+    assert!(refused.contains("This machine [current]"), "{refused}");
+    assert!(refused.contains(why), "{refused}");
+    assert!(!refused.contains("version"), "{refused}");
+    assert_eq!(application.client_model().landing_origin(), &Origin::Local);
+
+    press(application, KeyCode::Up);
+    let list = rendered_application_rows_at(application, 120, 30).join("\n");
+    assert!(list.contains("Begin on"), "the list is still open: {list}");
+    assert!(!list.contains(why), "it no longer says why: {list}");
+}
+
 #[test]
-fn a_remote_ended_or_too_old_is_refused_where_it_was_chosen() {
-    for (status, why) in [
-        (RemoteStatus::Revoked, "studio removed this machine."),
-        (RemoteStatus::Behind, "studio runs an older Shaman."),
+fn a_remote_that_ended_the_pairing_is_refused_where_it_was_chosen() {
+    let mut application = super::support::access_application();
+    assert_eq!(
+        choose_studio_reading(&mut application, RemoteStatus::Revoked),
+        ApplicationTransition::Continue,
+        "it is not asked again"
+    );
+    refused_on_the_list(&mut application, "studio removed this machine.");
+}
+
+/// A Remote one side was too old for is asked again as it is chosen, and
+/// refused by what it answers, not by what was last known of it.
+#[test]
+fn a_remote_too_old_is_asked_again_and_refused_as_it_answers() {
+    for (known, answered, why) in [
         (
+            RemoteStatus::Behind,
+            RemoteStatus::Behind,
+            "studio runs an older Shaman.",
+        ),
+        (
+            RemoteStatus::Behind,
             RemoteStatus::Ahead,
             "Update Shaman on this machine to reach studio.",
         ),
+        (
+            RemoteStatus::Ahead,
+            RemoteStatus::Revoked,
+            "studio removed this machine.",
+        ),
     ] {
         let mut application = super::support::access_application();
+        let asked = choose_studio_reading(&mut application, known);
+        assert!(asks_studio_again(&asked), "{asked:?}");
+        let checking = rendered_application_rows_at(&application, 120, 30).join("\n");
+        assert!(checking.contains("studio  Checking…"), "{checking}");
         assert_eq!(
-            choose_studio_reading(&mut application, status),
+            press(&mut application, KeyCode::Enter),
             ApplicationTransition::Continue,
-            "{status:?}"
+            "once is enough"
         );
-        let refused = rendered_application_rows_at(&application, 120, 30).join("\n");
-        assert!(refused.contains("Begin on"), "the list stays: {refused}");
-        assert!(refused.contains("This machine [current]"), "{refused}");
-        assert!(refused.contains(why), "{status:?}: {refused}");
-        assert!(!refused.contains("version"), "{refused}");
-        assert_eq!(application.client_model().landing_origin(), &Origin::Local);
 
-        press(&mut application, KeyCode::Up);
-        press(&mut application, KeyCode::Esc);
+        assert_eq!(
+            studio_answers(&mut application, Some(answered)),
+            ApplicationTransition::Continue
+        );
+        refused_on_the_list(&mut application, why);
+    }
+}
+
+#[test]
+fn a_remote_updated_since_is_begun_on_as_it_answers() {
+    for known in [RemoteStatus::Behind, RemoteStatus::Ahead] {
+        let mut application = super::support::access_application();
+        choose_studio_reading(&mut application, known);
+        assert_eq!(
+            studio_answers(&mut application, Some(RemoteStatus::Available)),
+            ApplicationTransition::MoveLanding {
+                origin: Origin::Remote("studio".to_owned()),
+                catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
+            }
+        );
         let landing = rendered_application_rows(&application).join("\n");
         assert!(!landing.contains("Begin on"), "{landing}");
+        assert!(landing.contains("On studio"), "{landing}");
+    }
+}
+
+/// Where the check can't be made, what was last known of the Remote says why.
+#[test]
+fn a_remote_too_old_that_could_not_be_asked_is_refused_by_what_was_known() {
+    let mut application = super::support::access_application();
+    choose_studio_reading(&mut application, RemoteStatus::Behind);
+    studio_answers(&mut application, None);
+    refused_on_the_list(&mut application, "studio runs an older Shaman.");
+}
+
+#[test]
+fn an_answer_to_a_choice_let_go_of_moves_nothing() {
+    let closed = |application: &mut Application| {
+        press(application, KeyCode::Esc);
+    };
+    let reopened = |application: &mut Application| {
+        press(application, KeyCode::Esc);
+        open_connect(application);
+        application
+            .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
+                status: RemoteStatus::Behind,
+                ..studio_remote()
+            }]))
+            .unwrap();
+    };
+    let chose_this_machine = |application: &mut Application| {
+        press(application, KeyCode::Up);
+        press(application, KeyCode::Enter);
+    };
+    let let_go: [&dyn Fn(&mut Application); 3] = [&closed, &reopened, &chose_this_machine];
+    for (at, let_go) in let_go.into_iter().enumerate() {
+        let mut application = super::support::access_application();
+        choose_studio_reading(&mut application, RemoteStatus::Behind);
+        let_go(&mut application);
+        assert_eq!(
+            studio_answers(&mut application, Some(RemoteStatus::Available)),
+            ApplicationTransition::Continue,
+            "{at}"
+        );
+        assert_eq!(
+            application.client_model().landing_origin(),
+            &Origin::Local,
+            "{at}"
+        );
     }
 }
 

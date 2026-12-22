@@ -142,6 +142,23 @@ pub async fn check_connectivity(
     commands.check_connectivity(name).await
 }
 
+/// Asks how the Remote `name`, chosen for new Sessions to begin on, stands now:
+/// whether either side is too old for the other among the rest, which
+/// [`check_connectivity`] does not ask. `None` where it can't be asked.
+pub async fn ask_chosen_remote(
+    commands: &Administration,
+    name: &str,
+) -> Option<shaman_protocol::RemoteStatus> {
+    // Chosen by its reader, it is woken as the Landing's moving there would.
+    match commands.probe_remote_with_wake(name, true).await {
+        Ok(health) => Some(health.status),
+        Err(error) => {
+            tracing::debug!(%error, "could not ask a remote chosen to begin on how it stands");
+            None
+        }
+    }
+}
+
 /// How often the Server is told again of a Notice raised that it has yet to
 /// hear of: each wait twice the last, from `first`, up to `longest`.
 #[derive(Clone, Copy, Debug)]

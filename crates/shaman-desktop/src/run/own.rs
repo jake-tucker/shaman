@@ -46,6 +46,12 @@ pub enum OwnRequest {
         request_id: u64,
         remote: String,
     },
+    /// Asks a Remote chosen for new Sessions to begin on how it stands now, one side having been too old for the other
+    /// when last heard of.
+    AskChosenRemote {
+        remote: String,
+        fingerprint: String,
+    },
     /// Passive local loopback read of `GET /v1/pairing/serving` and
     /// `GET /v1/pairing/connectivity/snapshot` (never dials peers or relays;
     /// ADR-0124, #1190, #1278).
@@ -113,6 +119,11 @@ pub enum OwnAnswer {
     RemoteConnectivityChecked {
         request_id: u64,
         result: Result<RemoteHealth, ProviderFailure>,
+    },
+    /// The Remote [`OwnRequest::AskChosenRemote`] asks answered as of the status `answered`, or could not be asked.
+    ChosenRemoteAnswered {
+        fingerprint: String,
+        answered: Option<shaman_protocol::RemoteStatus>,
     },
     PassiveServingDiagnosticsRead {
         /// Request ID fencing passive standing/discovery updates (`None` when standing is `Unchanged`).
@@ -338,6 +349,18 @@ pub(crate) fn carry_out(
                         .await
                         .map_err(failure);
                 let _ = answers.send(OwnAnswer::IdentityRotated { request_id, result });
+            }
+            OwnRequest::AskChosenRemote {
+                remote,
+                fingerprint,
+            } => {
+                let answered =
+                    shaman_client_runtime::access::ask_chosen_remote(&administration, &remote)
+                        .await;
+                let _ = answers.send(OwnAnswer::ChosenRemoteAnswered {
+                    fingerprint,
+                    answered,
+                });
             }
             OwnRequest::CheckRemoteConnectivity { request_id, remote } => {
                 let result =

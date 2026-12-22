@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use shaman_client_model::remotes::why_not_begin_on;
+use shaman_client_model::remotes::{RemoteChosen, choose_to_begin_on, why_not_begin_on};
 use uuid::Uuid;
 
 use crate::protocol::{
@@ -115,6 +115,9 @@ enum ConnectOverlayState {
         /// awaits the second press that performs it.
         armed: bool,
         note: Option<PickerNote>,
+        /// The key of the Remote last chosen to begin on, while it is asked
+        /// again whether it can be.
+        asked: Option<String>,
     },
     Removing {
         request: super::ServeRequest,
@@ -132,6 +135,9 @@ struct InteractiveEntry {
     invite: InviteText,
     invite_oversize: bool,
 }
+
+/// What a Remote's row says while it is being asked how it stands.
+const CHECKING: &str = "Checking…";
 
 /// The one line a finished removal leaves on the picker, standing until the
 /// next key the reader presses.
@@ -490,6 +496,7 @@ impl ConnectOverlay {
                 .map_or(0, |index| index + 1),
             armed: false,
             note: None,
+            asked: None,
         };
     }
 
@@ -1118,6 +1125,7 @@ impl ConnectOverlay {
                 selected: accepting.selected(),
                 armed: false,
                 note: None,
+                asked: None,
             },
             _ => ConnectOverlayState::Closed,
         };
@@ -1149,6 +1157,7 @@ impl ConnectOverlay {
                 text: message,
                 failed: false,
             }),
+            asked: None,
         };
     }
 
@@ -1179,6 +1188,7 @@ impl ConnectOverlay {
                 selected,
                 armed: true,
                 note: None,
+                asked: None,
             };
             return None;
         }
@@ -1229,6 +1239,7 @@ impl ConnectOverlay {
             selected: selected.min(self.offers.rows(&self.known_remotes).last()),
             armed: false,
             note: Some(note),
+            asked: None,
         };
     }
 
@@ -1342,6 +1353,7 @@ impl ConnectOverlay {
                     text: message.to_owned(),
                     failed: true,
                 }),
+                asked: None,
             };
         }
         self.keep_selection_on_a_row();
@@ -1428,6 +1440,7 @@ impl ConnectOverlay {
                 selected,
                 armed: false,
                 note: None,
+                asked: None,
             };
             return;
         }
@@ -1585,7 +1598,8 @@ impl ConnectOverlay {
             return String::new();
         };
         match self.remote_statuses.get(name) {
-            Some(RemoteProbeStatus::Checking) | None => "Checking…".to_owned(),
+            _ if self.asked().is_some_and(|remote| remote.name == name) => CHECKING.to_owned(),
+            Some(RemoteProbeStatus::Checking) | None => CHECKING.to_owned(),
             Some(RemoteProbeStatus::Available) => "Available".to_owned(),
             Some(RemoteProbeStatus::Behind) => "Too old · update Shaman there".to_owned(),
             Some(RemoteProbeStatus::Ahead) => {
@@ -1600,8 +1614,8 @@ impl ConnectOverlay {
         }
     }
 
-    /// Whether the most recent explicit Check connectivity for `name` observed
-    /// a mismatched server identity pin (attempt-scoped; never revoked).
+    /// The status `name` was last known by that keeps this machine from
+    /// speaking with it, where one does.
     pub(super) fn checked_status(&self, name: &str) -> Option<RemoteStatus> {
         self.remote_statuses.get(name)?.known().filter(|status| {
             matches!(
@@ -1617,6 +1631,8 @@ impl ConnectOverlay {
         }
     }
 
+    /// Whether the most recent explicit Check connectivity for `name` observed
+    /// a mismatched server identity pin (attempt-scoped; never revoked).
     pub(super) fn is_wrong_pin(&self, name: &str) -> bool {
         matches!(
             self.remote_statuses.get(name),
@@ -1681,28 +1697,76 @@ impl ConnectOverlay {
         }
     }
 
-    /// Refuses the selected machine where the Landing can't be moved to it as
-    /// its row reads, saying why on the picker, which stays; answers whether
-    /// it did.
-    pub(super) fn refuse_to_begin_on_selected(&mut self) -> bool {
+    /// What comes of choosing the selected machine to begin on: a refusal is
+    /// said on the picker, which stays, and one to be asked again is
+    /// remembered until it answers, or the reader chooses again or leaves the
+    /// picker.
+    pub(super) fn choose_selected(&mut self) -> RemoteChosen {
         let Some(PickerRow::Remote(remote)) = self.selected_row() else {
-            return false;
+            return RemoteChosen::Begin;
         };
-        let status = self
-            .remote_statuses
-            .get(&remote.name)
-            .and_then(RemoteProbeStatus::known)
-            .unwrap_or(remote.status);
-        let Some(why) = why_not_begin_on(&remote.name, status) else {
-            return false;
+        // A connectivity check says nothing of either side being too old.
+        let status = self.checked_status(&remote.name).unwrap_or(remote.status);
+        let chosen = choose_to_begin_on(&remote.name, status);
+        let fingerprint = remote.fingerprint.clone();
+        if let ConnectOverlayState::RemotePicker { asked, .. } = &mut self.state {
+            *asked = (chosen == RemoteChosen::AskAgain).then_some(fingerprint);
+        }
+        if let RemoteChosen::Refused(why) = &chosen {
+            self.refuse_choice(why.clone());
+        }
+        chosen
+    }
+
+    /// The Remote chosen to begin on, while it is asked again whether it can
+    /// be.
+    pub(super) fn asked(&self) -> Option<&Remote> {
+        let ConnectOverlayState::RemotePicker {
+            asked: Some(asked), ..
+        } = &self.state
+        else {
+            return None;
         };
+        self.known_remotes
+            .iter()
+            .find(|remote| remote.fingerprint == *asked)
+    }
+
+    /// Takes the Remote of `fingerprint` as having answered as of the status
+    /// `answered`, or not been asked at all: where it was chosen to begin on
+    /// and is waited on still, its name, unless the picker says why the
+    /// Landing can't be moved there.
+    pub(super) fn take_answer(
+        &mut self,
+        fingerprint: &str,
+        answered: Option<RemoteStatus>,
+    ) -> Option<String> {
+        let remote = self
+            .asked()
+            .filter(|remote| remote.fingerprint == fingerprint)?;
+        let name = remote.name.clone();
+        let refused = why_not_begin_on(&name, answered.unwrap_or(remote.status));
+        if let ConnectOverlayState::RemotePicker { asked, .. } = &mut self.state {
+            *asked = None;
+        }
+        match refused {
+            Some(why) => {
+                self.refuse_choice(why);
+                None
+            }
+            None => Some(name),
+        }
+    }
+
+    /// Says on the picker why the Landing can't be moved to the machine
+    /// chosen.
+    pub(super) fn refuse_choice(&mut self, why: String) {
         if let ConnectOverlayState::RemotePicker { note, .. } = &mut self.state {
             *note = Some(PickerNote {
                 text: why,
                 failed: true,
             });
         }
-        true
     }
 }
 

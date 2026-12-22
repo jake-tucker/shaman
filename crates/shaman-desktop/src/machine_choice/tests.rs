@@ -5,15 +5,17 @@ use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_model::keys::KeySurface;
-use shaman_client_runtime::RuntimeEvent;
-use shaman_protocol::{Origin, RemoteStatus};
+use shaman_client_model::workspaces::WorkspaceResolutionSurface;
+use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
+use shaman_protocol::{Origin, PeerCapability, PeerGrant, PostureCeiling, RemoteStatus};
 
 use super::machine_key;
 use crate::fixtures;
 use crate::landing::MACHINE_KEY;
+use crate::run::{Ask, Desktop, OwnAnswer, OwnRequest};
 use crate::testing::{
-    Opened, Opening, a11y_node, a11y_states, element, find, hand, land, opens_in, press, rect,
-    running, server, text_of, within,
+    Opened, Opening, a11y_node, a11y_states, asked, element, find, hand, hand_own, land, opens_in,
+    press, rect, running, server, text_of, within,
 };
 use crate::window::Window;
 
@@ -157,31 +159,193 @@ fn the_keyboard_opens_the_list_from_the_reading_and_is_returned_to_it() {
     assert!(element(&rt, MACHINE_KEY).focused, "and after a choice too");
 }
 
+/// A window as [`landed`] opens one, and what it asks of its run.
+fn told(remotes: &[(&str, RemoteStatus)]) -> (Runtime<Window>, Replies<Desktop>) {
+    let Opened { mut rt, .. } = Opening::new().open();
+    let replies = running(&mut rt);
+    let root = fixtures::workspace();
+    opens_in(&mut rt, fixtures::in_a_repository(&root, &root, "main"));
+    hear(&mut rt, remotes);
+    (rt, replies)
+}
+
+/// Chooses studio in the list, and whether it is asked again how it stands.
+fn choose_studio(rt: &mut Runtime<Window>, replies: &mut Replies<Desktop>) -> bool {
+    asked(replies);
+    press(rt, &machine_key(&studio()));
+    settle(rt);
+    asked(replies).into_iter().any(|ask| {
+        matches!(ask, Ask::Own(OwnRequest::AskChosenRemote { remote, .. }) if remote == "studio")
+    })
+}
+
+/// Studio answers as of `answered`, or could not be asked.
+fn answers(rt: &mut Runtime<Window>, answered: Option<RemoteStatus>) {
+    hand_own(
+        rt,
+        OwnAnswer::ChosenRemoteAnswered {
+            fingerprint: "studio-fp".to_owned(),
+            answered,
+        },
+    );
+    settle(rt);
+}
+
+/// The list stands open at the Landing, saying `why` on `name`'s row.
+fn refused_on_its_row(rt: &Runtime<Window>, name: &str, why: &str) {
+    let key = machine_key(&Origin::Remote(name.to_owned()));
+    let said = element(rt, &key).label.unwrap_or_default();
+    assert!(said.starts_with(why), "{name}: {said}");
+    assert!(!said.contains("version"), "{said}");
+    assert!(rt.state.choosing_machine_at_the_landing(), "the list stays");
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
+}
+
 #[test]
-fn a_machine_out_of_reach_is_begun_on_and_one_ended_or_too_old_is_refused_on_its_row() {
-    let mut rt = landed(&[
-        ("studio", RemoteStatus::Available),
-        ("gone", RemoteStatus::Revoked),
-        ("older", RemoteStatus::Behind),
-        ("newer", RemoteStatus::Ahead),
-        ("silent", RemoteStatus::Unavailable),
+fn a_machine_that_ended_the_pairing_is_refused_on_its_row_at_once() {
+    let (mut rt, mut replies) = told(&[("studio", RemoteStatus::Revoked)]);
+    // With no other machine to choose the landing says none, so the list opens in the sidebar.
+    connect(&mut rt);
+    assert!(!choose_studio(&mut rt, &mut replies));
+    let said = element(&rt, &machine_key(&studio()))
+        .label
+        .unwrap_or_default();
+    assert!(said.starts_with("studio removed this machine."), "{said}");
+    assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
+}
+
+#[test]
+fn a_machine_too_old_is_asked_again_and_refused_as_it_answers() {
+    for (known, answered, why) in [
+        (
+            RemoteStatus::Behind,
+            RemoteStatus::Behind,
+            "studio runs an older Shaman.",
+        ),
+        (
+            RemoteStatus::Behind,
+            RemoteStatus::Ahead,
+            "Update Shaman on this machine to reach studio.",
+        ),
+        (
+            RemoteStatus::Ahead,
+            RemoteStatus::Revoked,
+            "studio removed this machine.",
+        ),
+    ] {
+        let (mut rt, mut replies) = told(&[("studio", known), ("laptop", RemoteStatus::Available)]);
+        connect(&mut rt);
+        assert!(choose_studio(&mut rt, &mut replies), "it is asked again");
+        let said = element(&rt, &machine_key(&studio())).label;
+        assert_eq!(said.as_deref(), Some("studio, Checking…"));
+        assert!(!choose_studio(&mut rt, &mut replies), "once is enough");
+
+        answers(&mut rt, Some(answered));
+        refused_on_its_row(&rt, "studio", why);
+    }
+}
+
+#[test]
+fn a_machine_updated_since_is_begun_on_as_it_answers() {
+    for known in [RemoteStatus::Behind, RemoteStatus::Ahead] {
+        let (mut rt, mut replies) = told(&[("studio", known), ("laptop", RemoteStatus::Available)]);
+        connect(&mut rt);
+        assert!(choose_studio(&mut rt, &mut replies), "it is asked again");
+        answers(&mut rt, Some(RemoteStatus::Available));
+        assert_eq!(rt.state.model.landing_origin(), &studio());
+        assert!(rt.state.machine_choice.is_none());
+        assert_eq!(text_of(&rt, "reading-machine-text"), "On studio");
+        assert!(rt.state.composer.focused);
+    }
+}
+
+/// Where the check can't be made, what was last known of the machine says why.
+#[test]
+fn a_machine_too_old_that_could_not_be_asked_is_refused_by_what_was_known() {
+    let (mut rt, mut replies) = told(&[
+        ("studio", RemoteStatus::Behind),
+        ("laptop", RemoteStatus::Available),
     ]);
     connect(&mut rt);
-    for (name, why) in [
-        ("gone", "gone removed this machine."),
-        ("older", "older runs an older Shaman."),
-        ("newer", "Update Shaman on this machine to reach newer."),
-    ] {
-        let key = machine_key(&Origin::Remote(name.to_owned()));
-        press(&mut rt, &key);
-        settle(&mut rt);
-        let said = element(&rt, &key).label.unwrap_or_default();
-        assert!(said.starts_with(why), "{name}: {said}");
-        assert!(!said.contains("version"), "{said}");
-        assert!(rt.state.choosing_machine_at_the_landing(), "the list stays");
-        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
-    }
+    assert!(choose_studio(&mut rt, &mut replies), "it is asked again");
+    answers(&mut rt, None);
+    refused_on_its_row(&rt, "studio", "studio runs an older Shaman.");
+}
 
+#[test]
+fn an_answer_to_a_choice_let_go_of_moves_nothing() {
+    let closed = |rt: &mut Runtime<Window>| tap(rt, Key::Escape);
+    let reopened = |rt: &mut Runtime<Window>| {
+        tap(rt, Key::Escape);
+        connect(rt);
+    };
+    let chose_another = |rt: &mut Runtime<Window>| {
+        press(rt, &machine_key(&Origin::Remote("gone".to_owned())));
+        settle(rt);
+    };
+    let chose_this_machine = |rt: &mut Runtime<Window>| {
+        press(rt, &machine_key(&Origin::Local));
+        settle(rt);
+    };
+    let let_go: [&dyn Fn(&mut Runtime<Window>); 4] =
+        [&closed, &reopened, &chose_another, &chose_this_machine];
+    for (at, let_go) in let_go.into_iter().enumerate() {
+        let (mut rt, mut replies) = told(&[
+            ("studio", RemoteStatus::Behind),
+            ("gone", RemoteStatus::Revoked),
+            ("laptop", RemoteStatus::Available),
+        ]);
+        connect(&mut rt);
+        assert!(choose_studio(&mut rt, &mut replies), "it is asked again");
+        let_go(&mut rt);
+        answers(&mut rt, Some(RemoteStatus::Available));
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local, "{at}");
+    }
+}
+
+/// Where access is paused, or its Sessions may not be operated, the machine is the one reading left, and the way to
+/// choose another.
+#[test]
+fn a_landing_with_no_session_to_begin_says_its_machine_alone_and_opens_the_list() {
+    for grant in [
+        PeerGrant::new([], PostureCeiling::Unrestricted),
+        PeerGrant::new([PeerCapability::SessionsRead], PostureCeiling::Unrestricted),
+    ] {
+        let mut rt = landed(&[("studio", RemoteStatus::Available)]);
+        rt.update(|window, _| window.move_landing(studio()));
+        let withheld = fixtures::granting("studio", grant);
+        land(&mut rt, server(ManagedEvent::Remotes(vec![withheld])));
+        settle(&mut rt);
+        assert!(rt.state.model.why_no_composer().is_some());
+        assert_eq!(text_of(&rt, "reading-machine-text"), "On studio");
+        assert!(
+            find(&rt, "reading-workspace").is_none(),
+            "the rest say nothing"
+        );
+        assert_eq!(
+            within(&rt, "landing-readings")
+                .iter()
+                .filter(|shown| shown.key.as_deref().is_some_and(|key| {
+                    key.starts_with("reading-") && !key.starts_with("reading-machine")
+                }))
+                .count(),
+            0
+        );
+
+        press(&mut rt, MACHINE_KEY);
+        settle(&mut rt);
+        assert!(rt.state.choosing_machine_at_the_landing());
+        press(&mut rt, &machine_key(&Origin::Local));
+        settle(&mut rt);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
+        assert!(find(&rt, "reading-workspace").is_some());
+    }
+}
+
+#[test]
+fn a_machine_out_of_reach_is_begun_on() {
+    let mut rt = landed(&[("silent", RemoteStatus::Unavailable)]);
+    connect(&mut rt);
     let silent = Origin::Remote("silent".to_owned());
     press(&mut rt, &machine_key(&silent));
     settle(&mut rt);

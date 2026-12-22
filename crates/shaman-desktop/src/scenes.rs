@@ -67,6 +67,11 @@ pub(crate) const SCENES: &[Scene] = &[
         );
         w.machine_choice = Some(crate::machine_choice::MachineChoice::refusing(
             Origin::Remote("attic".to_owned()),
+            shaman_client_model::remotes::why_not_begin_on(
+                "attic",
+                shaman_protocol::RemoteStatus::Behind,
+            )
+            .expect("one too old is refused"),
         ));
     }),
     // A bare Repository's Landing: "Choose a working copy to start a session" as a way in to the Worktree Selector.

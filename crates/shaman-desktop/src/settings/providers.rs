@@ -804,6 +804,13 @@ impl Window {
                 }
                 return Vec::new();
             }
+            OwnAnswer::ChosenRemoteAnswered {
+                fingerprint,
+                answered,
+            } => {
+                self.take_chosen_remotes_answer(&fingerprint, answered, tx);
+                return Vec::new();
+            }
             OwnAnswer::PassiveServingDiagnosticsRead {
                 standing_request_id,
                 connectivity_request_id,

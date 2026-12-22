@@ -514,6 +514,18 @@ impl TuiClient {
             ApplicationTransition::CheckRemoteConnectivity(name, id) => {
                 spawn_check_connectivity(context.access_commands(), name, id, pairing());
             }
+            ApplicationTransition::AskChosenRemote { name, fingerprint } => {
+                let commands = context.access_commands();
+                let results = pairing();
+                tokio::spawn(async move {
+                    let answered =
+                        shaman_client_runtime::access::ask_chosen_remote(&commands, &name).await;
+                    let _ = results.send(PairingResult::ChosenRemoteAnswered {
+                        fingerprint,
+                        answered,
+                    });
+                });
+            }
             ApplicationTransition::AnswerOffer { id, answer } => {
                 context.answer_offer(id, answer, |id, error| {
                     TuiAnswer::Relay(ApplicationEvent::OfferAnswered { id, error })
@@ -656,6 +668,10 @@ pub(super) enum PairingResult {
     RemoteProbed {
         id: u64,
         result: Result<crate::protocol::RemoteHealth, String>,
+    },
+    ChosenRemoteAnswered {
+        fingerprint: String,
+        answered: Option<crate::protocol::RemoteStatus>,
     },
     RemoteConnectivityUpdated(Vec<crate::protocol::RemoteConnectivitySnapshot>),
     IncomingConnectivity(Box<crate::protocol::LocalConnectivitySnapshot>),
