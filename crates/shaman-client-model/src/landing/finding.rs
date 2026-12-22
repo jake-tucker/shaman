@@ -51,8 +51,9 @@ pub(crate) struct Finding {
     passed_over: HashSet<WorkspaceId>,
     /// Whether it refused the directory the Client was launched in.
     launch_refused: bool,
-    /// Whether nothing was found, which only the reader's choice ends.
-    nowhere: bool,
+    /// Whether it is over, nothing having been found, which only the reader's
+    /// choice changes.
+    over: bool,
     /// Whether it asked for the Sessions there, which it does once: where
     /// they can't be read, a listing asked for since is what settles it.
     asked_for_sessions: bool,
@@ -119,7 +120,7 @@ impl Finding {
             trying: None,
             passed_over: HashSet::new(),
             launch_refused: false,
-            nowhere: false,
+            over: false,
             asked_for_sessions: false,
             said_unread: false,
         }
@@ -168,19 +169,16 @@ impl ClientModel {
         self.landing
             .finding
             .as_ref()
-            .is_some_and(|finding| !finding.nowhere && finding.way != Way::Launched)
+            .is_some_and(|finding| !finding.over && finding.way != Way::Launched)
     }
 
-    /// Whether the Landing stands nowhere: nothing was found for it on its
-    /// machine, so the reader has a Workspace to choose. [`CHOOSE_WORKSPACE`]
+    /// Whether the Landing stands nowhere ([`is_nowhere`]) and is no longer
+    /// being found: the reader has a Workspace to choose. [`CHOOSE_WORKSPACE`]
     /// is what it says then.
     ///
     /// [`CHOOSE_WORKSPACE`]: super::CHOOSE_WORKSPACE
     pub fn landing_stands_nowhere(&self) -> bool {
-        self.landing
-            .finding
-            .as_ref()
-            .is_some_and(|finding| finding.nowhere)
+        is_nowhere(self.landing.workspace()) && !self.landing_is_being_found()
     }
 
     /// Whether the Landing's Server answers, as far as this Client has heard.
@@ -200,7 +198,7 @@ impl ClientModel {
             self.resolutions.cancel(WorkspaceResolutionSurface::Landing);
             return None;
         }
-        if finding.nowhere || self.awaits_where_to_stand() {
+        if finding.over || self.awaits_where_to_stand() {
             return None;
         }
         let begin = |model: &mut Self| model.resolutions.begin(WorkspaceResolutionSurface::Landing);
@@ -210,7 +208,9 @@ impl ClientModel {
                 return None;
             }
             Found::Nothing => {
-                self.landing.finding.as_mut()?.nowhere = true;
+                self.landing.finding.as_mut()?.over = true;
+                self.landing.leave_where_it_stood();
+                self.follow_landing_to(self.landing_origin().clone());
                 return None;
             }
             Found::Workspace(workspace) => {
@@ -467,7 +467,8 @@ pub(crate) fn nowhere() -> Workspace {
     Workspace::directory(PathBuf::from("."))
 }
 
-/// Whether `workspace` is [`nowhere`].
+/// Whether `workspace` is [`nowhere`]: what tells it of the Landing's, and of
+/// the copies kept of that to say which Workspace the reader is in.
 pub(crate) fn is_nowhere(workspace: &Workspace) -> bool {
     workspace.path.as_os_str() == "."
 }

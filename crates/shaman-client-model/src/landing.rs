@@ -702,6 +702,13 @@ impl Landing {
         self.finding = Some(Finding::new(way));
     }
 
+    /// Stands it nowhere, nothing having been found where it is.
+    fn leave_where_it_stood(&mut self) {
+        self.workspace = nowhere();
+        self.execution_directory = None;
+        self.execution_status = ExecutionDirectoryStatus::Available;
+    }
+
     /// Has a Landing yet to stand anywhere find where from the start, what its
     /// Server said until now standing no longer.
     pub(crate) fn find_again(&mut self) {
