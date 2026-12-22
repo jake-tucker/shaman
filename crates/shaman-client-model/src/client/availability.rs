@@ -396,10 +396,9 @@ impl ClientModel {
         // Any command whose work travels to a Server waits while that Remote
         // is Unreachable: the open Session's, for what acts on it, and the
         // Outlook's for the rest.
-        if command.reach == SemanticReach::Origin
-            && let Some(refusal) = self
-                .connection
-                .unreachable_refusal(self.origin_bound_for(id))
+        if let Some(refusal) = self
+            .origin_bound_for(id)
+            .and_then(|origin| self.connection.unreachable_refusal(origin))
         {
             return CommandAvailability::Unavailable(refusal);
         }
@@ -712,7 +711,7 @@ impl ClientModel {
             SemanticCommandId::RemoteRetry => {
                 if self.remote_retry_origin().is_some() {
                     CommandAvailability::Available
-                } else if let Some(remote) = self.outlook.remote_name() {
+                } else if let Some(remote) = self.open_origin().remote_name() {
                     CommandAvailability::Unavailable(format!("{remote} is already answering"))
                 } else if self.connection.has_unreachable_remote() {
                     CommandAvailability::Unavailable(
@@ -726,26 +725,45 @@ impl ClientModel {
         }
     }
 
-    /// The Server `id`'s work travels to: the open Session's, for a command
-    /// that acts on the open Session — which may live on a Server the
-    /// Outlook is not turned toward, as a remote Subagent opened from its
-    /// parent's tree does — and the Outlook's otherwise.
-    pub(crate) fn origin_bound_for(&self, id: SemanticCommandId) -> &Origin {
-        match self.open.route() {
-            Some(route) if acts_on_open_session(id) => &route.origin,
-            _ => &self.outlook,
-        }
+    /// The Server `id`'s work travels to, where it travels at all: the open
+    /// Session's, for a command that acts on the open Session; the one a
+    /// picker reads, for a choice made in it; and the Landing's otherwise.
+    /// Leaving a Session for the Landing asks nothing of any Server, and the
+    /// Landing says how its own stands.
+    pub fn origin_bound_for(&self, id: SemanticCommandId) -> Option<&Origin> {
+        self.origin_acted_on(id)
+            .filter(|_| descriptor(id).reach == SemanticReach::Origin)
     }
 
-    /// The Unreachable Remote retrying reaches: the open session's first,
-    /// then the outlook's. `None` where neither is Unreachable.
+    /// The Server `id` acts on, whether or not taking the command asks
+    /// anything of it at once. `None` for leaving a Session for the Landing.
+    pub(crate) fn origin_acted_on(&self, id: SemanticCommandId) -> Option<&Origin> {
+        if let Some(route) = self.open.route() {
+            if id == SemanticCommandId::SessionNew {
+                return None;
+            }
+            if acts_on_open_session(id) {
+                return Some(&route.origin);
+            }
+        }
+        Some(match id {
+            SemanticCommandId::WorktreeSelect => self.worktree_picker_origin(),
+            SemanticCommandId::WorkspaceDescriptionEdit
+            | SemanticCommandId::WorkspaceDescriptionSave => self.workspace_picker.origin(),
+            SemanticCommandId::DirectoryBrowserChoose if self.directory_browser.is_open() => {
+                self.directory_browser.server()
+            }
+            _ => &self.outlook,
+        })
+    }
+
+    /// The Unreachable Remote retrying reaches: the one in view, the open
+    /// Session's or else the Landing's. `None` where that is not Unreachable.
     pub fn remote_retry_origin(&self) -> Option<Origin> {
-        self.open
-            .route()
-            .map(|route| &route.origin)
-            .into_iter()
-            .chain(std::iter::once(&self.outlook))
-            .find(|origin| origin.remote_name().is_some() && self.connection.is_unreachable(origin))
+        Some(self.open_origin())
+            .filter(|origin| {
+                origin.remote_name().is_some() && self.connection.is_unreachable(origin)
+            })
             .cloned()
     }
 
@@ -791,6 +809,8 @@ const fn acts_on_open_session(id: SemanticCommandId) -> bool {
             | SemanticCommandId::QuestionnaireOpen
             | SemanticCommandId::QuestionnaireSubmit
             | SemanticCommandId::QuestionnaireDecline
+            | SemanticCommandId::QueuedPromptsOpen
+            | SemanticCommandId::ModelList
             | SemanticCommandId::ModelOptions
             | SemanticCommandId::ModelOptionsApply
             | SemanticCommandId::ModelOptionReasoningCycle

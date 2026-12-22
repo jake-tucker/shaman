@@ -39,12 +39,11 @@ pub(crate) const CHOOSE_ICON: &str = "Choose icon";
 /// Draws the Workspace Picker (or its Description editor while open) into `layer`.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.workspace_picker();
-    let outlook = window.model.outlook().remote_name();
-    let unreachable = window.model.outlook_is_unreachable();
-    let no_browsing = window
-        .model
-        .why_browsing_not_allowed(window.model.outlook());
-    let banner = crate::unreachable::dialog_banner(window, "workspace-picker", kit);
+    let outlook = picker.origin().remote_name();
+    let unreachable = window.model.connection().is_unreachable(picker.origin());
+    let no_browsing = window.model.why_browsing_not_allowed(picker.origin());
+    let banner =
+        crate::unreachable::dialog_banner(window, picker.origin(), "workspace-picker", kit);
     if let Some(editor) = picker.description_editor() {
         let saving = editor.saving;
         let over = editor.kept_chars > MAX_WORKSPACE_DESCRIPTION_CHARS;
@@ -518,7 +517,7 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(menu) = menu {
         let icon_workspace_id = menu.workspace_id.clone();
         let describe_workspace_id = menu.workspace_id.clone();
-        let origin = window.model.outlook().clone();
+        let origin = window.model.workspace_picker().origin().clone();
         let refused = window.model.acts_on_origin_are_refused(&origin);
         built = built
             .item(
@@ -595,7 +594,7 @@ fn picker_key(window: &mut Window, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if chord(window, ev, "mod+o") {
         if let Some(why) = window
             .model
-            .why_browsing_not_allowed(window.model.outlook())
+            .why_browsing_not_allowed(window.model.workspace_picker().origin())
         {
             window.model.workspace_picker_mut().refuse(why);
         } else if !window.refuse_dialog_act_if_unreachable() {
@@ -686,7 +685,11 @@ impl Window {
             WorkspacePickerChoice::Workspace(_) => purpose.is_move(),
             WorkspacePickerChoice::Refused(_) => false,
         };
-        if asks_there && let Some(why) = self.model.why_browsing_not_allowed(self.model.outlook()) {
+        if asks_there
+            && let Some(why) = self
+                .model
+                .why_browsing_not_allowed(self.model.workspace_picker().origin())
+        {
             self.model.workspace_picker_mut().refuse(why);
             return;
         }
@@ -723,7 +726,7 @@ impl Window {
         if self.refuse_dialog_act_if_unreachable() {
             return;
         }
-        let access = self.model.access_on(self.model.outlook());
+        let access = self.model.access_on(self.model.workspace_picker().origin());
         if let Some(why) = access.why_not_operated() {
             self.model.workspace_picker_mut().refuse(why);
             return;

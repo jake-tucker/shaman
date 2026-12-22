@@ -29,12 +29,16 @@ use crate::{
 /// the revision its Server gave it.
 #[derive(Clone, Debug)]
 struct RegistryListing {
-    /// The Server the picker asks, which is the Outlook's.
+    /// The Server the Landing stands on, whose Workspaces the picker lists
+    /// but for a Move.
     outlook: Origin,
     /// The Workspace this client works in, which the picker offers whether
     /// or not its Server lists it, being where the reader's next Session
     /// will be.
     current_workspace: Workspace,
+    /// While the picker is open for a Move, the Server of the Session Moved,
+    /// which it lists instead, and the Workspace that Session works in.
+    moving: Option<(Origin, Option<Workspace>)>,
     request_sequence: u64,
     /// The request whose reply the picker is waiting for. Any other reply is
     /// a straggler from an opening the reader has moved past.
@@ -54,6 +58,7 @@ impl RegistryListing {
         Self {
             outlook: Origin::Local,
             current_workspace,
+            moving: None,
             request_sequence: 0,
             pending_request: None,
             heard: HashMap::new(),
@@ -62,11 +67,31 @@ impl RegistryListing {
         }
     }
 
+    /// The Server the picker lists.
+    fn origin(&self) -> &Origin {
+        self.moving
+            .as_ref()
+            .map_or(&self.outlook, |(origin, _)| origin)
+    }
+
+    /// The Workspace marked as the one the reader is in.
+    fn current(&self) -> Option<&Workspace> {
+        match &self.moving {
+            Some((_, workspace)) => workspace.as_ref(),
+            None => Some(&self.current_workspace),
+        }
+    }
+
+    fn is_current(&self, workspace: &Workspace) -> bool {
+        self.current()
+            .is_some_and(|current| current.id == workspace.id)
+    }
+
     fn refresh(&mut self) -> WorkspaceListRequest {
         self.request_sequence += 1;
-        let request = WorkspaceListRequest::new(self.request_sequence, self.outlook.clone());
+        let request = WorkspaceListRequest::new(self.request_sequence, self.origin().clone());
         self.pending_request = Some(request.clone());
-        self.loading = !self.heard.contains_key(&self.outlook);
+        self.loading = !self.heard.contains_key(self.origin());
         self.error = None;
         request
     }
@@ -81,10 +106,10 @@ impl RegistryListing {
         }
         let newer = self
             .heard
-            .get(&self.outlook)
+            .get(request.outlook())
             .is_none_or(|held| listing.revision.is_no_older_than(&held.revision));
         if newer {
-            self.heard.insert(self.outlook.clone(), listing);
+            self.heard.insert(request.outlook().clone(), listing);
         }
         self.loading = false;
         self.pending_request = None;
@@ -99,7 +124,7 @@ impl RegistryListing {
         if !newer {
             return false;
         }
-        let drawn = outlook == self.outlook;
+        let drawn = outlook == *self.origin();
         self.heard.insert(outlook, listing);
         if drawn {
             self.loading = false;
@@ -120,11 +145,12 @@ impl RegistryListing {
         self.loading = false;
         self.error = None;
         self.pending_request = None;
+        self.moving = None;
     }
 
-    fn held(&self) -> &[Workspace] {
+    fn held(&self, origin: &Origin) -> &[Workspace] {
         self.heard
-            .get(&self.outlook)
+            .get(origin)
             .map_or(&[], |listing| listing.workspaces.as_slice())
     }
 
@@ -143,12 +169,11 @@ impl RegistryListing {
     }
 
     fn workspaces(&self) -> Vec<Workspace> {
-        let mut workspaces = self.held().to_vec();
-        if !workspaces
-            .iter()
-            .any(|listed| listed.id == self.current_workspace.id)
+        let mut workspaces = self.held(self.origin()).to_vec();
+        if let Some(current) = self.current()
+            && !workspaces.iter().any(|listed| listed.id == current.id)
         {
-            workspaces.push(self.current_workspace.clone());
+            workspaces.push(current.clone());
         }
         workspaces
     }
@@ -309,11 +334,21 @@ impl WorkspacePicker {
         }
     }
 
-    /// Opens the picker on the Workspaces last heard from the Outlook's
-    /// Server, the reader on the Workspace they are in, and asks that Server
-    /// for them afresh. Where nothing was heard from it yet it loads, and no
-    /// row is the reader's until a listing lands.
-    pub fn open(&mut self, purpose: DestinationPurpose) -> WorkspaceListRequest {
+    /// Opens the picker on the Workspaces last heard from the Server `purpose`
+    /// chooses on, the Session's it Moves or else the Landing's, the reader on
+    /// the Workspace they are in, and asks that Server for them afresh. Where
+    /// nothing was heard from it yet it loads, and no row is the reader's until
+    /// a listing lands. `moving_from` is the Workspace the Session Moved works
+    /// in, for a Move.
+    pub(crate) fn open(
+        &mut self,
+        purpose: DestinationPurpose,
+        moving_from: Option<Workspace>,
+    ) -> WorkspaceListRequest {
+        self.listing.moving = match &purpose {
+            DestinationPurpose::Move { session } => Some((session.origin.clone(), moving_from)),
+            DestinationPurpose::Landing => None,
+        };
         self.open = true;
         self.purpose = Some(purpose);
         self.stepped_aside = false;
@@ -373,8 +408,8 @@ impl WorkspacePicker {
         self.purpose.as_ref()
     }
 
-    pub fn outlook(&self) -> &Origin {
-        &self.listing.outlook
+    pub fn origin(&self) -> &Origin {
+        self.listing.origin()
     }
 
     pub fn is_loading(&self) -> bool {
@@ -464,12 +499,14 @@ impl WorkspacePicker {
     }
 
     fn paths(&self) -> WorkspacePaths {
+        let origin = self.listing.origin();
         self.paths
             .clone()
+            .filter(|_| *origin == self.listing.outlook)
             .or_else(|| {
                 self.listing
                     .heard
-                    .get(&self.listing.outlook)
+                    .get(origin)
                     .map(|listing| listing.workspace_paths.clone())
             })
             .unwrap_or_default()
@@ -478,7 +515,9 @@ impl WorkspacePicker {
     pub fn adopt_outlook(&mut self, outlook: Origin) {
         self.paths = None;
         self.listing.outlook = outlook;
-        self.close();
+        if self.listing.moving.is_none() {
+            self.close();
+        }
     }
 
     /// Re-keys the picker's Outlook, purpose, cached Workspace listings, and
@@ -488,6 +527,9 @@ impl WorkspacePicker {
             return;
         }
         renames.apply_origin(&mut self.listing.outlook);
+        if let Some((origin, _)) = &mut self.listing.moving {
+            renames.apply_origin(origin);
+        }
         renames.rekey_origin_map(&mut self.listing.heard);
         if let Some(purpose) = &mut self.purpose {
             purpose.rename_origins(renames);
@@ -507,22 +549,21 @@ impl WorkspacePicker {
         if !self.listing.load(request, listing) {
             return;
         }
-        if paths != WorkspacePaths::default() {
+        if *request.outlook() == self.listing.outlook && paths != WorkspacePaths::default() {
             self.paths = Some(paths);
         }
         self.keep_selection_offered();
     }
 
     pub fn hear(&mut self, outlook: Origin, listing: WorkspaceListing) {
-        let is_current = outlook == self.listing.outlook;
+        let of_landing = outlook == self.listing.outlook;
         let paths = listing.workspace_paths.clone();
-        if self.listing.hear(outlook, listing) {
-            if is_current && paths != WorkspacePaths::default() {
-                self.paths = Some(paths);
-            }
-            if self.open || self.stepped_aside {
-                self.keep_selection_offered();
-            }
+        let drawn = self.listing.hear(outlook, listing);
+        if of_landing && paths != WorkspacePaths::default() {
+            self.paths = Some(paths);
+        }
+        if drawn && (self.open || self.stepped_aside) {
+            self.keep_selection_offered();
         }
     }
 
@@ -552,8 +593,8 @@ impl WorkspacePicker {
         }
     }
 
-    pub fn listed_workspaces(&self) -> Vec<Workspace> {
-        self.listing.held().to_vec()
+    pub fn listed_workspaces(&self, origin: &Origin) -> Vec<Workspace> {
+        self.listing.held(origin).to_vec()
     }
 
     pub fn awaits_listing(&self, request: &WorkspaceListRequest) -> bool {
@@ -601,8 +642,7 @@ impl WorkspacePicker {
 
     /// All rows currently on offer, top to bottom.
     pub fn rows(&self) -> Vec<WorkspacePickerRow> {
-        let current = self.listing.current_workspace.clone();
-        let origin = self.listing.outlook.clone();
+        let origin = self.listing.origin().clone();
         let paths = self.paths();
         let browse = self.offers_browse().then(|| WorkspacePickerRow {
             selected: self.selected == Some(WorkspaceOffer::Browse),
@@ -633,7 +673,7 @@ impl WorkspacePicker {
                 kind: WorkspacePickerRowKind::Workspace(WorkspaceRow {
                     name,
                     label,
-                    current: workspace.id == current.id,
+                    current: self.listing.is_current(&workspace),
                     bare,
                     icon,
                     path: workspace.path,
@@ -655,7 +695,7 @@ impl WorkspacePicker {
 
     pub fn selected_target(&self) -> Option<(Origin, WorkspaceId)> {
         let workspace = self.selected_workspace()?;
-        Some((self.listing.outlook.clone(), workspace.id))
+        Some((self.listing.origin().clone(), workspace.id))
     }
 
     fn selected_workspace(&self) -> Option<Workspace> {
@@ -668,16 +708,17 @@ impl WorkspacePicker {
     }
 
     fn offered(&self) -> Vec<Workspace> {
-        let current = self.listing.current_workspace.clone();
         let paths = self.paths();
         let mut offered = self
             .listing
             .workspaces()
             .into_iter()
-            .filter(|path| path.id == current.id || !paths.is_sidekick_workspace(&path.path))
+            .filter(|path| {
+                self.listing.is_current(path) || !paths.is_sidekick_workspace(&path.path)
+            })
             .filter(|path| fuzzy_matches(&self.query, &self.name(&path.path)))
             .collect::<Vec<_>>();
-        offered.sort_by_key(|path| path.id != current.id);
+        offered.sort_by_key(|path| !self.listing.is_current(path));
         offered
     }
 
@@ -964,7 +1005,7 @@ mod tests {
             sidekick_workspace: None,
         };
         picker.adopt_workspace_paths(paths.clone());
-        let req = picker.open(DestinationPurpose::Landing);
+        let req = picker.open(DestinationPurpose::Landing, None);
         assert!(picker.is_loading());
         picker.load(
             &req,
@@ -1030,7 +1071,7 @@ mod tests {
     fn description_editor_validates_saves_and_recovers_on_failure() {
         let current = Workspace::directory(root("alpha"));
         let mut picker = WorkspacePicker::new(current.clone());
-        let req = picker.open(DestinationPurpose::Landing);
+        let req = picker.open(DestinationPurpose::Landing, None);
         picker.load(
             &req,
             WorkspaceListing {
@@ -1077,7 +1118,7 @@ mod tests {
         let project = Workspace::directory(PathBuf::from(r"C:\Users\jake\work\shaman"));
         let mut picker = WorkspacePicker::new(current.clone());
         picker.adopt_outlook(Origin::Remote("winbox".to_owned()));
-        let req = picker.open(DestinationPurpose::Landing);
+        let req = picker.open(DestinationPurpose::Landing, None);
         picker.load(
             &req,
             WorkspaceListing {
@@ -1116,7 +1157,7 @@ mod tests {
         let renamed = Origin::Remote("lab".to_owned());
         let removed = Origin::Remote("oldbox".to_owned());
         picker.adopt_outlook(old.clone());
-        let req = picker.open(DestinationPurpose::Landing);
+        let req = picker.open(DestinationPurpose::Landing, None);
         let ws = Workspace::directory(root("work"));
         picker.load(
             &req,
@@ -1148,7 +1189,7 @@ mod tests {
                 to: "lab".to_owned(),
             }]);
         picker.rename_origins(&renames);
-        assert_eq!(picker.outlook(), &renamed);
+        assert_eq!(picker.origin(), &renamed);
         assert_eq!(
             picker.selected_target().map(|(o, _)| o),
             Some(renamed.clone())
@@ -1159,7 +1200,7 @@ mod tests {
         );
 
         picker.forget_origin(&removed);
-        picker.adopt_outlook(removed);
-        assert!(picker.listed_workspaces().is_empty());
+        picker.adopt_outlook(removed.clone());
+        assert!(picker.listed_workspaces(&removed).is_empty());
     }
 }

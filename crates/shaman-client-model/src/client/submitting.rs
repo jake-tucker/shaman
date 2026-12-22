@@ -55,6 +55,17 @@ impl ClientModel {
         self.submissions.say(text);
     }
 
+    /// Says `text` of the Landing: in its composer line where it is in view,
+    /// and otherwise as the reader next comes to it, never beneath the
+    /// composer of the Session they are in.
+    pub fn say_at_landing(&mut self, text: impl Into<String>) {
+        if self.open.route().is_none() {
+            self.say(text);
+        } else {
+            self.landing.unsaid = Some(text.into());
+        }
+    }
+
     /// Says `text` in the composer line where there is something to say, and
     /// nothing otherwise.
     pub fn set_composer_line(&mut self, text: Option<String>) {
@@ -1111,7 +1122,7 @@ impl ClientModel {
     /// other, and carries its author, so it is drawn as the Sidekick's from
     /// the moment it is admitted.
     pub fn pending_prompts(&self, session_id: SessionId) -> Vec<PendingPrompt> {
-        let session = self.in_outlook(session_id);
+        let session = self.named_in_view(session_id);
         let open = self
             .open
             .projection()
@@ -1154,7 +1165,7 @@ impl ClientModel {
     /// order admitted, then the one this Client is queueing there and has
     /// not seen admitted.
     pub fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
-        let session_reference = self.in_outlook(session_id);
+        let session_reference = self.named_in_view(session_id);
         let provider_steers = self.open_session_steers();
         let mut queued = self
             .open
@@ -1346,9 +1357,9 @@ impl ClientModel {
         })
     }
 
-    /// The Prompt on its way where it begins a Session or goes to `origin`.
+    /// The Prompt on its way to `origin`, to a Session there or to begin one.
     pub(crate) fn submission_pending_to(&self, origin: &Origin) -> Option<PromptId> {
-        self.submissions.pending_to(origin)
+        self.submissions.pending_to(origin, &self.outlook)
     }
 
     /// The Prompt on its way, where one is.

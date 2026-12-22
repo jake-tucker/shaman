@@ -525,11 +525,14 @@ impl Schedule {
         let moment = std::time::Instant::now();
         match act {
             0 | 1 => {
-                // Each of the two Sessions as the Server turned toward holds it.
-                let reference = SessionReference::new(
-                    self.model.outlook().clone(),
-                    self.sessions[act].session_id,
-                );
+                // Each of the two Sessions as either Server holds it, wherever
+                // the Landing stands.
+                let origin = if self.choices.below(2) == 0 {
+                    Origin::Local
+                } else {
+                    Origin::Remote("studio".to_owned())
+                };
+                let reference = SessionReference::new(origin, self.sessions[act].session_id);
                 self.log
                     .push(format!("reader opens {}", self.name(&reference)));
                 self.asked = Asked::Session(reference.clone());
@@ -755,12 +758,6 @@ impl Schedule {
                 Asked::Created(prompt) => self.created.get(prompt) == Some(&open.session_id),
                 Asked::Landing => false,
             } || self.opened_by_late_creation(open);
-            if &open.origin != self.model.outlook() {
-                return broken(&format!(
-                    "{} is open from a Server the Outlook is turned from",
-                    self.name(open)
-                ));
-            }
             if !asked {
                 return broken(&format!(
                     "{} is open, though the reader last asked for {:?}",

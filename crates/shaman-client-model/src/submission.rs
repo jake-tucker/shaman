@@ -636,12 +636,13 @@ impl Submissions {
         self.pending.is_some()
     }
 
-    /// The Prompt on its way where it begins a Session or goes to `origin`.
-    pub(crate) fn pending_to(&self, origin: &Origin) -> Option<PromptId> {
+    /// The Prompt on its way to `origin`: to a Session there, or to begin one
+    /// where the Landing stands on it, as `landing` says.
+    pub(crate) fn pending_to(&self, origin: &Origin, landing: &Origin) -> Option<PromptId> {
         self.pending
             .as_ref()
             .filter(|pending| match &pending.target {
-                SubmissionTarget::CreateSession => true,
+                SubmissionTarget::CreateSession => landing == origin,
                 SubmissionTarget::AdmitPrompt(session, _) => session.origin == *origin,
             })
             .map(|pending| pending.prompt.id)
@@ -1247,11 +1248,14 @@ impl Submissions {
             .retain(|awaited| !(&awaited.session == session && awaited.prompt.id == prompt_id));
     }
 
-    /// Lets go of the Prompt on its way. The Prompts followed are kept: each
-    /// is keyed by the Session it waits in, Origin and all, and settles as
-    /// that Session is next read, wherever the reader has been meanwhile.
-    pub(crate) fn forget_on_its_way(&mut self) {
-        self.pending = None;
+    /// Lets go of the Prompt on its way where it begins a Session, as the
+    /// Landing leaves the Server it was asked of. One on its way to a Session
+    /// is kept, as the Prompts followed are: each is keyed by the Session it
+    /// waits in, Origin and all, and settles as that Session is next read,
+    /// wherever the reader has been meanwhile.
+    pub(crate) fn forget_beginning(&mut self) {
+        self.pending
+            .take_if(|pending| pending.target == SubmissionTarget::CreateSession);
     }
 
     /// Lets go of everything held of `origin`, whose Pairing has ended, so

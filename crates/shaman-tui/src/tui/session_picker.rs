@@ -8,9 +8,7 @@ use crate::protocol::{
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{
-        ListedOrigins, ListedSession, ListingChange, ListingScope, SessionListing, listed_context,
-    },
+    listing::{ListedOrigins, ListedSession, ListingChange, ListingScope, SessionListing},
 };
 
 use super::{
@@ -439,17 +437,6 @@ impl SessionPicker {
         self.attaching = Some(selected.clone());
         self.listing.clear_error();
         Some(selected)
-    }
-
-    pub(super) fn context_of(
-        &self,
-        reference: &SessionReference,
-    ) -> Option<crate::protocol::ResolvedWorkspace> {
-        self.sessions()
-            .into_iter()
-            .find(|row| row.reference() == reference)
-            .and_then(|row| row.readable())
-            .map(listed_context)
     }
 
     pub(super) fn is_attaching(&self) -> bool {

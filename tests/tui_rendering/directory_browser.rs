@@ -1538,11 +1538,10 @@ fn choosing_is_refused_while_the_remote_has_stopped_answering() {
     );
 }
 
-/// Choosing opens the Landing, which takes the Agent Selection over from
-/// the Session being left, so it waits while a change to that selection is
-/// still unsettled rather than carry a choice the Server may yet reject onto
-/// the Landing. Once the Server has settled it — here by rejecting it — the
-/// same Enter chooses, and the Landing begins from the selection that stands.
+/// Choosing leaves the Session for the Landing, so it waits while a change to
+/// that Session's Agent Selection is still unsettled rather than leave it
+/// unanswered. Once the Server has settled it — here by rejecting it — the
+/// same Enter chooses, and the Landing keeps the selection it had: none.
 #[test]
 fn choosing_waits_while_an_agent_selection_change_is_unsettled() {
     let here = directory(&["nowhere", "here"]);
@@ -1597,8 +1596,8 @@ fn choosing_waits_while_an_agent_selection_change_is_unsettled() {
 
     let landing = rendered_application_rows_at(&application, WIDTH, HEIGHT).join("\n");
     assert!(
-        landing.contains("Reasoning GPT · Low") && !landing.contains("Reasoning GPT · High"),
-        "the landing begins from the selection that stands, not the rejected one: {landing}"
+        !landing.contains("Reasoning GPT"),
+        "the landing takes nothing of the session left: {landing}"
     );
 }
 

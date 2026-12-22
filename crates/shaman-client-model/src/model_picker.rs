@@ -568,11 +568,17 @@ impl ModelPicker {
         self.active_request.as_ref() == Some(request)
     }
 
-    pub fn adopt_outlook(&mut self, outlook: Origin) {
-        if self.outlook == outlook {
+    /// Reads `origin`'s catalog from now on, the picker closing where it
+    /// listed another Server's for whoever was in view. One open for a Setting
+    /// lists this machine's whatever is in view, and stands.
+    pub(crate) fn look_at(&mut self, origin: Origin) {
+        if self.outlook == origin {
             return;
         }
-        self.outlook = outlook;
+        self.outlook = origin;
+        if self.open && self.purpose == ModelPickerPurpose::Setting {
+            return;
+        }
         self.close();
         self.active_request = None;
         self.providers.clear();
@@ -752,6 +758,9 @@ impl ModelPicker {
 
     /// Closes the Model Picker, discarding all staged edits with nothing applied.
     pub fn close(&mut self) {
+        if self.active_outlook() != &self.outlook {
+            self.providers.clear();
+        }
         self.open = false;
         self.purpose = ModelPickerPurpose::default();
         self.query.clear();
@@ -1144,7 +1153,7 @@ impl ModelPicker {
         let setting_posture = self.effective_setting_posture(&provider, settings);
         let setting_words_fallback = if setting_posture.is_none() {
             if self
-                .catalog_setting_posture(&provider)
+                .catalog_setting_posture(self.active_outlook(), &provider)
                 .is_some_and(|posture| !posture.is_known())
             {
                 Some(UNKNOWN_POSTURE.to_owned())
@@ -1246,16 +1255,21 @@ impl ModelPicker {
         self.access
             .on(self.active_outlook())
             .why_setting_not_allowed(
-                self.told_setting_posture(provider, self.opened_posture.as_ref())
-                    .as_ref(),
+                self.told_setting_posture(
+                    self.active_outlook(),
+                    provider,
+                    self.opened_posture.as_ref(),
+                )
+                .as_ref(),
             )
     }
 
-    /// What the Setting of the Server looked at gives `provider`, as that Server
+    /// What the Setting of `origin`'s Server gives `provider`, as that Server
     /// tells it, where it tells one this build knows; `held` is what the open
     /// Session runs under.
     pub(crate) fn told_setting_posture(
         &self,
+        origin: &Origin,
         provider: &ProviderId,
         held: Option<&SessionApprovalPosture>,
     ) -> Option<ApprovalPosture> {
@@ -1263,7 +1277,7 @@ impl ModelPicker {
         // The catalog carries the target Server's Setting posture for each
         // Provider (including Remotes whose Settings differ from this machine's,
         // even when the open Session has a pinned override).
-        self.listed_provider(provider)
+        self.listed_on(origin, provider)
             .and_then(|catalog| catalog.approval_posture.as_ref())
             .filter(told)
             .or_else(|| {
@@ -1566,18 +1580,22 @@ impl ModelPicker {
         )
     }
 
-    /// The Approval Posture reported on the current Outlook's cached catalog
-    /// for `provider`, if any.
-    pub fn catalog_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
-        self.listed_on(&self.outlook, provider)
+    /// The Approval Posture reported on `origin`'s cached catalog for
+    /// `provider`, if any.
+    pub fn catalog_setting_posture(
+        &self,
+        origin: &Origin,
+        provider: &ProviderId,
+    ) -> Option<ApprovalPosture> {
+        self.listed_on(origin, provider)
             .and_then(|catalog| catalog.approval_posture.clone())
     }
 
     /// Whether `provider` has an Approval Posture, as its listed catalog says
     /// (see [`ProviderModels::has_approval_posture`]); one listed nowhere yet has one
     /// where this build's Settings schema gives that Native Provider one.
-    pub fn provider_has_approval_posture(&self, provider: &ProviderId) -> bool {
-        self.listed_on(&self.outlook, provider).map_or_else(
+    pub fn provider_has_approval_posture(&self, origin: &Origin, provider: &ProviderId) -> bool {
+        self.listed_on(origin, provider).map_or_else(
             || native_provider_has_approval_posture(provider),
             ProviderModels::has_approval_posture,
         )
@@ -1972,7 +1990,11 @@ impl ModelPicker {
         provider: &ProviderId,
         settings: &EffectiveSettings,
     ) -> Option<ApprovalPosture> {
-        if let Some(told) = self.told_setting_posture(provider, self.opened_posture.as_ref()) {
+        if let Some(told) = self.told_setting_posture(
+            self.active_outlook(),
+            provider,
+            self.opened_posture.as_ref(),
+        ) {
             return Some(told);
         }
         if self.outlook == Origin::Local {

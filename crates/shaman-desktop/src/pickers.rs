@@ -285,23 +285,36 @@ impl Window {
             || self.model.directory_browser().is_open()
     }
 
-    /// Refuses an action bound for an Unreachable Remote, saying why on the composer line and revealing the standing
-    /// unreachable line immediately if still inside its 1-second grace.
-    pub(super) fn refuse_if_unreachable(&mut self) -> bool {
-        self.refuse_outlook_if_unreachable()
+    /// Refuses an act of the Landing's while its Server is an Unreachable Remote, saying why on the composer line and
+    /// revealing the standing unreachable line immediately if still inside its 1-second grace.
+    pub(super) fn refuse_landing_if_unreachable(&mut self) -> bool {
+        self.model.refuse_outlook_if_unreachable().is_some()
+    }
+
+    /// Refuses an act on what is in view, the open Session or the Landing, while its Server is an Unreachable Remote.
+    pub(super) fn refuse_view_if_unreachable(&mut self) -> bool {
+        let origin = self.model.open_origin().clone();
+        self.model.refuse_origin_if_unreachable(&origin).is_some()
+    }
+
+    /// The Server the picker dialog drawn reads.
+    fn picker_origin(&self) -> &Origin {
+        if self.model.model_picker().is_open() {
+            self.model.model_picker().active_outlook()
+        } else if self.model.directory_browser().is_open() {
+            self.model.directory_browser().server()
+        } else if self.model.worktree_picker().open {
+            self.model.worktree_picker_origin()
+        } else {
+            self.model.workspace_picker().origin()
+        }
     }
 
     /// Refuses a choosing or mutating action inside an already-open picker dialog while its Remote is Unreachable.
     /// Ends any remaining 1-second grace so the dialog's own unreachable notice shows at once, leaving the dialog open
     /// and its rows intact.
     pub(super) fn refuse_dialog_act_if_unreachable(&mut self) -> bool {
-        let outlook = if self.model.model_picker().is_open() {
-            self.model.model_picker().active_outlook().clone()
-        } else if self.model.directory_browser().is_open() {
-            self.model.directory_browser().server().clone()
-        } else {
-            self.model.outlook().clone()
-        };
+        let outlook = self.picker_origin().clone();
         if !self.model.connection().is_unreachable(&outlook) {
             return false;
         }
@@ -316,10 +329,8 @@ impl Window {
         origin: &shaman_protocol::Origin,
         asks: &mut Vec<Ask>,
     ) {
-        if *origin != *self.model.outlook() {
-            return;
-        }
         if self.model.workspace_picker().is_open()
+            && self.model.workspace_picker().origin() == origin
             && (self.model.workspace_picker().error().is_some()
                 || self.model.workspace_picker().is_loading())
         {
@@ -329,10 +340,11 @@ impl Window {
                 .purpose()
                 .cloned()
                 .unwrap_or(DestinationPurpose::Landing);
-            let request = self.model.workspace_picker_mut().open(purpose);
+            let request = self.model.open_workspace_picker(purpose);
             asks.push(Ask::Runtime(RuntimeRequest::ListWorkspaces(request)));
         }
         if self.model.worktree_picker().open
+            && self.model.worktree_picker_origin() == origin
             && (self.model.worktree_picker().error.is_some()
                 || self.model.worktree_picker().loading)
         {
@@ -463,7 +475,7 @@ impl Window {
 
     /// Opens the Workspace Picker for the Outlook's Server ("Switch workspace", ⌘O / Ctrl+O).
     pub(crate) fn open_workspace_picker(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_landing_if_unreachable() {
             return;
         }
         self.leave_aside();
@@ -487,8 +499,7 @@ impl Window {
         }
         let request = self
             .model
-            .workspace_picker_mut()
-            .open(DestinationPurpose::Landing);
+            .open_workspace_picker(DestinationPurpose::Landing);
         self.composer.focused = false;
         self.pickers.workspace_search = TextEdit::new("");
         self.pickers.workspace_search.focused = true;
@@ -502,11 +513,17 @@ impl Window {
     pub(crate) fn open_directory_browser(&mut self, provenance: DirectoryBrowserProvenance) {
         let for_onboarding = provenance == DirectoryBrowserProvenance::FromOnboarding;
         let for_list_editor = provenance == DirectoryBrowserProvenance::FromListEditor;
-        if !for_onboarding && !for_list_editor {
-            let outlook = self.model.outlook().clone();
-            if self.refuse_if_unreachable() || self.refuse_browsing_if_not_allowed(&outlook) {
-                return;
-            }
+        let origin = match provenance.purpose() {
+            _ if for_onboarding || for_list_editor => Origin::Local,
+            Some(DestinationPurpose::Move { session }) => session.origin.clone(),
+            _ => self.model.outlook().clone(),
+        };
+        if !for_onboarding
+            && !for_list_editor
+            && (self.model.refuse_origin_if_unreachable(&origin).is_some()
+                || self.refuse_browsing_if_not_allowed(&origin))
+        {
+            return;
         }
         self.leave_aside();
         self.sidebar.search.focused = false;
@@ -540,11 +557,6 @@ impl Window {
                 self.model.workspace_picker_mut().close();
             }
         }
-        let outlook = if for_onboarding || for_list_editor {
-            Origin::Local
-        } else {
-            self.model.outlook().clone()
-        };
         let start = if for_onboarding {
             self.local_directory_browser_home()
         } else if for_list_editor {
@@ -566,12 +578,12 @@ impl Window {
         let ask = self
             .model
             .directory_browser_mut()
-            .open(outlook.clone(), start, provenance);
+            .open(origin.clone(), start, provenance);
         self.composer.focused = false;
         self.pickers.browser_path = TextEdit::new(self.model.directory_browser().field());
         self.pickers.browser_path.focused = true;
         asks.push(Ask::Runtime(RuntimeRequest::ListDirectory {
-            outlook,
+            outlook: origin,
             listing_id: ask.listing_id,
             request: ask.request,
         }));
@@ -590,7 +602,7 @@ impl Window {
 
     /// Opens the Worktree Selector for the Landing's Repository ("Choose worktree").
     pub(crate) fn open_worktree_picker(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_landing_if_unreachable() {
             return;
         }
         if self.model.open().reference().is_some() {
@@ -636,7 +648,7 @@ impl Window {
 
     /// Opens the Sidekick Landing on the Outlook's Server.
     pub(crate) fn open_sidekick(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_landing_if_unreachable() {
             return;
         }
         self.close_pickers_and_focus_composer();
@@ -656,7 +668,6 @@ impl Window {
         if self.model.open().route().is_none() && self.model.provisional().is_none() {
             return Vec::new();
         }
-        self.abandon_uploads_for_session_new();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));
@@ -676,6 +687,7 @@ impl Window {
             // Its Server is not to be asked what stands there: the Workspace is stood in as it lists it.
             self.reply(asks);
             let place = self.model.workspace_as_listed(workspace);
+            self.resolution.landed();
             self.adopt_resolved_landing(place);
             self.show_draft();
             return;
@@ -761,7 +773,7 @@ impl Window {
 
     /// Sends a Worktree removal preview or removal ask from the Worktree Selector to the runtime.
     pub(super) fn dispatch_worktree_removal(&mut self, ask: WorktreeRemovalAsk) {
-        let outlook = self.model.outlook().clone();
+        let outlook = self.model.worktree_picker_origin().clone();
         let request = match ask {
             WorktreeRemovalAsk::Preview { request_id, target } => {
                 RuntimeRequest::PreviewCheckoutRemoval {
@@ -889,7 +901,7 @@ impl Window {
     pub(super) fn open_move_workspace_picker(&mut self, purpose: DestinationPurpose) {
         self.model.worktree_picker_mut().step_aside();
         self.pickers.workspace_menu = None;
-        let request = self.model.workspace_picker_mut().open(purpose);
+        let request = self.model.open_workspace_picker(purpose);
         self.pickers.workspace_search = TextEdit::new("");
         self.pickers.workspace_search.focused = true;
         self.reply(vec![Ask::Runtime(RuntimeRequest::ListWorkspaces(request))]);
@@ -1076,7 +1088,7 @@ impl Window {
     }
 
     /// Follows a Move that applied to the open Session: keeps a Sidebar narrowed to `left` following the Session to
-    /// its new Workspace, resolves the Landing to the new Workspace, and refreshes any open Move Picker.
+    /// its new Workspace, and refreshes any open Move Picker. The Landing stays where it is.
     pub(crate) fn follow_open_session_move(&mut self, left: &WorkspaceId, asks: &mut Vec<Ask>) {
         if let Some(DestinationPurpose::Move { session }) =
             self.model.worktree_picker().purpose().cloned()
@@ -1089,28 +1101,17 @@ impl Window {
         if self.model.open_session_is_subagent() {
             return;
         }
-        let Some(snapshot) = self.model.open().snapshot() else {
+        let Some(workspace) = self
+            .model
+            .open()
+            .snapshot()
+            .map(|snapshot| snapshot.session.workspace.clone())
+        else {
             return;
         };
-        let workspace = snapshot.session.workspace.clone();
-        let execution_directory = snapshot.session.execution_directory.clone();
-        let origin = self.model.outlook().clone();
+        let origin = self.model.open_origin().clone();
         self.model
             .sidebar_mut()
-            .follow_move(&origin, left, workspace.clone());
-        let request = ResolveWorkspaceRequest {
-            checkout_id: None,
-            remembered_execution_directory: Some(execution_directory),
-            workspace_id: Some(workspace.id),
-            base: None,
-            path: workspace.path,
-        };
-        let request_id = self.resolution.begin(WorkspaceResolutionSurface::Move);
-        asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-            outlook: self.model.outlook().clone(),
-            surface: WorkspaceResolutionSurface::Move,
-            request_id,
-            request,
-        }));
+            .follow_move(&origin, left, workspace);
     }
 }

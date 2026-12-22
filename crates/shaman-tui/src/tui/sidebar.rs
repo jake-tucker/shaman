@@ -17,7 +17,7 @@ use crate::protocol::{
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{ListedSession, ListingChange, ListingScope, listed_context},
+    listing::{ListedSession, ListingChange, ListingScope},
     sidebar::{
         ListingLanded, SidebarListing,
         shelves::{SettledShelf, Settlement, ended_at, title_carries},
@@ -562,15 +562,7 @@ pub(super) enum SidebarActivation {
     /// The reader asked to try an Unreachable Origin again from its row,
     /// which the Application answers as the banner's offer is answered.
     RetryOrigin(Origin),
-    /// The reader went to a Remote from the row standing in place of Sessions
-    /// it does not let this side read.
-    TurnOutlook(Origin),
-    Attach {
-        session: SessionReference,
-        /// Where the row says the Session works, which the Landing of an
-        /// Origin turned toward to open it is furnished from.
-        context: Box<crate::protocol::ResolvedWorkspace>,
-    },
+    Attach(SessionReference),
     /// The reader asked for a fresh Landing in the current Workspace, which
     /// the client opens by the very command `/new` invokes. The Sidebar has
     /// moved nothing for it: only a Landing that opens takes the keys.
@@ -1645,10 +1637,8 @@ impl Sidebar {
             SidebarFocus::Unreachable(outlook) => {
                 return SidebarActivation::RetryOrigin(outlook);
             }
-            SidebarFocus::Withheld(outlook) => {
-                self.hand_back_keys(listed);
-                return SidebarActivation::TurnOutlook(outlook);
-            }
+            // The row says why there is nothing to open.
+            SidebarFocus::Withheld(_) => return SidebarActivation::Answered,
             SidebarFocus::Heading => {
                 self.shelf.toggle();
                 self.reveal_shelf.set(self.shelf.expanded());
@@ -1677,22 +1667,13 @@ impl Sidebar {
             self.hand_back_keys(listed);
             return SidebarActivation::Answered;
         }
-        let context = listed_context(
-            listed
-                .listed_session(&wanted)
-                .and_then(|session| session.readable())
-                .expect("a readable sidebar session carries its context"),
-        );
         listed.clear_error();
         self.attaching = Some(wanted.clone());
         // The reader is done choosing the moment they choose: opening is
         // optimistic, so the keys go to the Session's composer now rather
         // than when its snapshot lands.
         self.hand_back_keys(listed);
-        SidebarActivation::Attach {
-            session: wanted,
-            context: Box::new(context),
-        }
+        SidebarActivation::Attach(wanted)
     }
 
     /// Narrows the column to `to` where it was narrowed to `left`, the
@@ -2582,7 +2563,7 @@ mod tests {
         assert!(
             matches!(
                 sidebar.ui.activate(&mut sidebar.listed, None),
-                SidebarActivation::Attach { session, .. } if session == reference
+                SidebarActivation::Attach(session) if session == reference
             ),
             "row activation carries the same origin"
         );

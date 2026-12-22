@@ -4222,10 +4222,10 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
     let width = usize::from(area.width.saturating_sub(2));
     let mut lines = Vec::new();
     if let Some(preview) = &picker.removal {
-        let paths = state.paths_for(state.model.outlook());
+        let paths = state.paths_for(state.model.worktree_picker_origin());
         let reading = super::worktree_picker::CheckoutRemovalReading::of(
             preview,
-            state.model.outlook(),
+            state.model.worktree_picker_origin(),
             paths.as_ref(),
             picker.loading,
         );
@@ -4270,7 +4270,10 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 .as_ref()
                 .map(|repository| repository.presentation_path());
             let heading = picker
-                .current_heading(state.model.outlook(), state.model.checkouts_and_paths())
+                .current_heading(
+                    state.model.worktree_picker_origin(),
+                    state.model.checkouts_and_paths(),
+                )
                 .unwrap_or_default();
             lines.push(Line::styled(
                 truncate_to_width(&heading, width),
@@ -4304,7 +4307,7 @@ fn render_worktree_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                         ""
                     };
                     let location = state.worktree_location(
-                        state.model.outlook(),
+                        state.model.worktree_picker_origin(),
                         &checkout.association.root,
                         presentation,
                     );
@@ -4577,15 +4580,13 @@ fn render_directory_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect,
     } else {
         state.workspace_name(browser.server(), browser.root())
     };
-    // The Workspaces the Client knows are the Outlook's, which mark nothing
-    // in another Server's tree.
+    // One Server's Workspaces mark nothing in another's tree.
     let known = KnownWorkspaces {
-        workspaces: if *browser.server() == *state.model.outlook() {
-            state.known_workspaces()
-        } else {
-            Vec::new()
-        },
-        current: &state.model.landing().workspace().id,
+        workspaces: state.known_workspaces(),
+        current: state
+            .model
+            .directory_browser_workspace()
+            .map(|workspace| &workspace.id),
         show_icons: state.settings().appearance.show_icons,
     };
     // Each directory's row is recorded where it is drawn, so a press lands on
@@ -4653,7 +4654,7 @@ fn render_directory_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect,
 struct KnownWorkspaces<'a> {
     /// As the Client's listings know them, the current one among them.
     workspaces: Vec<crate::protocol::Workspace>,
-    current: &'a crate::protocol::WorkspaceId,
+    current: Option<&'a crate::protocol::WorkspaceId>,
     show_icons: bool,
 }
 
@@ -4714,7 +4715,7 @@ fn directory_browser_line(
 }
 
 /// A `directory`'s row after its `lead`: its glyph — its Workspace's Icon
-/// where it is one of the Outlook's Workspaces with one, a Repository's
+/// where it is one of the Workspaces known there with one, a Repository's
 /// glyph where it is a Repository's root or a bare Repository, and the
 /// folder's otherwise — then its name. While Icons are hidden the glyph
 /// gives way to a word after the name, `[workspace]` or `[repository]` by
@@ -4750,7 +4751,7 @@ fn directory_browser_row_text(
         text.push_str(separator);
         text.push_str(word);
     }
-    if workspace.is_some_and(|workspace| &workspace.id == known.current) {
+    if workspace.is_some_and(|workspace| Some(&workspace.id) == known.current) {
         text.push_str(separator);
         text.push_str(current_workspace_mark(compact));
     }
@@ -5214,7 +5215,7 @@ fn workspace_picker_row_line(
             style.patch(theme.feedback.warning),
         ));
     }
-    let label = state.workspace_label(state.model.outlook(), &row.path);
+    let label = state.workspace_label(state.model.workspace_picker().origin(), &row.path);
     let path_budget = width.saturating_sub(used).saturating_sub(separator.width());
     if path_budget > 0 && label != row.name {
         spans.push(Span::styled(
@@ -11040,14 +11041,18 @@ fn connection_status_text(state: &TuiState, detail: ResponsiveDetail) -> String 
         "Connection failed".to_owned()
     } else if state.model.connection().manually_stopped() {
         "Server stopped".to_owned()
-    // As the wide line does, this reports the Server the Outlook is turned
-    // toward and no other: a remote Subagent open beside the Outlook says
-    // its Remote's loss in its own banner and header.
-    } else if state.model.outlook().remote_name().is_some()
-        && state.presented_recovery(state.model.outlook()).is_some()
+    // As the wide line does, this reports the Server of what is in view and
+    // no other.
+    } else if state.model.open_origin().remote_name().is_some()
+        && state
+            .presented_recovery(state.model.open_origin())
+            .is_some()
     {
         "Unreachable".to_owned()
-    } else if state.presented_recovery(state.model.outlook()).is_some() {
+    } else if state
+        .presented_recovery(state.model.open_origin())
+        .is_some()
+    {
         "Recovering".to_owned()
     } else if state.model.connection().identity().is_some() {
         "Connected".to_owned()
@@ -11088,14 +11093,14 @@ fn status_text(state: &TuiState) -> String {
             },
         );
     }
-    // Recovery is reported for the Server the Outlook is turned toward and no
-    // other: another Remote's loss is its Sidebar row's to say. A loss inside
+    // Recovery is reported for the Server of what is in view and no other:
+    // another Remote's loss is its Sidebar row's to say. A loss inside
     // its grace period is reported nowhere at all, here least of all — the
     // status line is what a reader watches.
-    if let Some(recovery) = state.presented_recovery(state.model.outlook()) {
-        if let Some(remote) = state.model.outlook().remote_name() {
+    if let Some(recovery) = state.presented_recovery(state.model.open_origin()) {
+        if let Some(remote) = state.model.open_origin().remote_name() {
             let why = state
-                .unreachable_reason(state.model.outlook())
+                .unreachable_reason(state.model.open_origin())
                 .map(|reason| format!(" · {}", unreachable_reason::brief(reason)))
                 .unwrap_or_default();
             return format!(
@@ -11131,7 +11136,9 @@ fn status_style(state: &TuiState, theme: &Theme) -> Style {
     if state.model.connection().fatal_error().is_some() {
         theme.feedback.error
     } else if state.model.connection().identity().is_some()
-        && state.presented_recovery(state.model.outlook()).is_none()
+        && state
+            .presented_recovery(state.model.open_origin())
+            .is_none()
         && !state.model.connection().manually_stopped()
     {
         theme.feedback.success

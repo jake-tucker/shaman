@@ -1330,7 +1330,7 @@ mod tests {
         );
         assert_eq!(model.open().route(), Some(&parent));
         assert_eq!(model.outlook(), &Origin::Local);
-        assert!(applied.outlook_left_remote.is_none());
+        assert!(applied.landing_sent_home.is_none());
         assert!(told_remote_ended(&model));
         assert_eq!(model.subagent_tree_request(), Some(parent));
     }

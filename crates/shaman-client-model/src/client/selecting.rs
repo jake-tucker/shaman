@@ -11,9 +11,13 @@ impl ClientModel {
     /// The Agent Selection the composer in view reads: the Landing's, a
     /// Subagent's as its latest Turn began it, or the open Session's, a
     /// choice the reader made there standing in front of its Server's word
-    /// until that word catches up.
+    /// until that word catches up. A Session still on its way has none to read
+    /// yet, rather than the Landing's.
     pub fn agent_selection(&self) -> Option<&AgentSelection> {
         let open = self.open.reference().zip(self.open.snapshot());
+        if open.is_none() && self.open.is_loading() {
+            return None;
+        }
         self.selections.reading(open)
     }
 
@@ -196,15 +200,19 @@ impl ClientModel {
     }
 
     /// The Client's own Server said, as it connected, what a Session begun on
-    /// its Landing begins from. The Landing takes it where it is in view, and
-    /// answers whether it was.
+    /// its Landing begins from. The Landing takes it while it is in view on
+    /// that Server, and otherwise where nothing was chosen there yet; answers
+    /// whether it did.
     pub(crate) fn take_server_landing_selection(
         &mut self,
         selection: Option<AgentSelection>,
     ) -> bool {
-        let in_view = self.open.projection().is_none() && self.outlook == Origin::Local;
-        self.clear_mismatched_landing_posture(&Origin::Local, selection.as_ref());
-        self.selections.take_server_landing(selection, in_view);
-        in_view
+        let taken = self.outlook == Origin::Local
+            && (self.open.projection().is_none() || self.landing_agent_selection().is_none());
+        if taken || self.outlook != Origin::Local {
+            self.clear_mismatched_landing_posture(&Origin::Local, selection.as_ref());
+        }
+        self.selections.take_server_landing(selection, taken);
+        taken
     }
 }

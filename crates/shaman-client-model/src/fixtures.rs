@@ -146,19 +146,31 @@ pub(crate) fn land(
 /// A model whose main view has `session` open and hydrated.
 pub(crate) fn open_on(session: &SessionSnapshot) -> crate::client::ClientModel {
     let mut model = model();
-    let target = model.in_outlook(session.session.id);
+    open_at(&mut model, shaman_protocol::Origin::Local, session);
+    model
+}
+
+/// Opens `session` of `origin` in the main view and hydrates it, wherever the
+/// Landing stands.
+pub(crate) fn open_at(
+    model: &mut crate::client::ClientModel,
+    origin: shaman_protocol::Origin,
+    session: &SessionSnapshot,
+) -> crate::entrance::Applied {
     act(
-        &mut model,
-        crate::entrance::ReaderAct::OpenSession(target, moment()),
+        model,
+        crate::entrance::ReaderAct::OpenSession(
+            shaman_protocol::SessionReference::new(origin, session.session.id),
+            moment(),
+        ),
     );
     apply(
-        &mut model,
+        model,
         crate::entrance::ClientEvent::SessionAttached {
             snapshot: Box::new(session.clone()),
             moment: moment(),
         },
-    );
-    model
+    )
 }
 
 /// `session` a revision on, holding `prompt` delivered as `delivery` and

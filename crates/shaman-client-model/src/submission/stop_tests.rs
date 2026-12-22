@@ -1010,7 +1010,14 @@ fn a_pairing_that_ends_forgets_what_was_held_waiting_there() {
         ManagedEvent::Recovering(recovering(1)),
     );
 
-    apply(&mut model, ClientEvent::PairingEnded(studio()));
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::RemoteFailed {
+            status: shaman_protocol::RemoteStatus::Revoked,
+            message: "studio ended the pairing".to_owned(),
+        },
+    );
     open_as(&mut model, &session, &as_restored(&held));
 
     assert!(model.drafts().is_empty(&key), "nothing held there is left");

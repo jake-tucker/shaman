@@ -574,7 +574,7 @@ fn key_surface_reconciles_overlays_panes_and_main_foot_by_rank() {
 
     // Modals outrank everything and block window chords.
     m.workspace_picker_mut()
-        .open(crate::destination::DestinationPurpose::Landing);
+        .open(crate::destination::DestinationPurpose::Landing, None);
     assert_eq!(m.key_surface(), KeySurface::WorkspacePicker);
     assert!(!m.key_surface().takes_window_chords());
 

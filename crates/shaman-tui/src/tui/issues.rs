@@ -1050,17 +1050,8 @@ impl Application {
             return ApplicationTransition::Continue;
         }
         self.state.leave_issues();
-        let turned = start.origin != *self.state.model.outlook();
         let Some(workspace) = &start.workspace else {
-            let beginning = if turned {
-                self.state.turn_outlook(start.origin.clone());
-                ApplicationTransition::TurnOutlook {
-                    outlook: start.origin.clone(),
-                    catalog_origins: self.state.catalog_origins(),
-                }
-            } else {
-                self.open_landing()
-            };
+            let beginning = self.begin_on(start.origin.clone());
             self.state.model.begin_from_issue(start);
             let listing = self.open_workspaces_to_land_in();
             self.state.asked_again.push(listing);
@@ -1085,9 +1076,6 @@ impl Application {
                 .issues_mut()
                 .refuse("That session was deleted");
             return ApplicationTransition::Continue;
-        }
-        if session.origin != *self.state.model.outlook() {
-            return self.open_across_outlook(session);
         }
         self.state.open_session_route(session.clone());
         ApplicationTransition::ViewAndAttachSession(session)

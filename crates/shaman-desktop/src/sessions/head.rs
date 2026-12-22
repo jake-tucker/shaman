@@ -52,7 +52,7 @@ impl Window {
     }
 
     fn choose_machine(&mut self, outlook: Origin, tx: &mut Tx) {
-        if self.model.outlook() == &outlook {
+        if self.model.outlook() == &outlook && self.model.open().route().is_none() {
             self.dismiss_look_into(tx);
         } else {
             self.turn_outlook(outlook);

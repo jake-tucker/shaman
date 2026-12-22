@@ -209,13 +209,14 @@ impl<C: Client> Replies<C> {
     }
 }
 
-/// Where a Client is — the Server it is turned toward and the Session it has
-/// open — which the runtime judges a Server's answers by: an answer from a
-/// Server the Outlook has turned from is dropped, and a Session stream is
-/// kept only for the Session open.
+/// Where a Client is — the Server its Landing stands on and the Session it
+/// has open, which may live on another — which the runtime judges a Server's
+/// answers by: an answer to what the Landing asked is dropped where the
+/// Landing has moved to another Server since, and a Session stream is kept
+/// only for the Session open.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Whereabouts {
-    /// The Server the Client is turned toward.
+    /// The Server the Landing stands on.
     pub outlook: Origin,
     /// The Session the main view has open, if any.
     pub session: Option<SessionReference>,
@@ -223,6 +224,16 @@ pub struct Whereabouts {
     /// (`ClientModel::held_posture`): a Remote refusing work on it for this
     /// side's Posture Ceiling is said by it.
     pub held_posture: Option<ApprovalPosture>,
+}
+
+impl Whereabouts {
+    /// The Server of what is in view: the open Session's, and otherwise the
+    /// Landing's.
+    pub fn origin_in_view(&self) -> &Origin {
+        self.session
+            .as_ref()
+            .map_or(&self.outlook, |session| &session.origin)
+    }
 }
 
 /// One thing a Client asks the runtime to carry out.
@@ -573,8 +584,8 @@ pub struct Wants {
     /// through, or none: a subscription asked through the same Session is
     /// kept.
     pub subagent_tree: Option<SessionReference>,
-    /// A Skill Catalog of the Outlook's Server the Client wants and does not
-    /// hold, listed unless that very listing is in flight; none asks nothing.
+    /// A Skill Catalog the Client wants of the Server of what is in view and
+    /// does not hold, listed unless that very listing is in flight; none asks nothing.
     pub skills: Option<SkillCatalogRequest>,
     /// The thumbnail fetches whose answers the Client still waits on; any
     /// other in flight is stopped.

@@ -206,14 +206,20 @@ fn turning_the_outlook_lets_go_of_what_was_asked_of_the_session_left() {
 }
 
 #[test]
-fn opening_the_landing_from_a_session_carries_its_selection_over() {
-    let mut model = open_on(&snapshot());
+fn opening_the_landing_from_a_session_finds_the_agent_it_was_left_with() {
+    let mut model = crate::fixtures::model();
+    crate::fixtures::act(
+        &mut model,
+        ReaderAct::ChooseAgentSelection(selection("careful")),
+    );
+    let session = snapshot();
+    crate::fixtures::open_at(&mut model, Origin::Local, &session);
     let (_, first) = update(choose(&mut model, "fast"));
     updated(&mut model, first, "fast");
 
     let applied = crate::fixtures::open_landing(&mut model);
 
     assert!(applied.left);
-    assert_eq!(model.landing_agent_selection(), Some(&selection("fast")));
+    assert_eq!(model.landing_agent_selection(), Some(&selection("careful")));
     assert!(model.open().route().is_none());
 }

@@ -6142,21 +6142,16 @@ fn the_sidebar_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported
 }
 
 /// A Remote that does not let this side read its Sessions has one subdued row
-/// in their place, which leads to its Landing and offers nothing to try again.
+/// in their place, which opens nothing and offers nothing to try again.
 #[test]
-fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_leading_to_its_landing() {
+fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_opening_nothing() {
     use shaman::protocol::{PeerCapability, PeerGrant, PostureCeiling};
 
-    for (allowed, marker, why) in [
-        (
-            Vec::new(),
-            "studio [access paused]",
-            "Access to studio is paused. Its owner can resume it there.",
-        ),
+    for (allowed, marker) in [
+        (Vec::new(), "studio [access paused]"),
         (
             vec![PeerCapability::UsageRead],
             "studio [sessions not allowed]",
-            "Reading sessions is not allowed on studio. Its owner can allow it there.",
         ),
     ] {
         let workspace = workspace_dir();
@@ -6188,22 +6183,11 @@ fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_leading_to_its_land
             "the row is subdued"
         );
 
-        let transition = press_line(&mut application, MouseButton::Left, marker);
-        assert!(
-            matches!(
-                &transition,
-                ApplicationTransition::TurnOutlook { outlook, .. }
-                    if *outlook == Origin::Remote("studio".to_owned())
-            ),
-            "{transition:?}"
+        assert_eq!(
+            press_line(&mut application, MouseButton::Left, marker),
+            ApplicationTransition::Continue
         );
-        let said = rendered_application_rows_at(&application, 160, 30)
-            .iter()
-            .filter_map(|row| row.split_once('│'))
-            .map(|(_, main)| main.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(said.contains(why), "{said}");
+        assert_eq!(*application.client_model().outlook(), Origin::Local);
 
         // Allowed again, they are listed anew by themselves.
         crate::tui_rendering::support::deliver_remotes(
@@ -6256,12 +6240,12 @@ fn the_sidebar_prefixes_foreign_workspaces_independently_of_title_truncation() {
 }
 
 #[test]
-fn enter_on_a_foreign_row_turns_then_opens_it_without_moving_the_scope_or_the_listing() {
+fn enter_on_a_foreign_row_opens_it_without_moving_the_scope_or_the_listing() {
     let workspace = workspace_dir();
     let foreign_workspace = workspace.path().join("studio-work");
     let local = SessionId::new();
     let foreign = SessionId::new();
-    let (mut application, catalog_origins) = listing_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         vec![listed_with_id_and_updated_at(
             local,
@@ -6287,11 +6271,11 @@ fn enter_on_a_foreign_row_turns_then_opens_it_without_moving_the_scope_or_the_li
     );
     assert_eq!(
         press_sidebar_key(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Origin::Remote("studio".to_owned()), foreign),
-            catalog_origins,
-        },
-        "the outlook turn and attach are one ordered client transition"
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
+            Origin::Remote("studio".to_owned()),
+            foreign
+        )),
+        "nothing is asked for but the session itself"
     );
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
@@ -6323,14 +6307,14 @@ fn enter_on_a_foreign_row_turns_then_opens_it_without_moving_the_scope_or_the_li
 }
 
 #[test]
-fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook() {
+fn opening_sessions_elsewhere_leaves_the_session_pickers_current_workspace() {
     let workspace = workspace_dir();
     let first_workspace = workspace.path().join("first-studio-work");
     let second_workspace = workspace.path().join("second-studio-work");
     let local = SessionId::new();
     let first = SessionId::new();
     let second = SessionId::new();
-    let (mut application, catalog_origins) = listing_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         vec![listed_with_id_and_updated_at(
             local,
@@ -6359,10 +6343,10 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
 
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "First studio work"),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Origin::Remote("studio".to_owned()), first),
-            catalog_origins: catalog_origins.clone(),
-        }
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
+            Origin::Remote("studio".to_owned()),
+            first
+        ))
     );
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -6370,11 +6354,11 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
         )))
         .expect("open the session picker")
     else {
-        panic!("the session picker observes the workspace adopted from the foreign row");
+        panic!("the session picker lists the landing's workspace");
     };
     assert_eq!(
         request.scope(),
-        &SessionListScope::CurrentWorkspace((first_workspace.clone()).into())
+        &SessionListScope::CurrentWorkspace(workspace.path().to_owned().into())
     );
     application
         .handle_event(ApplicationEvent::Command(CommandId::CloseSessionPicker))
@@ -6382,17 +6366,14 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
 
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Local work"),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Origin::Local, local),
-            catalog_origins: catalog_origins.clone(),
-        }
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Origin::Local, local))
     );
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Second studio work"),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Origin::Remote("studio".to_owned()), second),
-            catalog_origins,
-        }
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
+            Origin::Remote("studio".to_owned()),
+            second
+        ))
     );
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -6400,12 +6381,12 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
         )))
         .expect("open the session picker after returning to studio")
     else {
-        panic!("the session picker observes the remembered studio workspace");
+        panic!("the session picker lists the landing's workspace");
     };
     assert_eq!(
         request.scope(),
-        &SessionListScope::CurrentWorkspace((first_workspace).into()),
-        "returning to an outlook keeps its remembered workspace instead of adopting another row's"
+        &SessionListScope::CurrentWorkspace(workspace.path().to_owned().into()),
+        "the current workspace is the landing's, whatever is open"
     );
 }
 
@@ -7517,7 +7498,7 @@ fn pair_studio(application: &mut Application, sessions: Vec<SessionListItem>) {
 fn opening_a_session_on_another_server_leaves_the_scope_and_the_listing_alone() {
     let workspace = workspace_dir();
     let foreign = SessionId::new();
-    let (mut application, catalog_origins) = listing_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         vec![listed("Local work", workspace.path(), 1, minutes_ago(2))],
         vec![listed_with_id_and_updated_at(
@@ -7535,10 +7516,10 @@ fn opening_a_session_on_another_server_leaves_the_scope_and_the_listing_alone() 
 
     assert_eq!(
         press_line(&mut application, MouseButton::Left, "Studio work"),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Origin::Remote("studio".to_owned()), foreign),
-            catalog_origins,
-        },
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
+            Origin::Remote("studio".to_owned()),
+            foreign
+        )),
         "nothing is asked for but the session itself"
     );
     let rows = rendered_application_rows_at(&application, WIDE, 20);
@@ -10893,52 +10874,29 @@ fn a_top_level_session_scoped_out_leaves_its_subagent_nothing_highlighted() {
     );
 }
 
-/// A Remote turned toward by opening one of its Sessions from the Sidebar has
-/// answered no resolution, so the row is all the Client knows of it. The
-/// Landing `/new` returns the reader to there still names the branch the row
-/// carried, as one reached through Connect would.
+/// Opening a Remote's Session leaves the Landing on this machine, in the
+/// Workspace it stood in, with the draft written there.
 #[test]
-fn the_landing_after_opening_a_remote_row_names_its_branch() {
-    use shaman::protocol::{
-        CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision, CheckoutSummary,
-        RepositoryId, SourceControlAvailability,
-    };
+fn the_landing_after_opening_a_remote_row_is_as_it_was_left() {
     let workspace = workspace_dir();
     let foreign_workspace = workspace.path().join("studio-work");
-    let foreign = SessionId::new();
-    let mut row = listed_with_id_and_updated_at(
-        foreign,
+    let row = listed_with_id_and_updated_at(
+        SessionId::new(),
         "Studio work",
         &foreign_workspace,
         2,
         minutes_ago(1),
     );
-    let SessionListItem::Readable(summary) = &mut row else {
-        unreachable!("the listed row is readable")
-    };
-    let repository = RepositoryId::from_metadata("git", &foreign_workspace.join(".git"));
-    let association = CheckoutAssociation {
-        recovery_revision: None,
-        reclaim: None,
-        id: CheckoutId::from_root(&repository, &foreign_workspace),
-        repository,
-        root: foreign_workspace.clone(),
-        kind: CheckoutKind::Main,
-    };
-    summary.session.checkout = Some(association.clone());
-    summary.checkout_state = Some(CheckoutSummary {
-        association,
-        revision: Some(CheckoutRevision::Branch {
-            name: "studio-branch".to_owned(),
-            commit: Some("1234567890abcdef".to_owned()),
-        }),
-        availability: SourceControlAvailability::Available,
-    });
     let (mut application, _) = listing_with_studio(workspace.path(), Vec::new(), vec![row]);
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InsertText(
+            "Half a thought".to_owned(),
+        )))
+        .expect("write on the landing");
     step_onto_the_list(&mut application);
     assert!(matches!(
         press_sidebar_key(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlookAndViewAndAttach { .. }
+        ApplicationTransition::ViewAndAttachSession(_)
     ));
 
     application
@@ -10947,14 +10905,15 @@ fn the_landing_after_opening_a_remote_row_names_its_branch() {
         )))
         .expect("open the landing");
 
-    // Read past the Sidebar, whose row names the branch whatever the Landing says.
+    // Read past the Sidebar, whose row names the Remote whatever the Landing says.
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     let landing = rows
         .iter()
         .map(|row| row.chars().skip(40).collect::<String>())
-        .find(|row| row.contains("studio · "))
-        .expect("the landing names the remote it stands on");
-    assert!(landing.contains("studio-branch"), "{}", rows.join("\n"));
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!landing.contains("studio"), "{landing}");
+    assert!(landing.contains("Half a thought"), "{landing}");
 }
 
 #[test]

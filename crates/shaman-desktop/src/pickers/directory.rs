@@ -39,15 +39,11 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let outlook = if for_onboarding || for_list_editor {
         None
     } else {
-        window.model.outlook().remote_name()
+        browser.server().remote_name()
     };
     let unreachable = window.model.connection().is_unreachable(browser.server());
-    let banner = crate::unreachable::dialog_banner_for_origin(
-        window,
-        browser.server(),
-        "directory-browser",
-        kit,
-    );
+    let banner =
+        crate::unreachable::dialog_banner(window, browser.server(), "directory-browser", kit);
     let c = &kit.c;
 
     let up_button = IconButton::new(kit.glyph.chevron_up)
@@ -175,12 +171,14 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .model
         .checkouts_and_paths()
         .paths_for(browser.server());
-    let known: Vec<Workspace> = if browser.server() == window.model.outlook() {
-        window.model.workspace_picker().listed_workspaces()
-    } else {
-        Vec::new()
-    };
-    let current_workspace_id = &window.model.landing().workspace().id;
+    let known: Vec<Workspace> = window
+        .model
+        .workspace_picker()
+        .listed_workspaces(browser.server());
+    let current_workspace_id = window
+        .model
+        .directory_browser_workspace()
+        .map(|workspace| &workspace.id);
 
     let mut tree_rows = col().w_full().py(4.0).gap(2.0);
     for (index, item) in browser.rows().into_iter().enumerate() {
@@ -198,7 +196,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .iter()
                     .find(|workspace| workspace.path == key.directory());
                 let is_current = matched_workspace
-                    .is_some_and(|workspace| &workspace.id == current_workspace_id);
+                    .is_some_and(|workspace| Some(&workspace.id) == current_workspace_id);
                 let glyph = matched_workspace
                     .map(|workspace| workspace_icon(workspace, paths.as_ref()))
                     .unwrap_or(shaman_icons::FOLDER);

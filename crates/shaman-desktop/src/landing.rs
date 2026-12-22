@@ -52,6 +52,8 @@ use crate::window::Window;
 use crate::{composer, icons, transcript};
 
 #[cfg(test)]
+mod apart_tests;
+#[cfg(test)]
 mod tests;
 
 /// How wide the composer stands on the Landing, in points.
@@ -90,6 +92,9 @@ const SIDES: f32 = 6.0;
 pub(crate) struct Resolution {
     asked: u64,
     outlook_asked: bool,
+    /// Whether the Landing moved to another Server before this window was told where it opens, which it asks still as
+    /// the Landing comes back to this machine.
+    opening_owed: bool,
     pending: HashMap<WorkspaceResolutionSurface, u64>,
     chosen_workspace: Option<(u64, Workspace)>,
     /// The ask that says where the window opens, while it is the one awaited: until it is answered the Landing
@@ -110,28 +115,20 @@ impl Resolution {
     }
 
     /// Numbers a new ask for `surface`, superseding any older ask on the same surface (and any superseded startup or
-    /// Workspace-choice ask). Reading where the open Session might Move, or following a Move, displaces nothing the
-    /// reader asked for on the Landing.
+    /// Workspace-choice ask). Reading where the open Session might Move displaces nothing the reader asked for on the
+    /// Landing, and asking to stand somewhere else displaces where the window opens only once that is answered: a
+    /// choice refused leaves the Landing where it would have opened.
     pub(crate) fn begin(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
         self.asked += 1;
         if matches!(
             surface,
-            WorkspaceResolutionSurface::Move
-                | WorkspaceResolutionSurface::MovePicker
-                | WorkspaceResolutionSurface::MoveWorkspace
+            WorkspaceResolutionSurface::MovePicker | WorkspaceResolutionSurface::MoveWorkspace
         ) {
             self.pending.insert(surface, self.asked);
             return self.asked;
         }
-        self.pending.remove(&WorkspaceResolutionSurface::Move);
         if surface == WorkspaceResolutionSurface::Outlook {
             self.outlook_asked = true;
-        }
-        if !matches!(
-            surface,
-            WorkspaceResolutionSurface::Outlook | WorkspaceResolutionSurface::WorktreeList
-        ) {
-            self.pending.remove(&WorkspaceResolutionSurface::Outlook);
         }
         if surface != WorkspaceResolutionSurface::WorkspacePicker {
             self.pending
@@ -147,6 +144,7 @@ impl Resolution {
     pub(crate) fn begin_opening_place(&mut self) -> u64 {
         let id = self.begin(WorkspaceResolutionSurface::Outlook);
         self.opening_place = Some(id);
+        self.opening_owed = false;
         id
     }
 
@@ -160,7 +158,7 @@ impl Resolution {
     /// waits on is that very ask. Once it has been told, or the reader has gone somewhere of their own choosing, it
     /// never asks again.
     pub(crate) fn has_yet_to_open(&self) -> bool {
-        !self.outlook_asked || self.awaited_opening_place().is_some()
+        self.opening_owed || !self.outlook_asked || self.awaited_opening_place().is_some()
     }
 
     /// Whether a resolution ask is currently in flight for `surface`.
@@ -216,11 +214,11 @@ impl Resolution {
         self.pending.remove(&surface).is_some()
     }
 
-    /// Drops every pending ask belonging to a route (leaving startup `Origin` untouched) and returns the surfaces
-    /// cancelled so the runtime can abort them.
+    /// Drops every pending ask belonging to a route and returns the surfaces cancelled so the runtime can abort them.
+    /// Where the window opens and a Workspace chosen for the Landing carry the reader nowhere, so both are awaited
+    /// still, whatever else is opened.
     pub(crate) fn cancel_route(&mut self) -> Vec<WorkspaceResolutionSurface> {
         [
-            WorkspaceResolutionSurface::WorkspacePicker,
             WorkspaceResolutionSurface::Sidekick,
             WorkspaceResolutionSurface::WorktreeSelection,
             WorkspaceResolutionSurface::WorktreeList,
@@ -232,13 +230,29 @@ impl Resolution {
         .collect()
     }
 
-    /// Drops every pending ask as the Outlook turns to another Server (the runtime's `TurnOutlook` aborts all
-    /// resolutions in flight). Leaves `outlook_asked` intact so an already-resolved local Landing is not overwritten
-    /// by the window asking where it opens again on a subsequent reconnect.
-    pub(crate) fn reset_for_outlook_turn(&mut self) {
-        self.pending.clear();
+    /// Drops every pending ask of the Landing's as it moves to another Server, answering the surfaces dropped so the
+    /// runtime can abort them; what the open Session might Move to is asked of its own Server still. Where the window
+    /// opens, not answered yet, is asked again as the Landing comes back to this machine; answered, it never is.
+    pub(crate) fn landing_moved(&mut self) -> Vec<WorkspaceResolutionSurface> {
+        self.opening_owed = self.has_yet_to_open();
         self.chosen_workspace = None;
         self.deferred_remote_outlook = None;
+        [
+            WorkspaceResolutionSurface::Outlook,
+            WorkspaceResolutionSurface::WorkspacePicker,
+            WorkspaceResolutionSurface::Sidekick,
+            WorkspaceResolutionSurface::WorktreeSelection,
+            WorkspaceResolutionSurface::WorktreeList,
+        ]
+        .into_iter()
+        .filter(|surface| self.pending.remove(surface).is_some())
+        .collect()
+    }
+
+    /// A place the reader chose for the Landing is where it stands now, so where it stood before answers nothing any
+    /// longer.
+    pub(crate) fn landed(&mut self) {
+        self.pending.remove(&WorkspaceResolutionSurface::Outlook);
     }
 
     /// Defers resolving `outlook`'s Landing workspace until `outlook` answers again.
@@ -803,15 +817,14 @@ pub(crate) fn claimed(window: &Window) -> Option<SessionSnapshot> {
 }
 
 impl Window {
-    /// "New session", from its chord or the Sidebar's affordance: the Landing, with a cleared composer, whatever the
-    /// main view held, a claim standing given up.
+    /// "New session", from its chord or the Sidebar's affordance: the Landing as it was left, its draft included,
+    /// whatever the main view held, a claim standing given up.
     pub(crate) fn new_session(&mut self) {
         self.close_metrics_quietly();
         self.close_issues_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
-        let mut asks = self.cancel_route_resolutions();
-        self.abandon_uploads_for_session_new();
+        let mut asks = self.cancel_to_begin_anew();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));
@@ -830,19 +843,18 @@ impl Window {
     }
 
     /// What the Landing waits on its Server to say before a Session may begin from it, where it waits: a Workspace
-    /// chosen in a picker still resolving, or where the window opens. The second holds only the Landing of its own
-    /// Server while it is in view: one turned toward a Remote stands where that Remote says, and a Prompt written to
-    /// an open Session waits on nothing of the Landing's.
+    /// chosen in a picker still resolving, or where the window opens. A Prompt written to an open Session waits on
+    /// nothing of the Landing's.
     pub(crate) fn landing_wait(&self) -> Option<LandingWait<'_>> {
-        let opening = self.resolution.awaited_opening_place().is_some()
-            && *self.model.outlook() == Origin::Local
-            && self.model.open().route().is_none();
-        if opening {
-            return Some(LandingWait::Opening);
+        if self.model.open().route().is_some() {
+            return None;
+        }
+        if let Some(workspace) = self.resolution.resolving_workspace() {
+            return Some(LandingWait::Chosen(workspace));
         }
         self.resolution
-            .resolving_workspace()
-            .map(LandingWait::Chosen)
+            .awaited_opening_place()
+            .map(|_| LandingWait::Opening)
     }
 
     /// Cancels every route-bound workspace resolution and returns the runtime asks to abort them.
@@ -852,6 +864,19 @@ impl Window {
             .into_iter()
             .map(|surface| Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(surface)))
             .collect()
+    }
+
+    /// What beginning anew lets go of: every route-bound resolution, and, asked for on the Landing itself, a Workspace
+    /// chosen there and still being read, which the reader is not going to. From a Session it comes back to that choice.
+    pub(crate) fn cancel_to_begin_anew(&mut self) -> Vec<Ask> {
+        let mut asks = self.cancel_route_resolutions();
+        let chosen = WorkspaceResolutionSurface::WorkspacePicker;
+        if self.model.open().route().is_none() && self.resolution.cancel(chosen) {
+            asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
+                chosen,
+            )));
+        }
+        asks
     }
 
     /// A run has attached: until its Server has answered where the Landing stands, it asks. A window that has yet to
@@ -864,12 +889,7 @@ impl Window {
             return None;
         }
         if self.resolution.has_yet_to_open() {
-            return Some(Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
-                request_id: self.resolution.begin_opening_place(),
-                request: RecentWorkspaceRequest {
-                    fallback: self.model.landing().source_directory(),
-                },
-            }));
+            return Some(self.ask_where_it_opens());
         }
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             outlook: Origin::Local,
@@ -879,8 +899,21 @@ impl Window {
         }))
     }
 
-    /// Asks `outlook`'s Server where its Landing stands after the Outlook turned toward it.
+    fn ask_where_it_opens(&mut self) -> Ask {
+        Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
+            request_id: self.resolution.begin_opening_place(),
+            request: RecentWorkspaceRequest {
+                fallback: self.model.landing().source_directory(),
+            },
+        })
+    }
+
+    /// Asks `outlook`'s Server where the Landing stands there now that it has moved to it: this machine's says where
+    /// the window opens, where it has yet to.
     pub(crate) fn resolve_outlook_landing(&mut self, outlook: Origin) -> Ask {
+        if outlook == Origin::Local && self.resolution.has_yet_to_open() {
+            return self.ask_where_it_opens();
+        }
         let request = self.model.landing().current_request(&outlook);
         Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             outlook,
@@ -937,14 +970,17 @@ impl Window {
                     if !self.resolves_places_on(&outlook) {
                         self.resolution.defer_remote_outlook(outlook);
                     } else {
-                        self.model.say(error);
+                        self.model.say_at_landing(error);
                     }
                 }
             },
             WorkspaceResolutionSurface::WorkspacePicker => {
                 let chosen = self.resolution.take_chosen_workspace(request_id);
                 match result {
-                    Ok(resolved) => self.adopt_resolved_landing(resolved),
+                    Ok(resolved) => {
+                        self.resolution.landed();
+                        self.adopt_resolved_landing(resolved);
+                    }
                     Err(error) => {
                         let name = chosen.map(|workspace| {
                             self.model
@@ -952,10 +988,10 @@ impl Window {
                                 .workspace_name(self.model.outlook(), &workspace.path)
                         });
                         match name {
-                            Some(name) => self
-                                .model
-                                .say(format!("Could not open the {name} workspace: {error}")),
-                            None => self.model.say(error),
+                            Some(name) => self.model.say_at_landing(format!(
+                                "Could not open the {name} workspace: {error}"
+                            )),
+                            None => self.model.say_at_landing(error),
                         }
                     }
                 }
@@ -970,6 +1006,7 @@ impl Window {
             WorkspaceResolutionSurface::WorktreeSelection => match result {
                 Ok(resolved) => {
                     self.model.landing_mut().forget_return();
+                    self.resolution.landed();
                     self.adopt_resolved_landing(resolved);
                     self.close_pickers_and_focus_composer();
                 }
@@ -977,18 +1014,13 @@ impl Window {
             },
             WorkspaceResolutionSurface::Sidekick => match result {
                 Ok(resolved) => {
+                    self.resolution.landed();
                     self.adopt_resolved_landing(resolved);
                     self.show_draft();
                     self.composer.focused = true;
                 }
                 Err(error) => self.model.say(error),
             },
-            WorkspaceResolutionSurface::Move => {
-                if let Ok(resolved) = result {
-                    self.adopt_resolved_landing(resolved);
-                    let _ = self.resolution.cancel(WorkspaceResolutionSurface::Outlook);
-                }
-            }
             WorkspaceResolutionSurface::MovePicker => {
                 self.model.worktree_picker_mut().take_move_reading(result);
             }

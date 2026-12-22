@@ -293,26 +293,14 @@ impl AgentSelections {
         }
     }
 
-    /// The Landing begins from `selection`, as one opened from a Session left
-    /// carries on what that Session would have used.
-    pub(crate) fn land_with(&mut self, selection: Option<AgentSelection>) {
-        self.landing = selection.clone();
-        self.confirmed_landing = selection;
-        self.pending_landing = None;
-        self.queued_landing = None;
-        self.confirmed = None;
-    }
-
     /// Remembers the Landing's selection as `outlook`'s.
     pub(crate) fn remember_landing_for(&mut self, outlook: &Origin) {
         self.by_outlook
             .insert(outlook.clone(), self.landing.clone());
     }
 
-    /// Takes up the Landing's selection remembered for `outlook`, letting go
-    /// of what was asked of the Server turned from.
+    /// Takes up the Landing's selection remembered for `outlook`.
     pub(crate) fn resume_landing_for(&mut self, outlook: &Origin) {
-        self.forget_session_selections();
         self.landing = self.by_outlook.get(outlook).cloned().flatten();
         self.confirmed_landing = self.landing.clone();
         self.pending_landing = None;
@@ -342,10 +330,11 @@ impl AgentSelections {
     }
 
     /// The Client's own Server said what a Session begun on its Landing
-    /// begins from; the Landing takes it where `in_view`.
-    pub(crate) fn take_server_landing(&mut self, selection: Option<AgentSelection>, in_view: bool) {
+    /// begins from; the Landing stands on that Server and takes it where
+    /// `taken`.
+    pub(crate) fn take_server_landing(&mut self, selection: Option<AgentSelection>, taken: bool) {
         self.by_outlook.insert(Origin::Local, selection.clone());
-        if in_view {
+        if taken {
             self.landing = selection.clone();
             self.confirmed_landing = selection;
             self.pending_landing = None;

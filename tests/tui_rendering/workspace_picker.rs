@@ -1558,11 +1558,12 @@ fn the_skill_catalog_answers_for_the_workspace_the_reader_chose() {
     press(&mut application, KeyCode::Down);
     choose(&mut application);
 
-    type_terminal_text(&mut application, "$rev");
+    // The draft came along with the landing, so what it was completing is
+    // asked of the Workspace chosen.
+    let rows = rendered_application_rows(&application).join("\n");
+    assert!(rows.contains("$rev"), "{rows}");
     assert!(
-        !rendered_application_rows(&application)
-            .join("\n")
-            .contains("$review"),
+        !rows.contains("$review"),
         "the catalog the client held answers for a workspace the reader has left"
     );
 

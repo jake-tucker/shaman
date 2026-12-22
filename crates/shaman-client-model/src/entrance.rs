@@ -164,16 +164,6 @@ pub enum ClientEvent {
     /// A single visible session stream stalled on an otherwise working
     /// connection (`"Refreshing session"`), or recovered cleanly.
     SessionRefreshing { origin: Origin, refreshing: bool },
-    /// An Origin is past recovering, its Pairing gone or its rows dropped.
-    OriginGone(Origin),
-    /// A Remote's Pairing ended.
-    PairingEnded(Origin),
-    /// The Remote the Outlook is turned toward can no longer be worked in:
-    /// what was about to be submitted there fails with `message`, and an open
-    /// Session's draft comes home to the Landing.
-    RemoteLeft { origin: Origin, message: String },
-    /// The Remote the Outlook is turned toward failed for good, for `message`.
-    RemoteFailed(String),
     /// `session` admitted the Prompt `prompt_id` this Client asked it to.
     PromptAdmitted {
         session: SessionReference,
@@ -289,11 +279,7 @@ impl ClientEvent {
             Self::Catalog { event, .. } | Self::Lifecycle { event, .. } => {
                 event.changes_model_mentions()
             }
-            Self::GraceElapsed(_)
-            | Self::SessionRefreshing { .. }
-            | Self::OriginGone(_)
-            | Self::PairingEnded(_)
-            | Self::RemoteLeft { .. } => true,
+            Self::GraceElapsed(_) | Self::SessionRefreshing { .. } => true,
             _ => false,
         }
     }
@@ -353,8 +339,7 @@ pub enum ReaderAct {
     /// Open the Subagent `session` as the main view's Session at `moment`,
     /// inside the tree the top-level Session `tree` heads, whichever Server
     /// it lives on: its tree is asked through `tree`, as choosing its
-    /// Intervention's Notification asks, so the Outlook stays on `tree`'s
-    /// Origin.
+    /// Intervention's Notification asks.
     OpenInTree {
         session: SessionReference,
         tree: SessionReference,
@@ -654,9 +639,8 @@ pub struct Applied {
     /// The open Session the event ended, where a Server ended one.
     pub ended: Option<SessionReference>,
     /// Where the model carried the reader in place of the open Session it
-    /// ended, a Remote Subagent whose Pairing ended while the Outlook faced
-    /// another Server: the Session that spawned it, which the Client
-    /// attaches.
+    /// ended, a Remote Subagent whose Pairing ended: the nearest Session above
+    /// it that survives, which the Client attaches.
     pub stepped_back: Option<SteppedBack>,
     /// What a lifecycle event said of the Client's own Server.
     pub lifecycle: Option<Lifecycle>,
@@ -675,13 +659,10 @@ pub struct Applied {
     pub landing_selection_taken: bool,
     /// The Origin an event says is newer than this Client.
     pub newer: Option<Origin>,
-    /// The Attachments the Landing no longer binds, where turning the
-    /// Outlook left them behind.
+    /// The Attachments the Landing no longer binds, left behind on the Server
+    /// that stores them as the Landing moved to another, or as the draft of a
+    /// Session on another came to it.
     pub left_behind: LeftBehind,
-    /// Whether a Server's event was news of the Server the Outlook is turned
-    /// toward, which the Client's own surfaces take as that Server's rather
-    /// than as a background Origin's.
-    pub news_of_outlook: bool,
     /// The Session to open a Move picker on, where a Move named no path.
     pub opens_move_picker: Option<SessionReference>,
     /// File Change diffs the open Session now needs fetched from its Server.
@@ -693,11 +674,10 @@ pub struct Applied {
     /// Which Remotes let this side do other than they did, and what of it
     /// moved, for a Client to follow in what it holds of its own.
     pub access_moved: crate::remote_access::AccessMoved,
-    /// The Remote the Outlook was turned toward when its Pairing ended or it
-    /// could not be spoken with: the model has already closed any open
-    /// Session, moved its draft to the Landing, turned the Outlook to
-    /// `Origin::Local`, and raised the Notice.
-    pub outlook_left_remote: Option<crate::remotes::OutlookLeftRemote>,
+    /// The Remote the Landing stood on, where its Pairing ended or it can no
+    /// longer be spoken with: the model has stood the Landing on this machine
+    /// and raised the Notice, whatever Session is open staying as it is.
+    pub landing_sent_home: Option<crate::remotes::LandingSentHome>,
     /// Where this machine's Server answered as another build than before:
     /// Shaman was updated under this Client, which hands over to the new one.
     pub update_handoff: Option<crate::update::UpdateHandoff>,
@@ -718,7 +698,7 @@ pub struct Applied {
 }
 
 /// The Session the model stepped back to from an open remote Subagent whose
-/// Pairing ended, keeping the Outlook where it stood.
+/// Pairing ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SteppedBack {
     /// The Session now open, its attach still to ask.
@@ -842,10 +822,8 @@ impl ClientModel {
                     .flatten();
                 let taken = self.take_landing(event)?;
                 // The update came from the Server the open Session lives on,
-                // which a remote Subagent opened inside a tree spanning
-                // Servers keeps apart from the Outlook; passing over an
-                // unknown change says that Server is newer than this build,
-                // whether or not the rest of it lands.
+                // so passing over an unknown change says that Server is newer
+                // than this build, whether or not the rest of it lands.
                 if taken.passed_over_a_change
                     && let Origin::Remote(name) = self.open_origin().clone()
                 {
@@ -1032,32 +1010,6 @@ impl ClientModel {
             }
             ClientEvent::SessionRefreshing { origin, refreshing } => {
                 self.set_session_refreshing(origin, refreshing);
-                Applied::default()
-            }
-            ClientEvent::OriginGone(origin) => {
-                self.end_recovery(&origin);
-                Applied::default()
-            }
-            ClientEvent::PairingEnded(origin) => {
-                self.forget_checkouts_and_paths(&origin);
-                self.end_pairing(&origin);
-                let notifications = self.notifications_mut().purge_origin(&origin);
-                Applied {
-                    notifications,
-                    ..Applied::default()
-                }
-            }
-            ClientEvent::RemoteLeft { origin, message } => {
-                let (left, released) = self.leave_remote(&origin, &message);
-                Applied {
-                    left: left.is_some(),
-                    ended: left,
-                    released,
-                    ..Applied::default()
-                }
-            }
-            ClientEvent::RemoteFailed(message) => {
-                self.settle_remote_failure(message);
                 Applied::default()
             }
             ClientEvent::PromptAdmitted { session, prompt_id } => {

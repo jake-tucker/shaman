@@ -560,17 +560,8 @@ impl Application {
     }
 
     fn switch_outlook_to_wsl_remote(&mut self, remote_name: String) -> ApplicationTransition {
-        let outlook = Origin::Remote(remote_name);
         self.state.close_wsl();
         self.state.settings_panel.close();
-        if *self.state.model.outlook() == outlook {
-            return ApplicationTransition::Continue;
-        }
-        self.state.turn_outlook(outlook.clone());
-        let catalog_origins = self.state.catalog_origins();
-        ApplicationTransition::TurnOutlook {
-            outlook,
-            catalog_origins,
-        }
+        self.begin_on(Origin::Remote(remote_name))
     }
 }

@@ -1519,16 +1519,16 @@ impl Window {
         })
     }
 
-    /// Whether the Skill Catalog for `request` on the current Outlook is
+    /// Whether the Skill Catalog for `request` on the Server in view is
     /// already loaded.
     pub(crate) fn has_skill_catalog_for(&self, request: &SkillCatalogRequest) -> bool {
-        self.skill_catalog.has(self.model.outlook(), request)
+        self.skill_catalog.has(self.model.open_origin(), request)
     }
 
     /// The loaded Skill Catalog for the Session or Landing in view, if any.
     pub(crate) fn current_skill_catalog(&self) -> Option<&SkillCatalog> {
         let request = self.skill_catalog_request()?;
-        self.skill_catalog.get(self.model.outlook(), &request)
+        self.skill_catalog.get(self.model.open_origin(), &request)
     }
 
     /// Returns a refresh request if the current Skill Catalog is stale or
@@ -1575,10 +1575,10 @@ impl Window {
     }
 
     /// Builds a runtime ask to refresh the Skill Catalog for `request` on the
-    /// current Outlook.
+    /// Server in view.
     pub(crate) fn refresh_skills_ask(&self, request: SkillCatalogRequest) -> crate::run::Ask {
         crate::run::Ask::Runtime(shaman_client_runtime::RuntimeRequest::RefreshSkills {
-            outlook: self.model.outlook().clone(),
+            outlook: self.model.open_origin().clone(),
             request,
         })
     }
@@ -1611,7 +1611,7 @@ impl Window {
         request: SkillCatalogRequest,
         catalog: SkillCatalog,
     ) {
-        if origin == *self.model.outlook()
+        if origin == *self.model.open_origin()
             && self.skill_catalog_request().as_ref() == Some(&request)
         {
             self.skill_catalog.store(origin, request, catalog);
@@ -1627,7 +1627,7 @@ impl Window {
         request: SkillCatalogRequest,
         error: String,
     ) {
-        if origin == *self.model.outlook()
+        if origin == *self.model.open_origin()
             && self.skill_catalog_request().as_ref() == Some(&request)
         {
             self.skill_catalog.store_failed(origin, request, error);

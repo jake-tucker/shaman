@@ -183,8 +183,11 @@ impl ClientModel {
     pub fn why_open_session_may_not_follow_its_setting(&self) -> Option<String> {
         let session = &self.open.snapshot()?.session;
         let setting = session.agent_selection.as_ref().and_then(|selection| {
-            self.model_picker
-                .told_setting_posture(&selection.provider, session.approval_posture.as_ref())
+            self.model_picker.told_setting_posture(
+                self.open_origin(),
+                &selection.provider,
+                session.approval_posture.as_ref(),
+            )
         });
         self.access_in_view()
             .why_setting_not_allowed(setting.as_ref())
@@ -219,7 +222,10 @@ impl ClientModel {
     pub fn landing_posture(&self) -> Option<LandingPosture> {
         let posture = self.landing_approval_posture().or_else(|| {
             self.landing_posture_provider()
-                .filter(|provider| self.model_picker.provider_has_approval_posture(provider))
+                .filter(|provider| {
+                    self.model_picker
+                        .provider_has_approval_posture(&self.outlook, provider)
+                })
                 .and_then(|provider| self.landing_setting_posture(&provider))
         })?;
         Some(self.access_on(&self.outlook).landing_posture(&posture))
@@ -228,7 +234,7 @@ impl ClientModel {
     /// Why `id` is not allowed on the Server its work travels to, where it is
     /// not.
     pub fn why_command_not_allowed(&self, id: SemanticCommandId) -> Option<String> {
-        let access = self.access_on(self.origin_bound_for(id));
+        let access = self.access_on(self.origin_acted_on(id)?);
         match needed_by(id)? {
             PeerCapability::SessionsOperate if id == SemanticCommandId::Watch => access
                 .why_not_operated()

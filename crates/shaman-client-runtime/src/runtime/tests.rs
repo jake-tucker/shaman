@@ -126,6 +126,36 @@ async fn an_answer_from_a_server_turned_away_from_is_dropped() {
     ));
 }
 
+/// The Skills listed are those of the Server of what is in view, whichever
+/// the Landing stands on.
+#[tokio::test]
+async fn skills_are_heard_from_the_server_of_what_is_in_view() {
+    let listing_failed = |origin: Origin| {
+        Arrival::Skills(crate::spawn::SkillCatalogResult::Failed {
+            outlook: origin,
+            request: shaman_protocol::SkillCatalogRequest {
+                execution_directory: shaman_protocol::ExecutionDirectory {
+                    path: std::env::temp_dir(),
+                },
+                provider: ProviderId::new("none"),
+            },
+            error: "unread".to_owned(),
+        })
+    };
+    for (landing, open) in [(Origin::Local, studio()), (studio(), Origin::Local)] {
+        let mut runtime = whereabouts_as(Whereabouts {
+            outlook: landing.clone(),
+            session: Some(SessionReference::new(open.clone(), SessionId::new())),
+            held_posture: None,
+        });
+        assert!(handed(&mut runtime, listing_failed(landing.clone())).is_none());
+        assert!(handed(&mut runtime, listing_failed(open)).is_some());
+
+        runtime.whereabouts.session = None;
+        assert!(handed(&mut runtime, listing_failed(landing)).is_some());
+    }
+}
+
 /// An attach answered is adopted by the reply that answers it, where that
 /// reply has its Session open, and by no reply the reader's act made
 /// meanwhile, whatever that one says is open.
@@ -339,7 +369,7 @@ async fn a_session_stream_hitting_remote_removed_ends_cleanly_without_failing_th
         managed,
         Nothing,
         Whereabouts {
-            outlook: studio.clone(),
+            outlook: Origin::Local,
             session: Some(session.clone()),
             held_posture: None,
         },
@@ -383,7 +413,7 @@ async fn revoked_or_incompatible_session_stream_ends_subscription_and_hands_out_
         managed,
         Nothing,
         Whereabouts {
-            outlook: studio.clone(),
+            outlook: Origin::Local,
             session: Some(session),
             held_posture: None,
         },

@@ -946,17 +946,12 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
                 KeyModifiers::NONE,
             )))
             .expect("choose the foreign session"),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            catalog_origins: std::collections::HashSet::from([
-                Origin::Remote("studio".to_owned(),)
-            ]),
-            session: reference.clone(),
-        }
+        ApplicationTransition::ViewAndAttachSession(reference.clone())
     );
     let after = rendered_application_rows_at(&application, 120, 24);
     assert!(
         after.iter().any(|row| row.contains("▸ All workspaces")),
-        "the sidebar keeps its own scope when the picker turns the outlook: {after:?}"
+        "the sidebar keeps its own scope when the picker opens a session elsewhere: {after:?}"
     );
     let reopened = picker_requests(open_picker(&mut application));
     assert_eq!(
@@ -971,7 +966,7 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
                 SessionListScope::AllWorkspaces
             ),
         ],
-        "the session picker keeps its own scope across the turn"
+        "the session picker keeps its own scope"
     );
 }
 

@@ -23,8 +23,9 @@ use crate::{
     approval::{ApprovalPanel, INTERVENTION_ARMING_DELAY, InterventionId},
     checkouts_and_paths::CheckoutsAndPaths,
     connection::{Connection, Lifecycle},
+    destination::DestinationPurpose,
     directory_browser::DirectoryBrowser,
-    draft::Drafts,
+    draft::{Drafts, LeftBehind},
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
@@ -40,8 +41,8 @@ use crate::{
     questionnaire::QuestionnairePanel,
     remote_access::{KnownAccess, RemoteAccess},
     remotes::{
-        KnownRemotes, OutlookLeftRemote, OutlookRemoved, OutlookRenamed, RemoteLeftReason,
-        RemoteRenames, removed_from_this_machine,
+        KnownRemotes, LandingSentHome, OpenSessionRenamed, RemoteLeftReason, RemoteRenames,
+        removed_from_this_machine,
     },
     session::{OpenSession, SessionEventTaken, UpdateRefused},
     sidebar::SidebarListing,
@@ -55,6 +56,8 @@ use crate::{
 };
 
 mod access;
+#[cfg(test)]
+mod apart_tests;
 mod approvals;
 mod attaching;
 mod availability;
@@ -541,7 +544,8 @@ impl ClientModel {
                 &self.settings,
             )
         } else {
-            self.model_picker.catalog_setting_posture(provider)
+            self.model_picker
+                .catalog_setting_posture(&self.outlook, provider)
         }
     }
 
@@ -765,6 +769,8 @@ impl ClientModel {
                 .into_iter()
                 .map(|reading| reading.text)
                 .collect(),
+            // A Session on its way has not said which it runs on yet.
+            None if self.open.is_loading() => Vec::new(),
             None => vec![AGENT_UNAVAILABLE.to_owned()],
         };
         if self.open.route().is_none() {
@@ -839,9 +845,8 @@ impl ClientModel {
             })
         };
 
-        let interactive = !snapshot.session.is_subagent()
-            && !self.connection.is_unreachable(&self.outlook)
-            && self.access_in_view().operates();
+        let interactive =
+            !snapshot.session.is_subagent() && !self.acts_on_origin_are_refused(&reference.origin);
         ComposerAgentReading {
             provider,
             provider_glyph,
@@ -957,8 +962,7 @@ impl ClientModel {
     }
 
     /// Takes the Client's own Server's listing of its Remotes: settles and
-    /// purges every removed Remote FIRST (returning to this machine's Landing
-    /// with the removal message if the Outlook was turned toward one), and
+    /// purges every removed Remote FIRST (as [`Self::origin_ended`] says), and
     /// THEN atomically re-keys every model state held under a renamed Remote
     /// in place, so a coalesced `remove(X) + rename(Y -> X)` never collides or
     /// overwrites live state.
@@ -978,17 +982,7 @@ impl ClientModel {
                 _ => reason.notice_text(&name),
             };
             let origin = Origin::Remote(name.clone());
-            if self.origin_ended(
-                &origin,
-                &name,
-                reason,
-                message.clone(),
-                &way_back,
-                now,
-                &mut applied,
-            ) {
-                changed.outlook_removed = Some(OutlookRemoved { name, message });
-            }
+            self.origin_ended(&origin, reason, message, &way_back, now, &mut applied);
         }
         for name in &changed.removed {
             applied
@@ -1009,17 +1003,19 @@ impl ClientModel {
         }
         let renames = RemoteRenames::from_renamed(&changed.renamed);
         if !renames.is_empty() {
-            let previous_outlook = self.outlook.clone();
-            let outlook_moved = renames.renamed_origin(&previous_outlook).is_some();
+            let open_renamed = self
+                .open
+                .route()
+                .is_some_and(|open| renames.renamed_origin(&open.origin).is_some());
             applied.notifications.extend(self.rename_origins(&renames));
-            if outlook_moved {
-                changed.outlook_renamed = Some(OutlookRenamed {
-                    from: previous_outlook,
-                    to: self.outlook.clone(),
-                    open_session: self.open.route().cloned(),
-                    hydrated: self.open.projection().is_some(),
-                });
-            }
+            changed.open_renamed =
+                self.open
+                    .route()
+                    .filter(|_| open_renamed)
+                    .map(|session| OpenSessionRenamed {
+                        session: session.clone(),
+                        hydrated: self.open.projection().is_some(),
+                    });
         }
         self.hear_grants(&granted);
         self.settle_access(now, &mut applied);
@@ -1086,113 +1082,84 @@ impl ClientModel {
         WayBack(parent.into_iter().chain(asked_through).collect())
     }
 
-    /// The Pairing of the Remote `origin`, called `name`, ended or can no
-    /// longer be spoken with, as `reason` says. Where the Outlook faced it,
-    /// it turns to this machine's own Server, `message` said where the
-    /// reader sees it, answering `true`; where the open Session lives there
-    /// and the Outlook faces another Server, the reader steps back along
-    /// `way_back`. Either way the Notice says why.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each argument is an orthogonal input to one transition"
-    )]
+    /// The Pairing of the Remote `origin` ended, or it can no longer be
+    /// spoken with, as `reason` says. What stands there leaves it, and nothing
+    /// else moves:
+    ///
+    /// - the open Session, where it lives there, ends: the reader steps back
+    ///   along `way_back` where an ancestor survives, and otherwise to the
+    ///   Landing, their draft with them;
+    /// - the Landing, where it stands there, goes to this machine, a Session
+    ///   open on another Server staying as it is.
+    ///
+    /// The Notice says why, and so does the composer line, in `message`, where
+    /// the reader comes to the Landing.
     pub(crate) fn origin_ended(
         &mut self,
         origin: &Origin,
-        name: &str,
         reason: RemoteLeftReason,
         message: String,
         way_back: &WayBack,
         now: Instant,
         applied: &mut crate::entrance::Applied,
-    ) -> bool {
-        if self.outlook == *origin {
-            self.leave_remote_to_local(origin, name, reason, message, applied);
-            return true;
-        }
-        if self
+    ) {
+        let Some(name) = origin.remote_name() else {
+            return;
+        };
+        let landing_there = self.outlook == *origin;
+        let ended = self
             .open
             .route()
-            .is_some_and(|route| route.origin == *origin)
-        {
-            let back = way_back.avoiding([name]).nearest();
-            self.step_back_from_remote(origin, name, reason, &message, back, now, applied);
+            .filter(|route| route.origin == *origin)
+            .cloned();
+        if !landing_there && ended.is_none() {
+            return;
         }
-        false
-    }
-
-    /// The open Session, living on the Remote `origin` whose Pairing ended
-    /// while the Outlook faces another Server, ends, and the reader steps
-    /// back to `back`, or to the Landing where no ancestor survives, the
-    /// Outlook staying where it stood, with a Notice saying why.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each argument is an orthogonal input to one transition"
-    )]
-    fn step_back_from_remote(
-        &mut self,
-        origin: &Origin,
-        name: &str,
-        reason: RemoteLeftReason,
-        message: &str,
-        back: Option<crate::entrance::SteppedBack>,
-        now: Instant,
-        applied: &mut crate::entrance::Applied,
-    ) {
-        let (ended, released) = self.leave_remote(origin, message);
-        applied.ended = ended;
-        applied.released = released;
         self.end_recovery(origin);
-        match back {
-            Some(back) => {
-                let released = self.open_session(back.to.clone(), now);
-                self.note_subagent_tree_opened(&back.to, None, now);
-                if applied.released.is_none() {
-                    applied.released = released;
-                }
-                applied.stepped_back = Some(back);
+        let mut released = self
+            .submission_pending_to(origin)
+            .and_then(|prompt_id| self.fail_pending_submission(prompt_id, message.clone()));
+        let mut left_behind = LeftBehind::default();
+        let stands_elsewhere = ended.is_none() && self.open.route().is_some();
+        let back = ended
+            .as_ref()
+            .and_then(|_| way_back.avoiding([name]).nearest());
+        if let Some(reference) = &ended {
+            if back.is_none() {
+                left_behind = self.recover_draft_to_landing(reference);
             }
-            None => {
-                let (left, released) = self.open_landing();
-                applied.left = left;
-                if applied.released.is_none() {
-                    applied.released = released;
-                }
-            }
+            self.drop_view(reference);
+            self.subagent_picker.close();
+            self.aside_focus.clear();
+            self.keys.close();
         }
-        self.notices.receive_remote_ended(
-            name,
-            reason,
-            self.remotes()
-                .named(name)
-                .map(|remote| remote.fingerprint.clone()),
-        );
-    }
-
-    /// Leaves `origin` for this machine's Landing (`Origin::Local`): closes
-    /// any open Session or Provisional Session, moves its draft to the Landing
-    /// (pushing any prior Landing draft into Prompt history), demotes
-    /// left-behind Attachments, raises the [`RemoteLeftReason`] Notice on top,
-    /// and sets `applied.outlook_left_remote`.
-    pub(crate) fn leave_remote_to_local(
-        &mut self,
-        origin: &Origin,
-        name: &str,
-        reason: RemoteLeftReason,
-        composer_message: String,
-        applied: &mut crate::entrance::Applied,
-    ) {
-        let (ended, released) = self.leave_remote(origin, &composer_message);
+        if !stands_elsewhere {
+            let (left, let_go) = self.leave_session();
+            applied.left = left && back.is_none();
+            released = released.or(let_go);
+            self.block_session_events();
+        }
+        if landing_there {
+            let at_landing = self.stand_landing_on(Origin::Local);
+            left_behind.in_draft.extend(at_landing.in_draft);
+            left_behind.elsewhere.extend(at_landing.elsewhere);
+            applied.landing_sent_home = Some(LandingSentHome {
+                origin: origin.clone(),
+                reason,
+            });
+        }
+        self.note_left_behind_attachments(&left_behind.in_draft);
+        applied.left_behind = left_behind;
+        if let Some(back) = back {
+            let let_go = self.open_session(back.to.clone(), now);
+            self.note_subagent_tree_opened(&back.to, None, now);
+            released = released.or(let_go);
+            applied.stepped_back = Some(back);
+        } else if !stands_elsewhere {
+            self.say(message);
+        }
         applied.ended = ended;
-        applied.left = applied.ended.is_some();
         applied.released = released;
-        let turned = self.turn_outlook(Origin::Local);
-        if applied.released.is_none() {
-            applied.released = turned.released;
-        }
-        applied.left_behind = turned.left_behind;
-        self.note_left_behind_attachments(&applied.left_behind.in_draft);
-        self.settle_remote_failure(composer_message);
         self.notices.receive_remote_ended(
             name,
             reason,
@@ -1200,10 +1167,6 @@ impl ClientModel {
                 .named(name)
                 .map(|remote| remote.fingerprint.clone()),
         );
-        applied.outlook_left_remote = Some(OutlookLeftRemote {
-            origin: origin.clone(),
-            reason,
-        });
     }
 
     /// Purges every model store entry belonging to a removed or revoked Remote,
@@ -1740,9 +1703,61 @@ impl ClientModel {
     pub(crate) fn turn_to(&mut self, outlook: Origin) {
         self.outlook = outlook.clone();
         self.workspace_picker.adopt_outlook(outlook.clone());
-        self.model_picker.adopt_outlook(outlook.clone());
         if let Some(paths) = self.checkouts_and_paths.paths_for(&outlook) {
             self.workspace_picker.adopt_workspace_paths(paths);
+        }
+        self.workspace_picker
+            .adopt_workspace(self.landing.workspace().clone());
+        self.look_from_view();
+    }
+
+    /// Has the Model Picker read the catalog of the Server in view: the open
+    /// Session's, or the Landing's.
+    fn look_from_view(&mut self) {
+        let origin = self.open_origin().clone();
+        self.model_picker.look_at(origin);
+    }
+
+    /// Opens the Workspace Picker for `purpose`, on the Server that purpose
+    /// chooses on, and answers the listing it needs. For a Move the Workspace
+    /// the open Session works in is the one marked as current.
+    pub fn open_workspace_picker(
+        &mut self,
+        purpose: DestinationPurpose,
+    ) -> crate::workspaces::WorkspaceListRequest {
+        let moving_from = match &purpose {
+            DestinationPurpose::Landing => None,
+            DestinationPurpose::Move { session } => self
+                .open
+                .snapshot()
+                .filter(|_| self.open.reference() == Some(session))
+                .map(|snapshot| snapshot.session.workspace.clone()),
+        };
+        self.workspace_picker.open(purpose, moving_from)
+    }
+
+    /// The Server the Worktree Selector reads: the Session's it Moves, or the
+    /// Landing's.
+    pub fn worktree_picker_origin(&self) -> &Origin {
+        match self.worktree_picker.purpose() {
+            Some(DestinationPurpose::Move { session }) => &session.origin,
+            _ => &self.outlook,
+        }
+    }
+
+    /// The Workspace the Directory Browser's choice is made from: that of the
+    /// Session it would Move, and otherwise the Landing's where the browser
+    /// lists that one's Server.
+    pub fn directory_browser_workspace(&self) -> Option<&Workspace> {
+        match self.directory_browser.purpose() {
+            Some(DestinationPurpose::Move { session }) => self
+                .open
+                .projection()
+                .filter(|_| self.open.reference() == Some(session))
+                .map(|open| &open.snapshot().session.workspace),
+            _ => {
+                (*self.directory_browser.server() == self.outlook).then(|| self.landing.workspace())
+            }
         }
     }
 
@@ -2018,13 +2033,11 @@ impl ClientModel {
         id: crate::commands::SemanticCommandId,
         client: shaman_protocol::ClientKind,
     ) -> Option<String> {
-        let command = crate::commands::descriptor(id);
-        if command.offered_to(client) && command.reach == crate::commands::SemanticReach::Origin {
-            let origin = self.origin_bound_for(id).clone();
-            self.refuse_origin_if_unreachable(&origin)
-        } else {
-            None
+        if !crate::commands::descriptor(id).offered_to(client) {
+            return None;
         }
+        let origin = self.origin_bound_for(id)?.clone();
+        self.refuse_origin_if_unreachable(&origin)
     }
 
     /// Refuses a submitted composer draft naming a slash command offered to
@@ -2055,6 +2068,17 @@ impl ClientModel {
         Some(refusal)
     }
 
+    /// The Session `session_id` names in the main view: the open Session,
+    /// where it is that one, and otherwise the claim standing on the Landing's
+    /// Server.
+    fn named_in_view(&self, session_id: SessionId) -> SessionReference {
+        self.open
+            .route()
+            .filter(|open| open.session_id == session_id)
+            .cloned()
+            .unwrap_or_else(|| self.in_outlook(session_id))
+    }
+
     /// The Session `session_id` names on the Server the Outlook is turned
     /// toward.
     pub fn in_outlook(&self, session_id: SessionId) -> SessionReference {
@@ -2078,6 +2102,7 @@ impl ClientModel {
         }
         self.open
             .open_route(target, now + self.opening_loading_delay, remote_unreachable);
+        self.look_from_view();
     }
 
     /// Has a Session on its way open say nothing for `delay` before it says
@@ -2097,7 +2122,9 @@ impl ClientModel {
         self.approvals.close();
         self.questionnaires.hide();
         self.intervention_armed_until = None;
-        self.open.leave_route()
+        let left = self.open.leave_route();
+        self.look_from_view();
+        left
     }
 
     /// Passes over what the open Session's stream sends until a Session
@@ -2138,6 +2165,7 @@ impl ClientModel {
             SessionEvent::Refreshing => false,
         };
         let taken = self.open.take_event(&self.outlook, event)?;
+        self.look_from_view();
         if posture_landed && let Some(reference) = self.open.reference() {
             if self
                 .posture_in_flight

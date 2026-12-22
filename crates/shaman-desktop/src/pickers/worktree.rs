@@ -37,22 +37,15 @@ pub(crate) const CANCEL: &str = "Cancel";
 /// Draws the Worktree Selector (or its removal confirmation preview while active) into `layer`.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.worktree_picker();
-    let outlook = window.model.outlook().remote_name();
-    let unreachable = window.model.outlook_is_unreachable();
-    let banner = crate::unreachable::dialog_banner(window, "worktree-picker", kit);
+    let origin = window.model.worktree_picker_origin();
+    let outlook = origin.remote_name();
+    let unreachable = window.model.connection().is_unreachable(origin);
+    let banner = crate::unreachable::dialog_banner(window, origin, "worktree-picker", kit);
     let c = &kit.c;
 
     if let Some(preview) = &picker.removal {
-        let paths = window
-            .model
-            .checkouts_and_paths()
-            .paths_for(window.model.outlook());
-        let reading = CheckoutRemovalReading::of(
-            preview,
-            window.model.outlook(),
-            paths.as_ref(),
-            picker.loading,
-        );
+        let paths = window.model.checkouts_and_paths().paths_for(origin);
+        let reading = CheckoutRemovalReading::of(preview, origin, paths.as_ref(), picker.loading);
         let mut facts = col()
             .key("worktree-removal-preview")
             .w_full()
@@ -236,9 +229,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     }
 
     let mut body = Vec::new();
-    if let Some(heading) =
-        picker.current_heading(window.model.outlook(), window.model.checkouts_and_paths())
-    {
+    if let Some(heading) = picker.current_heading(origin, window.model.checkouts_and_paths()) {
         body.push(
             row()
                 .key("worktree-picker-current")
@@ -287,7 +278,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .color(c.text_muted),
             )
     } else {
-        let rows = picker.rows(window.model.outlook(), window.model.checkouts_and_paths());
+        let rows = picker.rows(origin, window.model.checkouts_and_paths());
         let offers_removal = picker.offers_removal();
         let mut list = col().w_full().py(4.0).gap(2.0);
         for (index, item) in rows.into_iter().enumerate() {

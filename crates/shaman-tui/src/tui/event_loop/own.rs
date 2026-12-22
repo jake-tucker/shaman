@@ -255,7 +255,7 @@ impl Client for TuiClient {
                     ModelPickerResult::Refreshed { request, .. }
                     | ModelPickerResult::Failed { request, .. } => (request, true),
                 };
-                if settled || request.outlook() != &whereabouts.outlook {
+                if settled || request.outlook() != whereabouts.origin_in_view() {
                     self.listing_models
                         .take_if(|(listing, _)| listing == request);
                 }
@@ -602,7 +602,7 @@ pub(super) enum OwnSubmissionResult {
     /// A user's chosen Workspace Icon was refused or could not be sent. A
     /// success carries no result of its own: it reaches every client,
     /// including this one, through the ordinary catalog stream instead.
-    WorkspaceIconSetFailed { origin: Origin, error: String },
+    WorkspaceIconSetFailed { error: String },
 }
 
 #[derive(Debug)]
@@ -1046,7 +1046,6 @@ fn spawn_workspace_icon_set(
         if let Err(error) = commands.set_workspace_icon(&workspace_id, &icon).await {
             let _ = results.send(OwnSubmissionResult::WorkspaceIconSetFailed {
                 error: refusals.said(&origin, &error),
-                origin,
             });
         }
     });
@@ -1220,7 +1219,7 @@ mod remote_refusal_tests {
             TuiAnswer::Submission(
                 OwnSubmissionResult::OperationFailed { error, .. }
                 | OwnSubmissionResult::SessionDeletionFailed { error, .. }
-                | OwnSubmissionResult::WorkspaceIconSetFailed { error, .. },
+                | OwnSubmissionResult::WorkspaceIconSetFailed { error },
             )
             | TuiAnswer::Renamed(
                 ApplicationEvent::SessionTitleSetFailed { error, .. }

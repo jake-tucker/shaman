@@ -4598,8 +4598,7 @@ fn pose_workspace_picker(window: &mut Window) {
     };
     let request = window
         .model
-        .workspace_picker_mut()
-        .open(shaman_client_model::destination::DestinationPurpose::Landing);
+        .open_workspace_picker(shaman_client_model::destination::DestinationPurpose::Landing);
     window.model.workspace_picker_mut().load(&request, listing);
     window.model.workspace_picker_mut().select_next();
 }

@@ -145,6 +145,9 @@ pub struct Landing {
     /// that checkout: kept as the issues are.
     pull_request: Option<Box<(SessionPullRequestLink, Option<&'static str>)>>,
     pull_request_sent_with: Option<PromptId>,
+    /// What is to be said on the Landing as the reader next comes to it: what
+    /// became of something asked of it while a Session was in view.
+    pub(crate) unsaid: Option<String>,
 }
 
 /// The pull request the next Session begins from, as its reader sees it:
@@ -197,6 +200,7 @@ impl Landing {
             issues_sent_with: None,
             pull_request: None,
             pull_request_sent_with: None,
+            unsaid: None,
         }
     }
 
@@ -657,17 +661,6 @@ impl Landing {
                 remembered.status.clone()
             });
         self.execution_directory = self.directories.get(outlook).cloned().unwrap_or(directory);
-    }
-
-    /// Remembers where the Landing now stands as `outlook`'s, the Worktree it
-    /// is in as `checkout` says: a Session's row turned toward a Server never
-    /// stood on before stands for that Server's Landing.
-    pub fn remember_as(&mut self, outlook: &Origin, checkout: ResolvedCheckout) {
-        self.workspaces
-            .insert(outlook.clone(), self.workspace.clone());
-        self.directories
-            .insert(outlook.clone(), self.execution_directory.clone());
-        self.checkouts.insert(outlook.clone(), checkout);
     }
 
     /// Forgets everything remembered of `outlook`, whose Pairing ended.

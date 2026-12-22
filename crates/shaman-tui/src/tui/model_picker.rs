@@ -214,11 +214,12 @@ impl ModelPicker {
         request
     }
 
-    pub(super) fn adopt_outlook(&mut self, outlook: Origin) {
-        if self.outlook == outlook {
+    /// Lists what `origin`'s Server offers, that of whatever is in view.
+    pub(super) fn look_at(&mut self, origin: &Origin) {
+        if self.outlook == *origin {
             return;
         }
-        self.outlook = outlook;
+        self.outlook = origin.clone();
         self.close();
         self.active_request = None;
         self.list.clear();

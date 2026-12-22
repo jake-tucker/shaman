@@ -30,12 +30,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     };
     let c = &kit.c;
     let unreachable = crate::sessions::is_origin_unreachable(window, &view.session.origin);
-    let banner = crate::unreachable::dialog_banner_for_origin(
-        window,
-        &view.session.origin,
-        "rename-dialog",
-        kit,
-    );
+    let banner =
+        crate::unreachable::dialog_banner(window, &view.session.origin, "rename-dialog", kit);
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
     let derive_hint = format_chord(window.platform, ModelChord::primary('g'));

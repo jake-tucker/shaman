@@ -79,7 +79,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .py(14.0)
         .gap(10.0)
         .child(
-            text(scope_sentence(window.model.outlook()))
+            text(scope_sentence(window.model.open_origin()))
                 .key("update-confirm-scope")
                 .font(kit.ty.body)
                 .color(c.text_base)

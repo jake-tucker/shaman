@@ -313,7 +313,7 @@ fn another_sessions_deletion_leaves_the_open_one_alone() {
 }
 
 #[test]
-fn turning_the_outlook_while_a_prompt_is_on_its_way_lets_it_go_and_leaves_the_session() {
+fn moving_the_landing_leaves_a_prompt_on_its_way_to_the_session_it_was_written_in() {
     let session = snapshot();
     let mut model = open_on(&session);
     write(&mut model, "Steer");
@@ -326,12 +326,20 @@ fn turning_the_outlook_while_a_prompt_is_on_its_way_lets_it_go_and_leaves_the_se
 
     assert_eq!(model.outlook(), &Origin::Remote("studio".to_owned()));
     assert!(model.open().route().is_none());
-    assert!(!model.submission_pending());
+    assert!(model.pending_prompts(session.session.id).is_empty());
+
+    act(
+        &mut model,
+        ReaderAct::OpenSession(
+            SessionReference::new(Origin::Local, session.session.id),
+            moment(),
+        ),
+    );
     assert!(
         model
             .pending_prompts(session.session.id)
             .iter()
-            .all(|pending| pending.prompt.id != steer.prompt.id)
+            .any(|pending| pending.prompt.id == steer.prompt.id)
     );
 }
 
@@ -361,9 +369,13 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
 
     let applied = apply(
         &mut model,
-        ClientEvent::RemoteLeft {
+        ClientEvent::Catalog {
             origin: Origin::Remote("studio".to_owned()),
-            message: "studio is gone".to_owned(),
+            event: Box::new(ManagedEvent::RemoteFailed {
+                status: shaman_protocol::RemoteStatus::Revoked,
+                message: "studio is gone".to_owned(),
+            }),
+            moment: moment(),
         },
     );
 
@@ -848,18 +860,7 @@ fn an_origins_change_passed_over_says_it_is_newer() {
 }
 
 fn attach(model: &mut ClientModel, session: &SessionSnapshot) -> Applied {
-    let target = model.in_outlook(session.session.id);
-    act(
-        model,
-        ReaderAct::OpenSession(target, crate::fixtures::moment()),
-    );
-    apply(
-        model,
-        ClientEvent::SessionAttached {
-            snapshot: Box::new(session.clone()),
-            moment: moment(),
-        },
-    )
+    crate::fixtures::open_at(model, Origin::Local, session)
 }
 
 #[test]

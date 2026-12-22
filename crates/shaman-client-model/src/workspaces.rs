@@ -38,9 +38,6 @@ pub enum WorkspaceResolutionSurface {
     /// `/sidekick`, which opens the Landing in the Sidekick Workspace once
     /// the Outlook's Server has answered with it.
     Sidekick,
-    /// Where the open Session now works after it Moved, which the Client's
-    /// current Workspace follows once the Session's Server has resolved it.
-    Move,
     /// The open Session's Repository, read for the Move picker to list. Nothing
     /// of the Client's own location adopts the answer.
     MovePicker,

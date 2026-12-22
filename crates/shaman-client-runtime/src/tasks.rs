@@ -379,16 +379,6 @@ impl SessionTasks {
         request: ResolveWorkspaceRequest,
         arrivals: &Arrivals,
     ) {
-        if !matches!(
-            surface,
-            WorkspaceResolutionSurface::Outlook
-                | WorkspaceResolutionSurface::WorktreeList
-                | WorkspaceResolutionSurface::Move
-                | WorkspaceResolutionSurface::MovePicker
-                | WorkspaceResolutionSurface::MoveWorkspace
-        ) {
-            self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
-        }
         self.schedule_workspace_resolution(
             outlook,
             surface,
@@ -427,7 +417,6 @@ impl SessionTasks {
         request_id: u64,
         arrivals: &Arrivals,
     ) {
-        self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
         self.schedule_workspace_resolution(
             outlook,
             WorkspaceResolutionSurface::Sidekick,
@@ -495,8 +484,7 @@ impl SessionTasks {
         self.stream = self.stream.wrapping_add(1);
     }
 
-    /// The Session the live subscription is of, for a test.
-    #[cfg(test)]
+    /// The Session the live subscription is of, where the runtime was told.
     pub(crate) fn stream_of(&self) -> Option<&SessionReference> {
         self.stream_of.as_ref()
     }

@@ -519,7 +519,7 @@ fn render_confirmation(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
     let width = main.width.saturating_sub(6).min(60);
     let content = usize::from(width.saturating_sub(2));
     let mut lines = wrap(
-        &scope_sentence(state.model.outlook()),
+        &scope_sentence(state.model.open_origin()),
         content,
         theme.text.primary,
     );

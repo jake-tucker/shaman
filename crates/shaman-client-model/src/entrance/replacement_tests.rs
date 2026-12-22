@@ -122,7 +122,17 @@ fn studio() -> Origin {
 fn a_replaced_server_keeps_the_reader_in_the_open_session_with_its_draft() {
     let session = working();
     let working_turn = session.turns[0].id;
-    let mut model = reading(&session, SessionId::new());
+    let mut model = model();
+    own_server_answers(&mut model, SessionId::new());
+    act(
+        &mut model,
+        ReaderAct::ChooseAgentSelection(shaman_protocol::AgentSelection {
+            provider: shaman_protocol::ProviderId::new("codex"),
+            model: shaman_protocol::ModelId::new("slow"),
+            options: Vec::new(),
+        }),
+    );
+    crate::fixtures::open_at(&mut model, Origin::Local, &session);
     let reference = model.in_outlook(session.session.id);
     write(&mut model, "half written");
     act(

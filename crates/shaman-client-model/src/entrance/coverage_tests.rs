@@ -267,7 +267,7 @@ fn a_remote_lost_past_its_grace_is_drawn_and_one_gone_is_not() {
         Some("studio")
     );
 
-    apply(&mut model, ClientEvent::OriginGone(studio()));
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
     assert!(model.unreachable_remote().is_none());
 }
 
@@ -282,9 +282,13 @@ fn a_remote_that_failed_for_good_says_why() {
     );
     apply(&mut model, ClientEvent::GraceElapsed(studio()));
 
-    apply(
+    catalog(
         &mut model,
-        ClientEvent::RemoteFailed("studio ended the pairing".to_owned()),
+        &studio(),
+        ManagedEvent::RemoteFailed {
+            status: shaman_protocol::RemoteStatus::Revoked,
+            message: "studio ended the pairing".to_owned(),
+        },
     );
 
     assert!(model.unreachable_remote().is_none());
@@ -343,12 +347,11 @@ fn the_servers_listing_of_its_remotes_says_what_it_changed_whichever_outlook_is_
     let changed = applied.remotes.expect("changed Remotes");
     assert_eq!(changed.removed, vec!["studio".to_owned()]);
     assert_eq!(
-        changed.outlook_removed,
-        Some(crate::remotes::OutlookRemoved {
-            name: "studio".to_owned(),
-            message: "studio was removed from this machine".to_owned(),
+        applied.landing_sent_home,
+        Some(crate::remotes::LandingSentHome {
+            origin: studio(),
+            reason: crate::remotes::RemoteLeftReason::RemovedFromThisMachine,
         }),
-        "the model names the removed Outlook and the words to show on this machine's Landing"
     );
     assert!(model.remotes().listed().is_empty());
     assert_eq!(
@@ -439,11 +442,9 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
     );
     let changed = applied.remotes.expect("rename reported");
     assert_eq!(
-        changed.outlook_renamed,
-        Some(crate::remotes::OutlookRenamed {
-            from: studio(),
-            to: desk.clone(),
-            open_session: Some(desk_ref.clone()),
+        changed.open_renamed,
+        Some(crate::remotes::OpenSessionRenamed {
+            session: desk_ref.clone(),
             hydrated: true,
         })
     );
@@ -621,18 +622,7 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         ManagedEvent::Remotes(vec![remote("c", "fp-1"), remote("a", "fp-2")]),
         moment(),
     );
-    assert_eq!(
-        chain
-            .remotes
-            .as_ref()
-            .and_then(|r| r.outlook_renamed.as_ref()),
-        Some(&crate::remotes::OutlookRenamed {
-            from: b.clone(),
-            to: a.clone(),
-            open_session: None,
-            hydrated: false,
-        })
-    );
+    assert_eq!(chain.remotes.expect("changed Remotes").open_renamed, None);
     assert_eq!(model.outlook(), &a, "Outlook followed fp-2 from `b` to `a`");
     assert_eq!(
         model
@@ -656,13 +646,6 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
     );
     // Turning to `c` restores fp-1's Landing workspace from `ClientModel::landing`.
     act(&mut model, ReaderAct::TurnOutlook(c.clone()));
-    model.landing_mut().turn_to(
-        &c,
-        (
-            shaman_protocol::Workspace::directory(std::path::PathBuf::from("fallback")),
-            None,
-        ),
-    );
     assert_eq!(model.landing().workspace().path, fp1_path);
 
     // Coalesced swap: fp-1 (`c`) and fp-2 (`a`) swap names in one push!
@@ -671,18 +654,7 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
         ManagedEvent::Remotes(vec![remote("a", "fp-1"), remote("c", "fp-2")]),
         moment(),
     );
-    assert_eq!(
-        swap.remotes
-            .as_ref()
-            .and_then(|r| r.outlook_renamed.as_ref()),
-        Some(&crate::remotes::OutlookRenamed {
-            from: c.clone(),
-            to: a.clone(),
-            open_session: None,
-            hydrated: false,
-        }),
-        "a swap does not flip Outlook back to its old name"
-    );
+    assert_eq!(swap.remotes.expect("changed Remotes").open_renamed, None);
     assert_eq!(model.outlook(), &a, "Outlook stayed on fp-1 under `a`");
     assert_eq!(
         model
@@ -787,13 +759,11 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
                 to: "studio".to_owned(),
             }]
         );
-        assert!(changed.outlook_removed.is_none());
+        assert!(applied.landing_sent_home.is_none());
         assert_eq!(
-            changed.outlook_renamed,
-            Some(crate::remotes::OutlookRenamed {
-                from: laptop_origin.clone(),
-                to: studio_origin.clone(),
-                open_session: Some(SessionReference::new(studio_origin.clone(), session_laptop)),
+            changed.open_renamed,
+            Some(crate::remotes::OpenSessionRenamed {
+                session: SessionReference::new(studio_origin.clone(), session_laptop),
                 hydrated: true,
             })
         );
@@ -877,13 +847,13 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         );
         let changed = applied.remotes.expect("changed Remotes");
         assert_eq!(
-            changed.outlook_removed,
-            Some(crate::remotes::OutlookRemoved {
-                name: "studio".to_owned(),
-                message: "studio was removed from this machine".to_owned(),
+            applied.landing_sent_home,
+            Some(crate::remotes::LandingSentHome {
+                origin: studio_origin.clone(),
+                reason: crate::remotes::RemoteLeftReason::RemovedFromThisMachine,
             })
         );
-        assert!(changed.outlook_renamed.is_none());
+        assert!(changed.open_renamed.is_none());
         assert_eq!(model.outlook(), &Origin::Local);
         assert!(model.open().reference().is_none());
         assert_eq!(
@@ -906,13 +876,6 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             "fp-2's Session draft survived under its new name `studio`"
         );
         act(&mut model, ReaderAct::TurnOutlook(studio_origin.clone()));
-        model.landing_mut().turn_to(
-            &studio_origin,
-            (
-                shaman_protocol::Workspace::directory(std::path::PathBuf::from("fallback")),
-                None,
-            ),
-        );
         assert_eq!(
             model.landing().workspace().path,
             fp2_path,
@@ -935,7 +898,14 @@ fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
     );
     act(&mut model, ReaderAct::TurnOutlook(Origin::Local));
 
-    apply(&mut model, ClientEvent::PairingEnded(studio()));
+    catalog(
+        &mut model,
+        &studio(),
+        ManagedEvent::RemoteFailed {
+            status: shaman_protocol::RemoteStatus::Revoked,
+            message: "studio ended the pairing".to_owned(),
+        },
+    );
     act(&mut model, ReaderAct::TurnOutlook(studio()));
 
     assert_eq!(model.landing_agent_selection(), None);
@@ -1359,7 +1329,7 @@ fn a_command_that_is_not_the_models_moves_nothing() {
 #[test]
 fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_incompatible_pairing()
 {
-    use crate::remotes::{OutlookLeftRemote, RemoteLeftReason};
+    use crate::remotes::{LandingSentHome, RemoteLeftReason};
     use shaman_protocol::{Remote, RemoteStatus};
 
     for (status, reason, expected_notice, keeps_in_remotes) in [
@@ -1439,8 +1409,8 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
         );
 
         assert_eq!(
-            applied.outlook_left_remote,
-            Some(OutlookLeftRemote {
+            applied.landing_sent_home,
+            Some(LandingSentHome {
                 origin: studio(),
                 reason,
             })
@@ -1501,7 +1471,7 @@ fn remote_failed_under_open_session_leaves_for_landing_moves_draft_and_keeps_inc
             }]),
             moment(),
         );
-        assert!(follow_up.outlook_left_remote.is_none());
+        assert!(follow_up.landing_sent_home.is_none());
         assert_eq!(model.notices().active().len(), before_count);
     }
 }
@@ -1555,7 +1525,7 @@ fn remote_failed_while_outlook_is_elsewhere_drops_rows_silently_and_heals_on_upd
             message: "older".to_owned(),
         },
     );
-    assert!(applied.outlook_left_remote.is_none());
+    assert!(applied.landing_sent_home.is_none());
     assert!(model.notices().showing().is_none());
     assert_eq!(model.open().reference(), Some(&local_ref));
     assert_eq!(model.outlook(), &Origin::Local);

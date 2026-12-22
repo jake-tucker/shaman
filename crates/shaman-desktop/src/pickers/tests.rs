@@ -568,10 +568,10 @@ fn choosing_a_workspace_shows_it_beside_spinner_keeps_send_waiting_and_recovers_
 }
 
 /// A reader who chooses a Workspace before the window has been told where it opens has gone somewhere of their own
-/// choosing: the window lets go of that ask, its late answer moves nothing, and no later run asks where the window
-/// opens.
+/// choosing: that ask is kept only until the choice is read, its answer meanwhile shows nothing, and no later run asks
+/// where the window opens.
 #[test]
-fn choosing_a_workspace_before_the_window_knows_where_it_opens_lets_go_of_that_ask() {
+fn a_workspace_chosen_before_the_window_knows_where_it_opens_is_where_it_stands() {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
     let opening_id = rt
@@ -611,9 +611,13 @@ fn choosing_a_workspace_before_the_window_knows_where_it_opens_lets_go_of_that_a
             _ => None,
         })
         .expect("choosing a Workspace asks to resolve it");
-    assert_eq!(rt.state.resolution.awaited_opening_place(), None);
+    assert_eq!(
+        rt.state.resolution.awaited_opening_place(),
+        Some(opening_id),
+        "a choice the Server may refuse leaves the window its opening place"
+    );
 
-    // Where the window would have opened arrives late, and moves nothing: the Landing still waits on `alpha`.
+    // Where the window would have opened arrives late, and shows nothing: the Landing still waits on `alpha`.
     let root = fixtures::workspace();
     hand(
         &mut rt,

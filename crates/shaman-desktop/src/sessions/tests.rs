@@ -1244,8 +1244,8 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
 
     assert_eq!(
         rt.state.model.outlook(),
-        &studio,
-        "opening a Remote's Session turns the Outlook toward its Origin"
+        &Origin::Local,
+        "opening a Remote's Session leaves the landing where it is"
     );
     assert_eq!(
         rt.state.model.sidebar().scope(),
@@ -1253,8 +1253,8 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
         "and leaves the Sidebar narrowed as it was"
     );
     assert!(
-        rt.state.model.landing().remembers(&studio),
-        "the opened Session's Workspace is remembered for studio's Landing"
+        !rt.state.model.landing().remembers(&studio),
+        "and says nothing of where a landing on studio would stand"
     );
     let asks = asked(&mut replies);
     assert!(
@@ -1264,20 +1264,19 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
         ),
         "nothing is listed afresh: {asks:?}"
     );
-    let turn_pos = asks
-        .iter()
-        .position(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::TurnOutlook { .. })))
-        .expect("TurnOutlook is sent first");
-    let open_pos = asks
-        .iter()
-        .position(|ask| {
-            matches!(
-                ask,
-                Ask::Runtime(RuntimeRequest::ViewAndAttach(reference)) if *reference == remote_ref
-            )
-        })
-        .expect("ViewAndAttach follows for the Remote Session");
-    assert!(turn_pos < open_pos);
+    assert!(
+        !asks
+            .iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::TurnOutlook { .. }))),
+        "{asks:?}"
+    );
+    assert!(
+        asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ViewAndAttach(reference)) if *reference == remote_ref
+        )),
+        "{asks:?}"
+    );
 
     let mut session = crate::fixtures::session();
     session.id = remote_ref.session_id;
@@ -1292,7 +1291,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     settle(&mut rt);
     assert_eq!(text_of(&rt, "band-remote"), "studio");
 
-    // Opening a local Session turns back to this machine and drops the Remote tag.
+    // Opening a local Session drops the Remote tag.
     rt.update(|window, _| window.choose_scope(ListingScope::AllWorkspaces));
     settle(&mut rt);
     let local_ref = active(&rt)
@@ -1315,7 +1314,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     settle(&mut rt);
     assert!(
         find(&rt, "band-remote").is_none(),
-        "turned toward this machine nothing names a machine"
+        "a Session of this machine's names no machine"
     );
 }
 
@@ -1609,7 +1608,7 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
 }
 
 #[test]
-fn turning_outlook_from_a_row_preserves_local_startup_resolution_across_reconnect() {
+fn opening_rows_elsewhere_preserves_the_landing_and_its_answered_opening_across_reconnect() {
     use shaman_client_runtime::RuntimeRequest;
     use shaman_protocol::{Origin, RemoteStatus};
 
@@ -1674,7 +1673,9 @@ fn turning_outlook_from_a_row_preserves_local_startup_resolution_across_reconnec
     // Open the Remote Session from its row, then the Local Session.
     press(&mut rt, &key_of(&remote_ref));
     settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &studio);
+    assert_eq!(rt.state.model.open().route(), Some(&remote_ref));
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
+    assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
     press(&mut rt, &key_of(&local_ref));
     settle(&mut rt);
     assert_eq!(rt.state.model.outlook(), &Origin::Local);
@@ -1687,7 +1688,7 @@ fn turning_outlook_from_a_row_preserves_local_startup_resolution_across_reconnec
     let reconnect_asks = asked(&mut reconnected_replies);
     assert!(
         rt.state.resolution.is_answered(),
-        "local startup resolution stays answered across Outlook turns"
+        "where the window opens stays answered across what is opened"
     );
     assert!(
         !reconnect_asks.iter().any(|ask| matches!(

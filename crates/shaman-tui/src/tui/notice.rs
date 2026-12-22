@@ -89,6 +89,8 @@ pub(super) struct ApplicationNotice {
     demotions: u64,
     /// How many installs from the ACP Registry failed unseen so far.
     install_failures: u64,
+    /// How many times the Landing was sent home from a Remote that ended.
+    sent_home: u64,
 }
 
 impl ApplicationNotice {
@@ -198,6 +200,22 @@ impl ApplicationNotice {
             // The failure's words lead with what failed ("Couldn't install
             // it."), so the reason after them keeps the room it had alone.
             format!("{}: {}", shown(provider, 40), shown(failure, 110)),
+        );
+    }
+
+    /// Reports that the Remote named `remote`, which the Landing stood on,
+    /// ended for `reason` while its reader was in a Session elsewhere, where no
+    /// composer line says so. Each is its own condition.
+    pub(super) fn receive_landing_sent_home(
+        &mut self,
+        remote: &str,
+        reason: shaman_client_model::remotes::RemoteLeftReason,
+    ) {
+        self.sent_home += 1;
+        self.raise(
+            NoticeIdentity::LandingSentHome(self.sent_home),
+            SettingsDiagnosticSeverity::Error,
+            reason.notice_text(&shown(remote, 40)),
         );
     }
 
@@ -476,6 +494,8 @@ pub(super) enum NoticeIdentity {
     /// An install from the ACP Registry failed after the browser that asked
     /// for it closed, the failures so far numbering this.
     InstallFailed(u64),
+    /// The Landing came back to this machine, unseen, as its Remote ended.
+    LandingSentHome(u64),
     /// The shared model's Notice of the Client's own Server's identity key,
     /// and what its reader does about it at `/serve`.
     Identity {
@@ -791,6 +811,7 @@ impl Notice {
                     | NoticeIdentity::PairBackOffered(_)
                     | NoticeIdentity::NewerRemote(_)
                     | NoticeIdentity::InstallFailed(_)
+                    | NoticeIdentity::LandingSentHome(_)
                     | NoticeIdentity::Identity { .. }
                     // It points at the update's own log, which `/update` names, not the Client's.
                     | NoticeIdentity::UpdateRolledBack(_)

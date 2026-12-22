@@ -1096,7 +1096,7 @@ fn session_model_selection_is_provider_scoped_optimistic_and_rolls_back_locally(
 }
 
 #[test]
-fn landing_model_selection_and_new_session_inherit_complete_agent_selection() {
+fn a_session_begins_with_the_landings_selection_and_never_the_one_left() {
     let workspace = workspace_dir();
     let mut application = Application::new(workspace.path(), Default::default());
     let ApplicationTransition::ListModels(request) = application
@@ -1185,7 +1185,7 @@ fn landing_model_selection_and_new_session_inherit_complete_agent_selection() {
     assert_eq!(selected.model, ModelId::new("gpt-native"));
     assert_eq!(selected.options.len(), 1);
 
-    let inherited = AgentSelection {
+    let elsewhere = AgentSelection {
         provider: ProviderId::new("codex"),
         model: ModelId::new("inherited"),
         options: vec![shaman::protocol::ModelOptionSelection {
@@ -1198,7 +1198,7 @@ fn landing_model_selection_and_new_session_inherit_complete_agent_selection() {
     let mut attached = Application::new(workspace.path(), Default::default());
     attached
         .handle_event(ApplicationEvent::SessionAttached(
-            selected_session_snapshot(SessionId::new(), workspace.path(), inherited.clone()),
+            selected_session_snapshot(SessionId::new(), workspace.path(), elsewhere),
         ))
         .expect("attach session before /new");
     assert_eq!(
@@ -1206,17 +1206,20 @@ fn landing_model_selection_and_new_session_inherit_complete_agent_selection() {
             .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
                 shaman::tui::SemanticCommandId::SessionNew,
             )))
-            .expect("start inherited /new flow"),
+            .expect("return to the landing"),
         ApplicationTransition::DetachSession
     );
-    type_terminal_text(&mut attached, "Inherited work");
+    type_terminal_text(&mut attached, "Work of its own");
     let ApplicationTransition::CreateSession(request) = attached
         .handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))
-        .expect("create inherited session")
+        .expect("create a session")
     else {
         panic!("/new landing prompt should create a session");
     };
-    assert_eq!(request.agent_selection, Some(inherited));
+    assert_eq!(
+        request.agent_selection, None,
+        "what the session left runs on is its own"
+    );
 }
 
 #[test]

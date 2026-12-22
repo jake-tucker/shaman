@@ -59,7 +59,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let c = &kit.c;
     let origin = target.origin();
     let unreachable = crate::sessions::is_origin_unreachable(window, origin);
-    let banner = crate::unreachable::dialog_banner_for_origin(window, origin, "icon-picker", kit);
+    let banner = crate::unreachable::dialog_banner(window, origin, "icon-picker", kit);
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
 
@@ -463,7 +463,9 @@ impl Window {
 
     /// Reports a failed Workspace Icon update in the Workspace Picker if open, or on the composer line otherwise.
     pub(crate) fn land_workspace_icon_failed(&mut self, origin: &Origin, error: String) {
-        if *origin == *self.model.outlook() && self.model.workspace_picker().is_open() {
+        if self.model.workspace_picker().is_open()
+            && self.model.workspace_picker().origin() == origin
+        {
             self.model.workspace_picker_mut().refuse(error);
         } else {
             self.model.say(error);

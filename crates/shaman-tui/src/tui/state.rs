@@ -557,10 +557,6 @@ pub struct TuiState {
     /// last chosen in the Directory Browser, with the resolution it was
     /// chosen as; see [`Self::resolving_workspace`].
     chosen_workspace: Option<(u64, Workspace)>,
-    /// Where the open Session works since it Moved, for the Client's current
-    /// Workspace to follow once its Server resolves it; taken by
-    /// [`Application::take_move_follow`].
-    move_follow: Option<ResolveWorkspaceRequest>,
     /// Whether the open Session has Moved since the Move picker last read it;
     /// taken by [`Application::take_move_picker_read`].
     move_picker_stale: bool,
@@ -621,7 +617,7 @@ pub struct TuiState {
     dismissed_interventions: HashMap<SessionReference, HashSet<InterventionId>>,
     pub(super) composer_completion: ComposerCompletion,
     pub(super) composer_menu: ComposerMenu,
-    skill_catalog: Option<(SkillCatalogRequest, SkillCatalog)>,
+    skill_catalog: Option<(Origin, SkillCatalogRequest, SkillCatalog)>,
     pending_model_options: bool,
     pub(super) model_options: ModelOptions,
     pub(super) model_picker: ModelPicker,
@@ -773,14 +769,6 @@ pub struct TuiState {
     pub(super) settings_panel: SettingsPanel,
 }
 
-enum OutlookTurn {
-    Deliberate,
-    SessionRow {
-        fallback_workspace: Workspace,
-        fallback_execution_directory: Option<PathBuf>,
-    },
-}
-
 pub(super) use shaman_client_model::{
     keys::ComposerMode,
     submission::{ClaimState, QueuedPrompt},
@@ -824,7 +812,6 @@ impl TuiState {
             workspace_resolution_sequence: 0,
             pending_workspace_resolutions: HashMap::new(),
             chosen_workspace: None,
-            move_follow: None,
             move_picker_stale: false,
             composer_carets: ComposerCarets::default(),
             clipboard_pastes: ClipboardPastes::default(),
@@ -945,14 +932,6 @@ impl TuiState {
         if self.model.adopt_landing(context).is_some() {
             self.forget_claim(claim);
         }
-        self.landing_moved();
-    }
-
-    /// Takes `context` as where the Client works, as [`Self::adopt_context`]
-    /// does, leaving any new-Worktree intent standing: following a Session
-    /// that Moved is not the reader choosing anywhere to work.
-    fn stand_in(&mut self, context: crate::protocol::ResolvedWorkspace) {
-        self.model.stand_landing_in(context);
         self.landing_moved();
     }
 
@@ -1099,14 +1078,25 @@ impl TuiState {
         true
     }
 
+    /// Moves the Landing to `outlook`, as the reader chose, and shows it
+    /// there.
     ///
     /// One that does not let its directories be read is not asked where to
     /// work, which it would only refuse: the Landing stands where the Client
     /// last worked there, or nowhere until a Workspace is chosen.
     pub(super) fn turn_outlook(&mut self, outlook: Origin) {
-        let asks = self.model.why_browsing_not_allowed(&outlook).is_none();
-        self.turn_outlook_with(outlook, OutlookTurn::Deliberate);
-        if asks {
+        self.turn_outlook_to_land(outlook);
+        self.ask_where_the_landing_stands();
+    }
+
+    /// Has the Landing's Server say where it stands, where it lets this side
+    /// ask.
+    fn ask_where_the_landing_stands(&mut self) {
+        if self
+            .model
+            .why_browsing_not_allowed(self.model.outlook())
+            .is_none()
+        {
             self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
             return;
         }
@@ -1114,135 +1104,79 @@ impl TuiState {
         self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
     }
 
-    /// Turns toward `outlook` to land in a Workspace of its Server already
-    /// chosen, which is what is resolved there.
+    /// Moves the Landing to `outlook` to stand in a Workspace of its Server
+    /// already chosen, which is what is resolved there.
     pub(super) fn turn_outlook_to_land(&mut self, outlook: Origin) {
-        self.turn_outlook_with(outlook, OutlookTurn::Deliberate);
-    }
-
-    /// Turns toward the Origin of a Session already present in a merged
-    /// listing, then carries the reader into its optimistic route. The row's
-    /// context — its Workspace, directory, and Worktree with the reading the
-    /// listing carried — is authoritative when this Client has not visited
-    /// that Outlook before; unlike a deliberate Connect turn, no resolution is
-    /// needed because the listing already came from that Origin. The Worktree
-    /// is remembered with the rest, or the Landing the reader returns to there
-    /// would name no branch.
-    fn turn_outlook_for_session(
-        &mut self,
-        target: SessionReference,
-        context: crate::protocol::ResolvedWorkspace,
-    ) {
-        let remembers_workspace = self.model.landing().remembers(&target.origin);
-        let checkout = shaman_client_model::landing::ResolvedCheckout::of(&context);
-        self.turn_outlook_with(
-            target.origin.clone(),
-            OutlookTurn::SessionRow {
-                fallback_workspace: context.workspace,
-                fallback_execution_directory: context
-                    .execution_directory
-                    .map(|directory| directory.path),
-            },
-        );
-        if !remembers_workspace {
-            self.model
-                .landing_mut()
-                .remember_as(&target.origin, checkout);
-        }
-        self.open_session_route(target);
-    }
-
-    fn turn_outlook_with(&mut self, outlook: Origin, turn: OutlookTurn) {
-        if *self.model.outlook() != outlook {
-            self.cancel_worktree_intent();
-        }
         if *self.model.outlook() == outlook {
             return;
         }
-        let (fallback_workspace, fallback_execution_directory) = match turn {
-            // Its Server says where this is, or, not letting this side ask,
-            // nowhere.
-            OutlookTurn::Deliberate => (
-                Workspace::directory(PathBuf::from(".")),
-                self.model
-                    .why_browsing_not_allowed(&outlook)
-                    .is_none()
-                    .then(|| PathBuf::from(".")),
-            ),
-            OutlookTurn::SessionRow {
-                fallback_workspace,
-                fallback_execution_directory,
-            } => (fallback_workspace, fallback_execution_directory),
-        };
-        // The route is left as the Client turns, which may hand the Landing
-        // back a Prompt written for the Server turned away from; the
-        // Landing's Attachments, stored there, are left behind after that.
-        self.forget_route_resolutions();
-        self.opening_led = None;
-        self.let_go_of_any_claim();
-        let landing = DraftKey::Landing;
-        self.clipboard_pastes.abandon_uploads_into(&landing);
-        self.attachment_checks.forget(&landing);
-        let turned = self.apply_reader(ReaderAct::TurnOutlook(outlook.clone()));
-        self.finish_turning_outlook_surfaces(
-            outlook,
-            fallback_workspace,
-            fallback_execution_directory,
-            turned.left_behind,
-        );
-    }
-
-    /// Finishes turning every TUI surface back to this machine's Landing after
-    /// `ClientModel::hear_remotes` already moved `model.outlook` to
-    /// [`Origin::Local`] because the current Remote was removed.
-    fn finish_turning_to_local_after_removal(
-        &mut self,
-        left_behind: shaman_client_model::draft::LeftBehind,
-    ) {
         self.cancel_worktree_intent();
+        // The route is left as the Landing moves, which may hand it back a
+        // Prompt written for the Server it leaves; its Attachments, stored
+        // there, are left behind after that.
         self.forget_route_resolutions();
         self.opening_led = None;
         self.let_go_of_any_claim();
-        let landing = DraftKey::Landing;
-        self.clipboard_pastes.abandon_uploads_into(&landing);
-        self.attachment_checks.forget(&landing);
-        self.finish_turning_outlook_surfaces(
-            Origin::Local,
-            Workspace::directory(PathBuf::from(".")),
-            Some(PathBuf::from(".")),
-            left_behind,
-        );
-        self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
-    }
-
-    fn finish_turning_outlook_surfaces(
-        &mut self,
-        outlook: Origin,
-        fallback_workspace: Workspace,
-        fallback_execution_directory: Option<PathBuf>,
-        left_behind: shaman_client_model::draft::LeftBehind,
-    ) {
+        let turned = self.apply_reader(ReaderAct::TurnOutlook(outlook));
         self.leave_route_surfaces();
-        self.report_attachments_left_behind(left_behind);
-        self.pending_workspace_resolutions.clear();
-        self.model.worktree_picker_mut().close();
-        self.model
-            .landing_mut()
-            .turn_to(&outlook, (fallback_workspace, fallback_execution_directory));
-        self.skill_catalog = None;
-        self.model_picker.adopt_outlook(outlook.clone());
+        self.report_attachments_left_behind(turned.left_behind);
         self.model_options = ModelOptions::default();
         self.pending_model_options = false;
-        self.landing_workspace_moved();
         self.session_picker.close();
         self.workspace_picker.close_menu();
+        self.model.worktree_picker_mut().close();
+        self.model.directory_browser_mut().close();
+        self.directory_browser.clear_pressed();
+        // A Session the Sidebar was opening is left with the route.
+        self.sidebar.abandon_attach();
+        self.finish_moving_the_landing();
+    }
+
+    /// What the TUI gives up as the model stands the Landing on this machine,
+    /// the Remote it stood on having ended, whether or not the reader is in a
+    /// Session elsewhere; what they have open there is left alone.
+    fn landing_sent_home(&mut self) {
+        self.finish_moving_the_landing();
+        self.ask_where_the_landing_stands();
+    }
+
+    /// Lets every surface holding a reading of the Landing follow it to the
+    /// Server it now stands on: what it awaited of the one it left answers
+    /// nothing any longer, and what was opened to choose where it stands
+    /// lists that one's.
+    fn finish_moving_the_landing(&mut self) {
+        let landing = DraftKey::Landing;
+        self.clipboard_pastes.abandon_uploads_into(&landing);
+        self.attachment_checks.forget(&landing);
+        self.chosen_workspace = None;
+        self.pending_workspace_resolutions.retain(|surface, _| {
+            matches!(
+                surface,
+                WorkspaceResolutionSurface::MovePicker | WorkspaceResolutionSurface::MoveWorkspace
+            )
+        });
+        if self
+            .model
+            .worktree_picker()
+            .purpose()
+            .is_some_and(|purpose| !purpose.is_move())
+        {
+            self.model.worktree_picker_mut().close();
+        }
+        if self
+            .model
+            .directory_browser()
+            .purpose()
+            .is_some_and(|purpose| !purpose.is_move())
+        {
+            self.model.directory_browser_mut().close();
+            self.directory_browser.clear_pressed();
+        }
+        self.landing_workspace_moved();
+        let outlook = self.model.outlook().clone();
         self.model
             .workspace_picker_mut()
             .adopt_outlook(outlook.clone());
-        // What it lists is another Server's, and nothing it awaits from the
-        // one turned away from is an answer any longer.
-        self.model.directory_browser_mut().close();
-        self.directory_browser.clear_pressed();
         if let Some(paths) = self
             .model
             .checkouts_and_paths()
@@ -1254,30 +1188,27 @@ impl TuiState {
                 .workspace_picker_mut()
                 .adopt_workspace_paths(paths);
         }
-        // A Session the Sidebar was opening is left with the route.
-        self.sidebar.abandon_attach();
         self.sync_composer_completion();
         // Onboarding is the Client's own Server's, so what was offered is
-        // withdrawn on turning to a Remote and offered again on turning back.
-        if *self.model.outlook() == Origin::Local {
+        // withdrawn as the Landing moves to a Remote and offered again as it
+        // comes back.
+        if outlook == Origin::Local {
             self.offer_onboarding();
         } else {
             self.withdraw_onboarding();
         }
     }
 
-    /// Remote catalog streams required by the current Outlook and independently
-    /// scoped Session surfaces. Narrowing a listing must not release the Model
-    /// Catalog of the Session on screen or another surface's interest.
+    /// Remote catalog streams required by the Landing, the open Session and
+    /// independently scoped Session surfaces. Narrowing a listing must not
+    /// release the Model Catalog of the Session on screen or another surface's
+    /// interest.
     pub(super) fn catalog_origins(&self) -> HashSet<Origin> {
-        let mut origins = self.model.sidebar().catalog_origins();
+        let mut origins = self.model.remotes_followed_now();
         if self.composer_completion.completing_model() {
             origins.extend(self.model.mention_remotes());
         }
         origins.extend(self.model.subagent_tree().catalog_origins());
-        if matches!(*self.model.outlook(), Origin::Remote(_)) {
-            origins.insert(self.model.outlook().clone());
-        }
         origins
     }
 
@@ -1286,22 +1217,16 @@ impl TuiState {
             self.outlook_unresolved = false;
         }
         self.workspace_resolution_sequence = self.workspace_resolution_sequence.wrapping_add(1);
-        // Following a Move is the Client's own doing, so it displaces nothing
-        // the reader asked for, and anything they ask for displaces it. Reading
-        // where the open Session might Move is no asking to work anywhere, so
-        // it displaces nothing, and a Move being followed stands.
+        // Reading where the open Session might Move is no asking to work
+        // anywhere, so it displaces nothing.
         if matches!(
             surface,
-            WorkspaceResolutionSurface::Move
-                | WorkspaceResolutionSurface::MovePicker
-                | WorkspaceResolutionSurface::MoveWorkspace
+            WorkspaceResolutionSurface::MovePicker | WorkspaceResolutionSurface::MoveWorkspace
         ) {
             let id = self.workspace_resolution_sequence;
             self.pending_workspace_resolutions.insert(surface, id);
             return id;
         }
-        self.pending_workspace_resolutions
-            .remove(&WorkspaceResolutionSurface::Move);
         if !matches!(
             surface,
             WorkspaceResolutionSurface::Outlook | WorkspaceResolutionSurface::WorktreeList
@@ -1334,21 +1259,18 @@ impl TuiState {
     }
 
     /// Lets go of the resolutions a route is still waiting on: a `/sidekick`
-    /// waiting on its Server's answer, a Workspace chosen in the Workspace
-    /// Picker whose Landing is waiting on its own, and what the Move of the
-    /// Session being left was waiting on. Going anywhere — another Session, the
-    /// Landing, a Session begun from it — is the reader saying they are not
-    /// going there after all, so an answer arriving later finds nothing to
-    /// answer and leaves them, and the draft they have since begun, where they
-    /// are. It is done with Moving the Session left as well, so nothing of the
-    /// chain stands over the next screen.
+    /// waiting on its Server's answer, and what the Move of the Session being
+    /// left was waiting on. Going anywhere — another Session, the Landing, a
+    /// Session begun from it — is the reader saying they are not going there
+    /// after all, so an answer arriving later finds nothing to answer and
+    /// leaves them, and the draft they have since begun, where they are. It is
+    /// done with Moving the Session left as well, so nothing of the chain
+    /// stands over the next screen. A Workspace chosen for the Landing is a
+    /// choice of where to begin and carries nobody anywhere, so it is awaited
+    /// still.
     fn forget_route_resolutions(&mut self) {
-        for surface in [
-            WorkspaceResolutionSurface::Sidekick,
-            WorkspaceResolutionSurface::WorkspacePicker,
-        ] {
-            self.pending_workspace_resolutions.remove(&surface);
-        }
+        self.pending_workspace_resolutions
+            .remove(&WorkspaceResolutionSurface::Sidekick);
         self.close_move_pickers();
     }
 
@@ -1521,8 +1443,8 @@ impl TuiState {
         let request = self.skill_catalog_request()?;
         self.skill_catalog
             .as_ref()
-            .filter(|(loaded, _)| *loaded == request)
-            .map(|(_, catalog)| catalog)
+            .filter(|(origin, loaded, _)| origin == self.model.open_origin() && *loaded == request)
+            .map(|(_, _, catalog)| catalog)
     }
 
     fn skill_catalog_request(&self) -> Option<SkillCatalogRequest> {
@@ -1536,7 +1458,7 @@ impl TuiState {
         // Nor does a Landing still waiting on its Workspace say an Execution
         // Directory, and the one the client last resolved is not the chosen
         // Workspace's.
-        if self.resolving_workspace().is_some() {
+        if self.model.open().route().is_none() && self.resolving_workspace().is_some() {
             return None;
         }
         let selection = self.agent_selection()?;
@@ -1551,7 +1473,7 @@ impl TuiState {
                     .execution_directory()
                     .map(Path::to_path_buf)
             })?;
-        let execution_directory = match *self.model.outlook() {
+        let execution_directory = match *self.model.open_origin() {
             Origin::Local => workspace_reading(&execution_directory),
             Origin::Remote(_) => execution_directory,
         };
@@ -1565,7 +1487,8 @@ impl TuiState {
 
     fn load_skill_catalog(&mut self, request: SkillCatalogRequest, catalog: SkillCatalog) {
         if self.skill_catalog_request().as_ref() == Some(&request) {
-            self.skill_catalog = Some((request, catalog));
+            let origin = self.model.open_origin().clone();
+            self.skill_catalog = Some((origin, request, catalog));
             self.sync_composer_completion();
         }
     }
@@ -1600,8 +1523,23 @@ impl TuiState {
     /// Hands `event` to the model's one entrance. The Aside's tree reaches
     /// Sessions on other Servers through the model's Pairings, which it
     /// follows from here, and a Session the model stepped back to from a
-    /// remote Subagent whose Pairing ended is attached after the event.
+    /// remote Subagent whose Pairing ended is attached after the event. What
+    /// is in view may have come to live on another Server, whose Models are
+    /// then the ones listed and whose catalog is then followed.
     fn apply_event(&mut self, event: ClientEvent) -> Applied {
+        // What moves the Landing, and a listing of the Remotes, ask for the
+        // streams they leave wanted themselves.
+        let reconciles = match &event {
+            ClientEvent::Reader(ReaderAct::TurnOutlook(_)) => true,
+            ClientEvent::Lifecycle { event, .. } | ClientEvent::Catalog { event, .. } => {
+                matches!(
+                    **event,
+                    ManagedEvent::Remotes(_) | ManagedEvent::RemoteFailed { .. }
+                )
+            }
+            _ => false,
+        };
+        let followed = (!reconciles).then(|| self.model.remotes_followed_now());
         let refresh_models =
             self.composer_completion.completing_model() && event.changes_model_mentions();
         let applied = self
@@ -1610,6 +1548,14 @@ impl TuiState {
             .expect("only a Session's stream event can be refused, and none is handed here");
         if refresh_models {
             self.sync_composer_completion();
+        }
+        self.model_picker.look_at(self.model.open_origin());
+        if followed.is_some_and(|followed| followed != self.model.remotes_followed_now()) {
+            self.asked_again
+                .push(ApplicationTransition::ReconcileCatalogOrigins {
+                    catalog_origins: self.catalog_origins(),
+                    requests: Vec::new(),
+                });
         }
         self.access_moved
             .remotes
@@ -1837,11 +1783,12 @@ impl TuiState {
         self.composer_completion.dismiss_active();
     }
 
-    /// Hands the Workspace Picker the path facts a catalog's snapshot of the
-    /// Outlook's carries, which the model has taken for every Origin.
+    /// Hands the Workspace Picker the path facts a catalog's snapshot carries
+    /// where they are of the Server it lists, the model having taken them for
+    /// every Origin.
     fn adopt_workspace_paths(&mut self, origin: &Origin, event: &ManagedEvent) {
         if let ManagedEvent::SessionCatalogReconciled(snapshot) = event
-            && origin == self.model.outlook()
+            && origin == self.model.workspace_picker().origin()
         {
             self.model
                 .workspace_picker_mut()
@@ -1849,18 +1796,17 @@ impl TuiState {
         }
     }
 
+    /// The Workspaces the Client knows on the Server the Directory Browser
+    /// lists.
     pub(super) fn known_workspaces(&self) -> Vec<Workspace> {
-        let sidebar = self
-            .model
-            .sidebar()
-            .listing()
-            .listed_workspaces(self.model.outlook());
-        let picker = self.model.workspace_picker().listed_workspaces();
+        let origin = self.model.directory_browser().server();
+        let sidebar = self.model.sidebar().listing().listed_workspaces(origin);
+        let picker = self.model.workspace_picker().listed_workspaces(origin);
         crate::protocol::distinct_workspaces(
             sidebar
                 .iter()
                 .chain(&picker)
-                .chain(std::iter::once(self.model.landing().workspace())),
+                .chain(self.model.directory_browser_workspace()),
         )
     }
 
@@ -1960,22 +1906,11 @@ impl TuiState {
         self.serve_overlay.reconcile_removal(&self.model);
         self.adopt_workspace_paths(&Origin::Local, &event);
         self.reconcile_questionnaire_catalog(&Origin::Local, &event);
-        // The managed catalog stream belongs to the local Server. A Remote
-        // Outlook has its own main view, but the listings keep the local
-        // Origin's rows live in the background.
-        if !applied.news_of_outlook {
-            if event.moves_the_session_catalog() {
-                self.apply_sidebar_catalog_event(&Origin::Local, &event);
-                self.session_picker
-                    .take_catalog_event(&Origin::Local, &event);
-            }
-            return applied;
-        }
-        self.apply_managed_event(event, &applied);
+        self.apply_managed_event(&Origin::Local, event, &applied);
         applied
     }
 
-    fn apply_origin_catalog(&mut self, outlook: &Origin, event: ManagedEvent) {
+    fn apply_origin_catalog(&mut self, outlook: &Origin, event: ManagedEvent) -> Applied {
         let moment = self.moment();
         let applied = self.apply_letting_go(ClientEvent::Catalog {
             origin: outlook.clone(),
@@ -1986,23 +1921,23 @@ impl TuiState {
             self.asked_again
                 .push(ApplicationTransition::AttachSession(route));
         }
-        // A change passed over is the Origin's own news, whichever Outlook
-        // the reader is turned toward.
+        // A change passed over is the Origin's own news, wherever the Landing
+        // stands.
         if let Some(newer) = &applied.newer {
             self.note_newer_server(newer);
         }
         if matches!(event, ManagedEvent::ChangeSkipped) {
-            return;
+            return applied;
         }
         if let ManagedEvent::ModelCatalog(catalog) = event {
             self.model_picker.adopt_catalog(outlook.clone(), catalog);
             if *outlook == Origin::Local {
                 self.refresh_onboarding(Heard::Catalog);
             }
-            return;
+            return applied;
         }
         if let ManagedEvent::WorkspaceListing(_) = event {
-            return;
+            return applied;
         }
         self.adopt_workspace_paths(outlook, &event);
         self.reconcile_questionnaire_catalog(outlook, &event);
@@ -2014,7 +1949,7 @@ impl TuiState {
                 .sidebar_mut()
                 .mark_origin_recovering(outlook.clone());
             self.session_picker.mark_origin_recovering(outlook.clone());
-            return;
+            return applied;
         }
         // A Remote refusing this side its Sessions answers, so what was read of
         // it stands by no loss.
@@ -2025,7 +1960,7 @@ impl TuiState {
             self.sidebar
                 .end_origin_recovery(self.model.sidebar_mut(), outlook);
             self.session_picker.end_origin_recovery(outlook);
-            return;
+            return applied;
         }
         // Answering again says nothing of what the Remote holds now, so its
         // rows are read afresh before anything carries them; a reconciled
@@ -2043,16 +1978,20 @@ impl TuiState {
         // A bare recovery says nothing but reachability and is done with here;
         // a reconciled catalog says the rows too, and goes on below.
         if matches!(&event, ManagedEvent::RemoteRecovered) {
-            return;
+            return applied;
         }
-        if applied.news_of_outlook {
-            self.apply_managed_event(event, &applied);
+        if outlook == self.model.outlook()
+            || outlook == self.model.open_origin()
+            || applied.ended.is_some()
+        {
+            self.apply_managed_event(outlook, event, &applied);
         } else if event.moves_the_session_catalog() {
             if self.model.sidebar().includes_origin(outlook) {
                 self.apply_sidebar_catalog_event(outlook, &event);
             }
             self.session_picker.take_catalog_event(outlook, &event);
         }
+        applied
     }
 
     /// Whether a Session a Transcript entry leads into — the Sidekick's that
@@ -2085,26 +2024,6 @@ impl TuiState {
                 .retain_origin(origin, &snapshot.session_ids),
             _ => {}
         }
-    }
-
-    /// Drops one Origin's rows from the listings, which both a Remote that
-    /// stopped answering and one whose Pairing ended leave behind.
-    fn drop_origin_rows(&mut self, outlook: &Origin) {
-        // A Remote this Client can no longer reach at all is past recovering:
-        // leaving it in hand would go on refusing everything bound for it long
-        // after a new Pairing had made it reachable again.
-        self.apply_event(ClientEvent::OriginGone(outlook.clone()));
-        self.sidebar.end_origin(self.model.sidebar_mut(), outlook);
-        self.session_picker.end_origin(outlook);
-    }
-
-    /// Everything this Client held for a Remote it can no longer reach at all.
-    /// Reaching it again takes a new Invite, so nothing remembered per Outlook
-    /// survives its Pairing.
-    fn end_pairing_memories(&mut self, outlook: &Origin) {
-        self.drop_origin_rows(outlook);
-        self.model.landing_mut().forget(outlook);
-        self.apply_event(ClientEvent::PairingEnded(outlook.clone()));
     }
 
     /// Drops TUI-only per-Origin memories for a removed Remote without
@@ -2155,10 +2074,6 @@ impl TuiState {
         self.subagent_picker.rename_origins(renames);
         self.aside.rename_origins(renames);
         self.visual_exports.rename_origins(renames);
-    }
-
-    fn settle_remote_failure(&mut self, message: String) {
-        self.apply_event(ClientEvent::RemoteFailed(message));
     }
 
     /// Advances a recovering Remote past the 1-second threshold to subdued
@@ -2637,7 +2552,9 @@ impl TuiState {
                 .expire_review("The order changed. Verify the machine again.".into());
         }
     }
-    fn apply_managed_event(&mut self, event: ManagedEvent, applied: &Applied) {
+    /// What an event of `origin`'s Server, this machine's own or a Remote's,
+    /// comes to beyond what the model took of it.
+    fn apply_managed_event(&mut self, origin: &Origin, event: ManagedEvent, applied: &Applied) {
         if matches!(
             event,
             ManagedEvent::ServerShutdown(_) | ManagedEvent::Fatal(_)
@@ -2670,9 +2587,8 @@ impl TuiState {
         // the ask is what carries everything the change does not say — a new
         // Session's Title and Workspace, and the last activity the server
         // moves as a Session is unsettled, most of all.
-        let outlook = self.model.outlook().clone();
-        self.apply_sidebar_catalog_event(&outlook, &event);
-        self.session_picker.take_catalog_event(&outlook, &event);
+        self.apply_sidebar_catalog_event(origin, &event);
+        self.session_picker.take_catalog_event(origin, &event);
         // Whichever event ended the open Session, the TUI gives up what it
         // kept of it: a Server's answer ends one its catalog reported
         // missing while it was away, as a deletion or a reconciled catalog
@@ -2692,7 +2608,7 @@ impl TuiState {
                 // and says nothing where none stand. Nothing in hand is given
                 // up for that: one that has ended says so as it is answered.
                 self.connect_overlay.forget_offers();
-                if *self.model.outlook() == Origin::Local {
+                if *self.model.workspace_picker().origin() == Origin::Local {
                     self.model
                         .workspace_picker_mut()
                         .adopt_workspace_paths(health.workspace_paths.clone());
@@ -2712,6 +2628,7 @@ impl TuiState {
                     self.serve_overlay.server_replaced();
                     self.questionnaires.discard_origin(&Origin::Local);
                     self.forget_route_resolutions();
+                    self.cancel_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
                     self.sync_composer_completion();
                 }
                 if applied.landing_selection_taken {
@@ -2749,7 +2666,7 @@ impl TuiState {
                 }
             }
             // The lifecycle stream is the local server's, so the catalog it
-            // pushes is the Local Outlook's whichever Outlook is on screen.
+            // pushes is this machine's, whatever is on screen.
             ManagedEvent::ModelCatalog(catalog) => {
                 self.model_picker.adopt_catalog(Origin::Local, catalog);
                 self.refresh_onboarding(Heard::Catalog);
@@ -2759,13 +2676,14 @@ impl TuiState {
                     self.read_providers();
                 }
             }
-            ManagedEvent::SkillCatalogUpdated(catalog) => {
+            ManagedEvent::SkillCatalogUpdated(catalog) if origin == self.model.open_origin() => {
                 let request = SkillCatalogRequest {
                     provider: catalog.provider.clone(),
                     execution_directory: catalog.execution_directory.clone(),
                 };
                 self.load_skill_catalog(request, catalog);
             }
+            ManagedEvent::SkillCatalogUpdated(_) => {}
             // The local Server refuses its own Clients nothing so; a Remote's
             // refusal is taken in `apply_origin_catalog`.
             ManagedEvent::Recovering(_) | ManagedEvent::ServerShutdown(_) => {
@@ -2783,9 +2701,7 @@ impl TuiState {
             // The local Server is never newer than this Client, whose wire to
             // it matches exactly, so its catalog has nothing to pass over.
             ManagedEvent::ChangeSkipped => {}
-            // The managed catalog stream is the local Server's, so the
-            // listing it pushes is the Local Outlook's whichever Outlook is
-            // on screen; a Remote's is taken in `apply_origin_catalog`.
+            // The model keeps the Workspaces every Origin lists.
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             ManagedEvent::ServingListener(..)
@@ -2797,16 +2713,17 @@ impl TuiState {
                 .application_notice
                 .receive_identity_notices(self.model.notices().active()),
             ManagedEvent::PairBack(offers) => self.receive_offers(offers),
-            ManagedEvent::RemoteFailed { message, .. } => self.settle_remote_failure(message),
-            // The Application carries out what the Remotes listed changed,
-            // whichever Outlook is turned to; and a Remote no longer held is
-            // the listing's to say what became of.
-            ManagedEvent::Remotes(_) | ManagedEvent::RemoteRemoved => {}
+            // The Application carries out what the Remotes listed changed and
+            // what one that ended leaves; and a Remote no longer held is the
+            // listing's to say what became of.
+            ManagedEvent::RemoteFailed { .. }
+            | ManagedEvent::Remotes(_)
+            | ManagedEvent::RemoteRemoved => {}
             // The model reaches Sessions another Server names on this one
             // by it, and the Aside follows the model's Pairings.
             ManagedEvent::OwnFingerprint(_) => {}
             // The Peers are the model's to hold, and `/serve` followed them
-            // already, whichever Outlook is turned to.
+            // already.
             ManagedEvent::Peers(_) => {}
             // The model took how the updater stands; what `/update` wants of
             // it, and an apply it began, are asked for here.
@@ -2821,7 +2738,7 @@ impl TuiState {
             | ManagedEvent::SessionCreated(_) => {}
             ManagedEvent::SessionDeleted(deleted) => {
                 self.questionnaires.discard_session(&SessionReference {
-                    origin: self.model.outlook().clone(),
+                    origin: origin.clone(),
                     session_id: deleted.session_id,
                 });
             }
@@ -2842,6 +2759,9 @@ impl TuiState {
             // listings what a Session links.
             ManagedEvent::BranchPullRequestChanged(_)
             | ManagedEvent::SessionLinkedPullRequestsChanged(_) => {}
+            ManagedEvent::WorkspaceIconChanged(_)
+            | ManagedEvent::WorkspaceDescriptionChanged(_)
+                if origin != self.model.outlook() => {}
             ManagedEvent::WorkspaceIconChanged(changed) => {
                 // Both listings and the model's Workspace Picker already took this.
                 for workspace in self.landing_workspaces_mut() {
@@ -2935,8 +2855,8 @@ impl TuiState {
 
     /// Opens Onboarding once the Client holds both its own Server's word that
     /// it has not been onboarded and the effective-settings snapshot, and only
-    /// while the Outlook is Local: a Remote's Onboarding is its own Server's
-    /// affair, so a Client viewing one offers it on turning back. Once the
+    /// while the Landing stands on this machine: a Remote's Onboarding is its
+    /// own Server's affair, so it is offered as the Landing comes back. Once the
     /// reader has taken it here, it is never offered again unasked.
     fn offer_onboarding(&mut self) {
         if self.local_onboarded == Some(false)
@@ -2957,8 +2877,8 @@ impl TuiState {
     }
 
     /// Opens Onboarding at its first step with the values in force in place.
-    /// Onboarding settles the Client's own Server whichever Outlook is on
-    /// screen, so the Models it offers are that Server's too.
+    /// Onboarding settles the Client's own Server whatever is on screen, so
+    /// the Models it offers are that Server's too.
     fn open_onboarding(&mut self, opening: Opening) {
         let escape = self.wsl_escape_hatch();
         self.onboarding.open(
@@ -3114,10 +3034,9 @@ impl TuiState {
     /// What the TUI does between the model's two steps of a landing, and the
     /// second step.
     fn finish_landing(&mut self, taken: SessionEventTaken) -> Result<SessionEventTaken> {
-        // The update came from the Server the open Session lives on, which a
-        // remote Subagent opened inside a tree spanning Servers keeps apart
-        // from the Outlook; passing over a change says that Server is newer,
-        // whether or not the rest of it lands.
+        // The update came from the Server the open Session lives on; passing
+        // over a change says that Server is newer, whether or not the rest of
+        // it lands.
         if taken.passed_over_a_change {
             let origin = self.model.open_origin().clone();
             self.note_newer_server(&origin);
@@ -3144,41 +3063,25 @@ impl TuiState {
         Ok(taken)
     }
 
-    /// Takes the Client's current Workspace to where the open Session now
-    /// works, after it Moved out of `left`, so the Session being viewed never
-    /// vanishes from view: the next Landing opens there, and a Sidebar
-    /// narrowed to the Workspace it left is narrowed to its new one. A
-    /// Subagent's Session is grouped under its parent's, so its Move takes
-    /// nothing with it.
-    ///
-    /// The Workspace and the reading of its Worktrees are the Server's to
-    /// give, so the Client asks it to resolve the destination as the
-    /// Workspace Picker would, remembering the directory the Session works
-    /// in, and stands there once it answers.
+    /// Keeps the Session being viewed in view as it Moves out of `left`: a
+    /// Sidebar narrowed to the Workspace it left is narrowed to its new one.
+    /// The Landing stands where the reader chose. A Subagent's Session is
+    /// grouped under its parent's, so its Move takes nothing with it.
     fn follow_move(&mut self, left: &crate::protocol::WorkspaceId) {
         // Any Session's Move leaves the picker open on it saying where it stood.
         self.move_picker_stale = true;
         if self.model.is_subagent_session() {
             return;
         }
-        let Some(session) = self
+        let Some(workspace) = self
             .model
             .open()
             .projection()
-            .map(|projection| &projection.snapshot().session)
+            .map(|projection| projection.snapshot().session.workspace.clone())
         else {
             return;
         };
-        let origin = self.model.outlook().clone();
-        let workspace = session.workspace.clone();
-        let execution_directory = session.execution_directory.clone();
-        self.move_follow = Some(ResolveWorkspaceRequest {
-            checkout_id: None,
-            remembered_execution_directory: Some(execution_directory),
-            workspace_id: Some(workspace.id.clone()),
-            base: None,
-            path: workspace.path.clone(),
-        });
+        let origin = self.model.open_origin().clone();
         self.sidebar
             .follow_move(self.model.sidebar_mut(), &origin, left, workspace);
     }
@@ -3204,27 +3107,29 @@ impl TuiState {
         ApplicationTransition::Continue
     }
 
-    /// Whether an attach answered for `reference` lands here: a Session of
-    /// the Server the Outlook faces, or the one the main view's route names
-    /// on whichever Server it lives — a remote Subagent opened inside the
-    /// tree the reader is in.
+    /// Whether an attach answered for `reference` lands here: the Session the
+    /// route names, or one of a Server the reader is on already, whose route
+    /// waits until it is in hand. One of any other Server moved the route as it
+    /// was asked for, so an answer the route does not name is a stray.
     fn attaches_here(&self, reference: &SessionReference) -> bool {
-        reference.origin == *self.model.outlook() || self.model.open().route() == Some(reference)
+        self.model.open().route() == Some(reference)
+            || reference.origin == *self.model.open_origin()
+            || reference.origin == *self.model.outlook()
     }
 
-    fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<SessionEventTaken> {
-        // The route says where the Session lives, which is the Outlook's
-        // Server unless it was opened inside a tree spanning Servers.
-        let reference = self
-            .model
-            .open()
-            .route()
-            .filter(|route| route.session_id == snapshot.session.id)
-            .cloned()
-            .unwrap_or_else(|| self.model.in_outlook(snapshot.session.id));
+    fn apply_attached_session(
+        &mut self,
+        reference: &SessionReference,
+        snapshot: SessionSnapshot,
+    ) -> Result<SessionEventTaken> {
+        // The route says where the Session lives, so one that kept the route
+        // before it until it was in hand moves it now.
+        if self.model.open().route() != Some(reference) {
+            self.open_session_route(reference.clone());
+        }
         for questionnaire in super::questionnaire::pending(&snapshot) {
             self.questionnaires
-                .reconcile_submission(&reference, questionnaire.id, &snapshot);
+                .reconcile_submission(reference, questionnaire.id, &snapshot);
         }
         // Attaching takes the stream's events again, so a claim standing is
         // answered by the Session it lands.
@@ -5463,12 +5368,6 @@ pub enum ApplicationTransition {
         request_id: u64,
         request: ResolveWorkspaceRequest,
     },
-    /// Turn to a foreign listed Session's Origin, report it Viewed, and attach
-    /// it, while retaining the independent scopes of the listing surfaces.
-    TurnOutlookAndViewAndAttach {
-        session: SessionReference,
-        catalog_origins: HashSet<Origin>,
-    },
     /// Re-establish the live retrying subscription of an already-hydrated open
     /// Session under its Remote's new name, while reconciling Remote catalog
     /// streams.
@@ -6474,7 +6373,10 @@ impl Application {
             ApplicationEvent::Session(event) => {
                 if let SessionEvent::Snapshot(snapshot) = &event {
                     self.state.visual_previews.clear_transient_failures();
-                    let reference = self.state.model.in_outlook(snapshot.session.id);
+                    let reference = SessionReference::new(
+                        self.state.model.open_origin().clone(),
+                        snapshot.session.id,
+                    );
                     self.state.approvals.reconcile(&reference, snapshot);
                     for questionnaire in super::questionnaire::pending(snapshot) {
                         self.state.questionnaires.reconcile_submission(
@@ -6533,8 +6435,8 @@ impl Application {
                 reference,
                 snapshot,
             } => {
-                if !self.state.attaches_here(&reference)
-                    || reference.session_id != snapshot.session.id
+                if reference.session_id != snapshot.session.id
+                    || !self.state.attaches_here(&reference)
                 {
                     return Ok(ApplicationTransition::Continue);
                 }
@@ -6563,9 +6465,6 @@ impl Application {
                         "Could not open {}: {}",
                         opening.named, failure.error
                     ));
-                    return Ok(ApplicationTransition::Continue);
-                }
-                if !self.state.attaches_here(&reference) {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if self.state.model.open().route() == Some(&reference)
@@ -7213,7 +7112,14 @@ impl Application {
                 request_id,
                 result,
             } => {
-                if outlook != *self.state.model.outlook()
+                // Where the open Session might Move is its own Server's to
+                // say; everything else resolved is for the Landing.
+                let asked_of = match surface {
+                    WorkspaceResolutionSurface::MovePicker
+                    | WorkspaceResolutionSurface::MoveWorkspace => self.state.model.open_origin(),
+                    _ => self.state.model.outlook(),
+                };
+                if outlook != *asked_of
                     || !self.state.accept_workspace_resolution(surface, request_id)
                 {
                     return Ok(ApplicationTransition::Continue);
@@ -7230,13 +7136,6 @@ impl Application {
                             WorkspaceResolutionSurface::WorktreeList => {
                                 self.state.adopt_context(workspace.clone());
                                 self.state.model.worktree_picker_mut().load(workspace);
-                                Ok(ApplicationTransition::Continue)
-                            }
-                            WorkspaceResolutionSurface::Move => {
-                                self.state.stand_in(workspace);
-                                self.state.cancel_workspace_resolution(
-                                    WorkspaceResolutionSurface::Outlook,
-                                );
                                 Ok(ApplicationTransition::Continue)
                             }
                             WorkspaceResolutionSurface::MovePicker => {
@@ -7273,7 +7172,9 @@ impl Application {
                                 self.state.chosen_workspace = None;
                                 // Nor is the Landing still waiting, whatever
                                 // it told a reader who pressed Enter meanwhile.
-                                self.state.model.clear_composer_line();
+                                if self.state.model.open().route().is_none() {
+                                    self.state.model.clear_composer_line();
+                                }
                                 Ok(ApplicationTransition::Continue)
                             }
                             WorkspaceResolutionSurface::Sidekick => {
@@ -7297,12 +7198,8 @@ impl Application {
                                         (Workspace::directory(PathBuf::from(".")), None),
                                     );
                                 }
-                                self.state.model.say(error);
+                                self.state.model.say_at_landing(error);
                             }
-                            // The Session Moved whatever the answer, so the
-                            // Client goes on working where it stood; the
-                            // Session's own view already names where it is.
-                            WorkspaceResolutionSurface::Move => {}
                             // The ways out of the picker stand, so a Session
                             // whose directory has gone can still leave it.
                             WorkspaceResolutionSurface::MovePicker => {
@@ -7353,9 +7250,9 @@ impl Application {
                                 let name = self
                                     .state
                                     .workspace_name(self.state.model.outlook(), &chosen.path);
-                                self.state
-                                    .model
-                                    .say(format!("Could not open the {name} workspace: {error}"));
+                                self.state.model.say_at_landing(format!(
+                                    "Could not open the {name} workspace: {error}"
+                                ));
                             }
                         }
                         Ok(ApplicationTransition::Continue)
@@ -7987,9 +7884,8 @@ impl Application {
 
     /// Commands that begin a Turn or retarget the Agent wait for an in-flight
     /// Agent Selection update instead of racing it. Choosing a Workspace, or a
-    /// directory in the Directory Browser, is one of them: it opens the
-    /// Landing, which takes over the Agent Selection from the Session being
-    /// left. Choosing the Workspace Picker's Browse row only opens the
+    /// directory in the Directory Browser, is one of them: it leaves the
+    /// Session whose Selection is changing for the Landing. Choosing the Workspace Picker's Browse row only opens the
     /// browser, so it does not wait, and nor does a directory chosen for the
     /// list editor, which lands nowhere.
     fn defers_for_agent_selection(&self, command: &CommandId) -> bool {
@@ -8432,8 +8328,9 @@ impl Application {
                 ))
             }
             // A picker's choice is applied on the Server it was fetched from.
-            CommandId::SelectModel | CommandId::SelectWorkspace => {
-                Some(self.state.model.outlook().clone())
+            CommandId::SelectModel => Some(self.state.model.open_origin().clone()),
+            CommandId::SelectWorkspace => {
+                Some(self.state.model.workspace_picker().origin().clone())
             }
             // Interrupting a Turn, and promoting or withdrawing a Prompt it
             // has not started, are all asked of the Session's own Server.
@@ -8455,8 +8352,8 @@ impl Application {
 
     /// The Origin a semantic command acts on, if its work goes to a Server at
     /// all. The subject decides which Origin: a command naming a Session, an
-    /// Origin, or a Workspace acts on that one, and everything else acts on
-    /// the Outlook's.
+    /// Origin, or a Workspace acts on that one, and everything else acts where
+    /// the shared model says.
     fn semantic_origin(&self, id: SemanticCommandId, subject: &SemanticSubject) -> Option<Origin> {
         if super::commands::descriptor(id).reach != super::commands::SemanticReach::Origin {
             return None;
@@ -8466,12 +8363,13 @@ impl Application {
         if id == SemanticCommandId::DirectoryBrowserChoose && !self.state.browser_choice_lands() {
             return None;
         }
-        Some(match subject {
-            SemanticSubject::Session(reference) => reference.origin.clone(),
-            SemanticSubject::Origin(outlook) => outlook.clone(),
-            SemanticSubject::Workspace { origin, .. } => origin.clone(),
-            _ => self.state.model.outlook().clone(),
-        })
+        match subject {
+            SemanticSubject::Session(reference) => Some(reference.origin.clone()),
+            SemanticSubject::Origin(origin) | SemanticSubject::Workspace { origin, .. } => {
+                Some(origin.clone())
+            }
+            _ => self.state.model.origin_bound_for(id).cloned(),
+        }
     }
 
     /// Handles the composer editing commands routed here; any other command
@@ -8926,18 +8824,15 @@ impl Application {
         }
     }
 
-    /// Turns the Outlook toward `outlook`, whose Landing says why none of its
-    /// Sessions are listed; where it is turned there already, its Landing.
-    fn face_outlook(&mut self, outlook: Origin) -> ApplicationTransition {
-        self.state
-            .sidebar
-            .hand_back_keys(self.state.model.sidebar());
-        if *self.state.model.outlook() == outlook {
+    /// Shows the Landing on `origin`, the machine the reader chose to begin
+    /// on, moving it there where it stands elsewhere.
+    pub(super) fn begin_on(&mut self, origin: Origin) -> ApplicationTransition {
+        if *self.state.model.outlook() == origin {
             return self.open_landing();
         }
-        self.state.turn_outlook(outlook.clone());
+        self.state.turn_outlook(origin.clone());
         ApplicationTransition::TurnOutlook {
-            outlook,
+            outlook: origin,
             catalog_origins: self.state.catalog_origins(),
         }
     }
@@ -9052,7 +8947,7 @@ impl Application {
                         self.state.workspace_picker.close_menu();
                         self.state.workspace_picker.window.open();
                         return ApplicationTransition::ListWorkspaces(
-                            self.state.model.workspace_picker_mut().open(purpose),
+                            self.state.model.open_workspace_picker(purpose),
                         );
                     }
                     Some(WorktreePickerRow::Browse) | None => {}
@@ -9375,8 +9270,7 @@ impl Application {
         let request = self
             .state
             .model
-            .workspace_picker_mut()
-            .open(DestinationPurpose::Landing);
+            .open_workspace_picker(DestinationPurpose::Landing);
         self.state.close_composer_mode();
         ApplicationTransition::ListWorkspaces(request)
     }
@@ -9508,15 +9402,12 @@ impl Application {
         }
     }
 
-    /// Opens the Directory Browser, on the Server the Outlook is turned toward:
-    /// at the directory the Landing would begin a Session in, or for a Move at
-    /// where the Session stands. Opened over the Workspace Picker — by its
-    /// Browse row or its key — or from the Move picker's row, it stands in that
-    /// picker's place, which steps aside until the browser is done. For a Move
-    /// the Outlook's Server is the Session's Origin, since turning the Outlook
-    /// leaves the Session it viewed.
+    /// Opens the Directory Browser: on the Landing's Server at the directory it
+    /// would begin a Session in, or for a Move on the Session's own at where it
+    /// stands. Opened over the Workspace Picker — by its Browse row or its key —
+    /// or from the Move picker's row, it stands in that picker's place, which
+    /// steps aside until the browser is done.
     fn open_directory_browser(&mut self) -> ApplicationTransition {
-        let outlook = self.state.model.outlook().clone();
         let provenance = if self.state.model.worktree_picker().open
             && self.state.model.worktree_picker().is_moving()
             && let Some(purpose) = self.state.model.worktree_picker().purpose().cloned()
@@ -9534,13 +9425,13 @@ impl Application {
         } else {
             DirectoryBrowserProvenance::Standalone(DestinationPurpose::Landing)
         };
-        let moving = provenance
-            .purpose()
-            .is_some_and(DestinationPurpose::is_move);
-        let execution_directory = moving
-            .then(|| self.state.open_session_directory())
-            .flatten()
-            .unwrap_or_else(|| self.state.browse_root(&outlook));
+        let (outlook, stands_in) = match provenance.purpose() {
+            Some(DestinationPurpose::Move { session }) => {
+                (session.origin.clone(), self.state.open_session_directory())
+            }
+            Some(DestinationPurpose::Landing) | None => (self.state.model.outlook().clone(), None),
+        };
+        let execution_directory = stands_in.unwrap_or_else(|| self.state.browse_root(&outlook));
         let ask =
             self.state
                 .model
@@ -9856,19 +9747,9 @@ impl Application {
                 let Some(target) = self.state.session_picker.begin_attach() else {
                     return ApplicationTransition::Continue;
                 };
-                if target.origin == *self.state.model.outlook() {
-                    self.state.session_picker.close();
-                    self.state.open_session_route(target.clone());
-                    return ApplicationTransition::ViewAndAttachSession(target);
-                }
-                let Some(context) = self.state.session_picker.context_of(&target) else {
-                    return ApplicationTransition::Continue;
-                };
-                self.state.turn_outlook_for_session(target.clone(), context);
-                return ApplicationTransition::TurnOutlookAndViewAndAttach {
-                    catalog_origins: self.state.catalog_origins(),
-                    session: target,
-                };
+                self.state.session_picker.close();
+                self.state.open_session_route(target.clone());
+                return ApplicationTransition::ViewAndAttachSession(target);
             }
             CommandId::CloseSessionPicker => self.edit_session_picker(SessionPicker::close),
             _ => {}
@@ -9929,23 +9810,13 @@ impl Application {
                         // Enter and a press both arrive here, so both open the
                         // Session the same way: the route moves now and the
                         // attach follows it.
-                        SidebarActivation::Attach { session, context } => {
-                            if session.origin == *self.state.model.outlook() {
-                                self.state.open_session_route(session.clone());
-                                ApplicationTransition::ViewAndAttachSession(session)
-                            } else {
-                                self.state
-                                    .turn_outlook_for_session(session.clone(), *context);
-                                ApplicationTransition::TurnOutlookAndViewAndAttach {
-                                    catalog_origins: self.state.catalog_origins(),
-                                    session,
-                                }
-                            }
+                        SidebarActivation::Attach(session) => {
+                            self.state.open_session_route(session.clone());
+                            ApplicationTransition::ViewAndAttachSession(session)
                         }
                         SidebarActivation::NewSession => {
                             return self.new_session_from_sidebar();
                         }
-                        SidebarActivation::TurnOutlook(outlook) => self.face_outlook(outlook),
                     },
                 );
             }
@@ -10545,6 +10416,13 @@ impl Application {
             // is still the one in view.
             SemanticCommandId::SessionNew => {
                 self.state.forget_route_resolutions();
+                // Asked for on the Landing itself, it says the reader is not
+                // going to a Workspace still being read there; from a Session
+                // it comes back to what was chosen.
+                if self.state.model.open().route().is_none() {
+                    self.state
+                        .cancel_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
+                }
                 self.state.opening_led = None;
                 self.state.let_go_of_any_claim();
             }
@@ -10875,9 +10753,8 @@ impl Application {
 
     /// Opens the `place`-th of the Sessions the open Usage Metrics view lists
     /// as costing the most, closing the view, as a Sidebar row opens one: it
-    /// lives on the machine the report naming it was read from, which the
-    /// Outlook turns toward where it faces another. The Session already open
-    /// is only uncovered.
+    /// lives on the machine the report naming it was read from. The Session
+    /// already open is only uncovered.
     fn open_metrics_session(&mut self, place: usize) -> ApplicationTransition {
         let view = &mut self.state.metrics_view;
         let Some(session) = view.is_open().then(|| view.top_session(place)).flatten() else {
@@ -10886,9 +10763,6 @@ impl Application {
         view.close();
         if self.state.settled_open_session() == Some(&session) {
             return ApplicationTransition::Continue;
-        }
-        if session.origin != *self.state.model.outlook() {
-            return self.open_across_outlook(session);
         }
         self.state.open_session_route(session.clone());
         ApplicationTransition::ViewAndAttachSession(session)
@@ -11143,13 +11017,13 @@ impl Application {
 
     /// Carries out what the Client's own Server's listing of its Remotes
     /// changed, whichever Client or command changed it. A Remote removed ends
-    /// as its Pairing does, and where the Outlook was turned toward it, the
-    /// reader is told so on this machine's Landing. A Remote renamed is
-    /// re-keyed in one atomic pass across the model and TUI — keeping open
-    /// Sessions, drafts, and in-flight Prompts intact — and one gained joins
-    /// the Session listings; nothing is said of either.
+    /// as its Pairing does, for the open Session and the Landing alike where
+    /// either stood there. A Remote renamed is re-keyed in one atomic pass
+    /// across the model and TUI — keeping open Sessions, drafts, and in-flight
+    /// Prompts intact — and one gained joins the Session listings; nothing is
+    /// said of either.
     fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
-        let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
+        let mut applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
         if matches!(
             self.state.icon_picker.target(),
             Some(IconPickerTarget::Remote(_))
@@ -11169,13 +11043,10 @@ impl Application {
         }
 
         self.state.know_remote_icons(&remotes);
-        let changed = applied.remotes.unwrap_or_default();
+        let changed = applied.remotes.take().unwrap_or_default();
         self.state
             .connect_overlay
             .take_remotes(remotes.clone(), &changed);
-        if let Some(reference) = &applied.ended {
-            self.state.session_interactions.remove(reference);
-        }
         // Purge removed Remotes' TUI-only memories BEFORE re-keying renamed
         // Remotes, matching the model's remove-before-rename order so a
         // coalesced `remove(X) + rename(Y -> X)` never wipes live Y.
@@ -11186,91 +11057,69 @@ impl Application {
             self.state
                 .purge_removed_tui_origin(&Origin::Remote(name.clone()));
         }
-        let mut turned = if let Some(outlook_removed) = &changed.outlook_removed {
-            self.state
-                .finish_turning_to_local_after_removal(applied.left_behind);
-            self.state
-                .settle_remote_failure(outlook_removed.message.clone());
-            self.state.sync_composer_completion();
-            Some(ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
-                catalog_origins: self.state.catalog_origins(),
-            })
-        } else {
-            None
-        };
+        let mut asks = Vec::from_iter(self.after_remote_ended(&mut applied));
         let renames = shaman_client_model::remotes::RemoteRenames::from_renamed(&changed.renamed);
         self.state.rename_outlook_memories(&renames);
-        if let Some(outlook_renamed) = &changed.outlook_renamed
-            && let Some(session) = &outlook_renamed.open_session
-        {
-            let catalog_origins = self.state.catalog_origins();
-            turned = Some(if outlook_renamed.hydrated {
+        if let Some(renamed) = changed.open_renamed {
+            asks.push(if renamed.hydrated {
                 ApplicationTransition::FollowRenamedSession {
-                    catalog_origins,
-                    session: session.clone(),
+                    catalog_origins: self.state.catalog_origins(),
+                    session: renamed.session,
                 }
             } else {
-                ApplicationTransition::TurnOutlookAndViewAndAttach {
-                    catalog_origins,
-                    session: session.clone(),
-                }
+                ApplicationTransition::ViewAndAttachSession(renamed.session)
             });
         }
         let mut requests = self.state.model.sidebar_mut().take_remotes(&remotes);
-        let mut asks = self.state.session_picker.take_remotes(&remotes);
-        asks.extend(self.state.session_picker.take_listing_requests());
-        requests.extend(self.picker_asks_allowed(asks));
-        let reconciled = ApplicationTransition::ReconcileCatalogOrigins {
+        let mut listings = self.state.session_picker.take_remotes(&remotes);
+        listings.extend(self.state.session_picker.take_listing_requests());
+        requests.extend(self.picker_asks_allowed(listings));
+        // What the Remotes that ended leave goes first, and the streams and
+        // listings what else the listing changed asks for go after it.
+        asks.push(ApplicationTransition::ReconcileCatalogOrigins {
             catalog_origins: self.state.catalog_origins(),
             requests,
-        };
-        let Some(turned) = turned else {
-            return reconciled;
-        };
-        // The turn goes first, and the streams and listings what else the
-        // listing changed asks for go after it.
-        self.state.asked_again.push(reconciled);
-        turned
+        });
+        let first = asks.remove(0);
+        self.state.asked_again.extend(asks);
+        first
     }
 
-    /// The one path a Pairing's end takes, whether the Remote revoked it or
-    /// this user removed it: an Outlook turned toward it leaves first, so the
-    /// turn's own bookkeeping cannot re-remember what is about to go, then
-    /// its rows leave every listing and the memories held for that Outlook go
-    /// with them.
-    fn end_pairing(&mut self, outlook: &Origin, message: &str) -> ApplicationTransition {
-        let was_current = *outlook == *self.state.model.outlook();
-        if was_current {
-            self.leave_current_remote(outlook, message);
+    /// Lets the TUI follow what the model did as a Remote ended, and answers
+    /// what that asks first: the open Session, where it lived there, is let go
+    /// of, and the Landing, where it stood there, is on this machine. A
+    /// Session open elsewhere stays as it is.
+    fn after_remote_ended(&mut self, applied: &mut Applied) -> Option<ApplicationTransition> {
+        self.state
+            .report_attachments_left_behind(std::mem::take(&mut applied.left_behind));
+        let Some(sent_home) = &applied.landing_sent_home else {
+            return applied
+                .ended
+                .is_some()
+                .then_some(ApplicationTransition::SessionEnded);
+        };
+        if self.state.model.open().route().is_some()
+            && let Some(name) = sent_home.origin.remote_name()
+        {
+            self.state
+                .application_notice
+                .receive_landing_sent_home(name, sent_home.reason);
         }
-        self.state.end_pairing_memories(outlook);
-        self.state.sync_composer_completion();
-        if was_current {
-            return ApplicationTransition::TurnOutlook {
+        self.state.landing_sent_home();
+        if self.state.model.open().route().is_none() || applied.stepped_back.is_some() {
+            return Some(ApplicationTransition::TurnOutlook {
                 outlook: Origin::Local,
                 catalog_origins: self.state.catalog_origins(),
-            };
+            });
         }
-        ApplicationTransition::ReconcileCatalogOrigins {
-            catalog_origins: self.state.catalog_origins(),
-            requests: self.take_session_listing_requests(),
-        }
-    }
-
-    /// Turns the Outlook back to this Client's own Server because the Remote
-    /// it was turned toward can no longer be worked in: whatever was about to
-    /// be submitted there fails with `message`, and an open Session's composer
-    /// and interaction state come home rather than stranding.
-    fn leave_current_remote(&mut self, outlook: &Origin, message: &str) {
-        let applied = self.state.apply_letting_go(ClientEvent::RemoteLeft {
-            origin: outlook.clone(),
-            message: message.to_owned(),
-        });
-        if let Some(reference) = &applied.ended {
-            self.state.session_interactions.remove(reference);
-        }
-        self.state.turn_outlook(Origin::Local);
+        let surface = WorkspaceResolutionSurface::Outlook;
+        self.pending_workspace_resolution(surface)
+            .map(|request_id| ApplicationTransition::ResolveWorkspace {
+                outlook: Origin::Local,
+                surface,
+                request_id,
+                request: self.current_workspace_request(),
+            })
     }
 
     fn handle_origin_catalog(
@@ -11278,37 +11127,36 @@ impl Application {
         outlook: Origin,
         event: ManagedEvent,
     ) -> Result<ApplicationTransition> {
-        if let ManagedEvent::RemoteFailed { status, message } = &event {
-            let is_current = outlook == *self.state.model.outlook();
+        if let ManagedEvent::RemoteFailed { status, .. } = event {
             let Some(name) = outlook.remote_name().map(str::to_owned) else {
                 return Ok(ApplicationTransition::Continue);
             };
             self.leave_metrics_machine(&outlook);
-            if is_current {
-                self.state.connect_overlay.remote_failed(&name, *status);
+            let mut applied = self.state.apply_origin_catalog(&outlook, event);
+            let stood_there = applied.ended.is_some() || applied.landing_sent_home.is_some();
+            if stood_there {
+                self.state.connect_overlay.remote_failed(&name, status);
             }
-            if *status == crate::protocol::RemoteStatus::Revoked {
-                let transition = self.end_pairing(&outlook, message);
-                if is_current {
-                    self.state.settle_remote_failure(message.clone());
-                }
-                return Ok(transition);
+            if status == crate::protocol::RemoteStatus::Revoked {
+                self.state.purge_removed_tui_origin(&outlook);
+            } else {
+                self.state.model_picker.forget_origin(&outlook);
+                self.state
+                    .sidebar
+                    .end_origin(self.state.model.sidebar_mut(), &outlook);
+                self.state.session_picker.end_origin(&outlook);
             }
-            self.state.model.model_picker_mut().forget_origin(&outlook);
-            self.state.drop_origin_rows(&outlook);
-            if !is_current {
-                return Ok(ApplicationTransition::ReconcileCatalogOrigins {
-                    catalog_origins: self.state.catalog_origins(),
-                    requests: self.take_session_listing_requests(),
-                });
-            }
-            self.leave_current_remote(&outlook, message);
-            self.state.settle_remote_failure(message.clone());
+            let first = self.after_remote_ended(&mut applied);
             self.state.sync_composer_completion();
-            return Ok(ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
+            let reconciled = ApplicationTransition::ReconcileCatalogOrigins {
                 catalog_origins: self.state.catalog_origins(),
-            });
+                requests: self.take_session_listing_requests(),
+            };
+            let Some(first) = first else {
+                return Ok(reconciled);
+            };
+            self.state.asked_again.push(reconciled);
+            return Ok(first);
         }
         let had_session = self.state.model.open().projection().is_some();
         self.state.apply_origin_catalog(&outlook, event);
@@ -11320,7 +11168,7 @@ impl Application {
     }
 
     /// Whether an Origin-stamped catalog event can change client state now.
-    /// The current Outlook takes every event; a background Origin participates
+    /// The Landing's and the open Session's take every event; another participates
     /// only while a listing includes it, for catalog movement and the Remote
     /// reachability transitions represented beside its cached rows — or, for
     /// its Model Catalog alone, while the Aside names a Session there.
@@ -11338,8 +11186,9 @@ impl Application {
             .contains(outlook);
         let mentioning = self.state.composer_completion.completing_model();
         outlook == self.state.model.outlook()
+            || outlook == self.state.model.open_origin()
             || (mentioning && event.changes_model_mentions())
-            // That an Origin is newer is said whichever Outlook is turned to.
+            // That an Origin is newer is said wherever the Landing stands.
             || matches!(event, ManagedEvent::ChangeSkipped)
             || matches!(event, ManagedEvent::WorkspaceListing(_))
             || (matches!(event, ManagedEvent::ModelCatalog(_))
@@ -11364,7 +11213,7 @@ impl Application {
     ) -> Result<ApplicationTransition> {
         let closes_picker = self.state.session_picker.attaching_to(&reference);
         let answers_sidebar = self.state.sidebar.attaching_to(&reference);
-        let taken = self.state.apply_attached_session(snapshot)?;
+        let taken = self.state.apply_attached_session(&reference, snapshot)?;
         if closes_picker {
             self.state.session_picker.close();
         }
@@ -11802,9 +11651,6 @@ impl Application {
                 // Leaving for another Session takes no selection along, so
                 // the press that asked is a way in and never a copy.
                 self.state.text_selection.set(None);
-                if session.origin != *self.state.model.outlook() {
-                    return self.open_across_outlook(session);
-                }
                 self.state.opening_led = Some(LedOpening {
                     session: session.clone(),
                     named,
@@ -11829,35 +11675,21 @@ impl Application {
         }
     }
 
-    /// Opens `session`, a Session of the tree the reader is in, on the
-    /// Server it lives on, which is not the one the Outlook faces: a remote
-    /// Subagent, or the Session a Subagent there steps back to. The Outlook
-    /// stays on the tree's heading Origin, so the Sidebar stays put and New
-    /// Session keeps its target; the route moves at once and the Session is
-    /// attached where it lives.
-    fn open_within_outlook(&mut self, session: SessionReference) -> ApplicationTransition {
-        self.state.open_session_route(session.clone());
-        ApplicationTransition::AttachSession(session)
-    }
-
-    /// Opens `session`, a top-level Session heading a tree of its own — a
-    /// Sidekick's, opened from a Prompt it sent — on the Server it lives on,
-    /// which is not the one the Outlook faces. The Outlook turns toward it as
-    /// opening a row of it does, toward the Workspace the
-    /// client remembers there, since that Session is now what the main view
-    /// is for.
-    pub(super) fn open_across_outlook(
+    /// Opens the Subagent `session`, or the Session one steps back to, as the
+    /// attach `opening` asks. The Transcript in view stands until it is in
+    /// hand, unless it lives on another Server than the one in view, or on one
+    /// that does not answer, where the route moves at once and says so.
+    fn open_in_tree(
         &mut self,
         session: SessionReference,
+        opening: impl FnOnce(SessionReference) -> ApplicationTransition,
     ) -> ApplicationTransition {
-        self.state.turn_outlook_for_session(
-            session.clone(),
-            crate::protocol::ResolvedWorkspace::directory(PathBuf::from(".")),
-        );
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            catalog_origins: self.state.catalog_origins(),
-            session,
+        if session.origin != *self.state.model.open_origin()
+            || self.state.is_unreachable(&session.origin)
+        {
+            self.state.open_session_route(session.clone());
         }
+        opening(session)
     }
 
     /// What takes the keys of `/serve`'s overlay, where it has them.
@@ -12444,15 +12276,12 @@ impl Application {
                 self.state
                     .connect_overlay
                     .close(&mut self.state.model.discovery);
-                if *self.state.model.outlook() == outlook {
+                let shown = self.state.model.open().route().is_none()
+                    && self.state.model.provisional().is_none();
+                if shown && *self.state.model.outlook() == outlook {
                     return Ok(ApplicationTransition::Continue);
                 }
-                self.state.turn_outlook(outlook.clone());
-                let catalog_origins = self.state.catalog_origins();
-                Ok(ApplicationTransition::TurnOutlook {
-                    outlook,
-                    catalog_origins,
-                })
+                Ok(self.begin_on(outlook))
             }
             SemanticCommandId::ConnectRestoreOrder => {
                 self.state.model.restore_invite_order();
@@ -13730,19 +13559,10 @@ impl Application {
             // The child Session is the command's subject, so an invocation
             // that names none has nothing to open and leaves the view put.
             // An Aside entry, a picker row or a Transcript row may name one on
-            // another Server than the Outlook's, which opens inside the tree
-            // the reader is in, the Outlook left where it is.
+            // another Server.
             SemanticCommandId::SubagentOpen => Ok(match invocation.subject {
-                SemanticSubject::Session(session)
-                    if session.origin != *self.state.model.outlook() =>
-                {
-                    self.open_within_outlook(session)
-                }
                 SemanticSubject::Session(session) => {
-                    if self.state.is_unreachable(&session.origin) {
-                        self.state.open_session_route(session.clone());
-                    }
-                    ApplicationTransition::AttachSession(session)
+                    self.open_in_tree(session, ApplicationTransition::AttachSession)
                 }
                 SemanticSubject::View
                 | SemanticSubject::ScreenPosition(_)
@@ -13791,18 +13611,13 @@ impl Application {
             // and in a peer-owned Subagent's Session opened apart from its
             // parent's tree, the command has nowhere to go and leaves the view
             // put.
-            SemanticCommandId::SubagentLeave => Ok(self.state.model.open_subagent_parent().map_or(
-                ApplicationTransition::Continue,
-                |target| {
-                    if target.origin != *self.state.model.outlook() {
-                        return self.open_within_outlook(target);
-                    }
-                    if self.state.is_unreachable(&target.origin) {
-                        self.state.open_session_route(target.clone());
-                    }
-                    ApplicationTransition::ViewAndAttachSession(target)
-                },
-            )),
+            SemanticCommandId::SubagentLeave => Ok(self
+                .state
+                .model
+                .open_subagent_parent()
+                .map_or(ApplicationTransition::Continue, |target| {
+                    self.open_in_tree(target, ApplicationTransition::ViewAndAttachSession)
+                })),
             SemanticCommandId::SessionContext => {
                 self.state.close_composer_mode();
                 Ok(self.read_open_session_context())
@@ -14362,20 +14177,13 @@ impl Application {
             }
             SemanticCommandId::RemoteRetry => Ok(match invocation.subject {
                 SemanticSubject::Origin(outlook) => self.retry_origin(outlook),
-                // Naming no Origin means the Unreachable one in view: the one
-                // the Outlook is turned toward, or else the open Session's,
-                // which is what a key press and the banner's own affordance
-                // both mean by it.
+                // Naming no Origin means the one in view, which is what a key
+                // press and the banner's own affordance both mean by it.
                 SemanticSubject::View => {
                     if self.refuse_if_unavailable(SemanticCommandId::RemoteRetry) {
                         return Ok(ApplicationTransition::Continue);
                     }
-                    let origin = self
-                        .state
-                        .model
-                        .remote_retry_origin()
-                        .unwrap_or_else(|| self.state.model.outlook().clone());
-                    self.retry_origin(origin)
+                    self.retry_origin(self.state.model.open_origin().clone())
                 }
                 SemanticSubject::ScreenPosition(_)
                 | SemanticSubject::ComposerCursor(_)
@@ -14453,9 +14261,8 @@ impl Application {
         }
     }
 
-    /// Opens the Landing: a cleared composer standing ready for the first
-    /// Prompt of a Session in the Workspace this client works in, carrying
-    /// over whatever Agent was chosen for the Session being left.
+    /// Opens the Landing as it was left: where it stands, the Agent chosen
+    /// there and the draft written there.
     ///
     /// A Session open when it opens is left where it stands — still listed,
     /// and still working if it is mid-Turn. Only this client stops watching
@@ -15729,31 +15536,6 @@ impl Application {
             .collect()
     }
 
-    /// The resolution the Client's current Workspace follows the open
-    /// Session's Move by, where a Move has been heard since last asked.
-    pub fn take_move_follow(&mut self) -> ApplicationTransition {
-        let Some(request) = self.state.move_follow.take() else {
-            return ApplicationTransition::Continue;
-        };
-        if self
-            .state
-            .model
-            .why_browsing_not_allowed(self.state.model.outlook())
-            .is_some()
-        {
-            return ApplicationTransition::Continue;
-        }
-        let request_id = self
-            .state
-            .begin_workspace_resolution(WorkspaceResolutionSurface::Move);
-        ApplicationTransition::ResolveWorkspace {
-            outlook: self.state.model.outlook().clone(),
-            surface: WorkspaceResolutionSurface::Move,
-            request_id,
-            request,
-        }
-    }
-
     /// The reading the Move picker needs where its Session has Moved beneath
     /// it, since the rows and the mark it drew say where it stood. Asked again
     /// rather than closed, so the reader keeps their place in the chain.
@@ -16306,6 +16088,12 @@ impl Application {
         self.state.model.outlook()
     }
 
+    /// The Server of what is in view: the open Session's, and otherwise the
+    /// Landing's.
+    pub(super) fn origin_in_view(&self) -> &Origin {
+        self.state.model.open_origin()
+    }
+
     pub(super) fn resolve_origin(&self, origin: &Origin) -> Origin {
         self.state.model.remotes().resolve_origin(origin)
     }
@@ -16370,7 +16158,9 @@ impl Application {
         self.state
             .skill_catalog
             .as_ref()
-            .is_some_and(|(loaded, _)| loaded == request)
+            .is_some_and(|(origin, loaded, _)| {
+                origin == self.state.model.open_origin() && loaded == request
+            })
     }
 
     /// Every Origin still owed its grace period, which is what the runtime

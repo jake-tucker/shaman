@@ -913,7 +913,7 @@ impl RunLoop {
             }
             Transition::RefreshSkills(request) => {
                 asks.push(runtime(RuntimeRequest::RefreshSkills {
-                    outlook: self.application.outlook().clone(),
+                    outlook: self.application.origin_in_view().clone(),
                     request,
                 }));
             }
@@ -958,13 +958,6 @@ impl RunLoop {
                     request_id,
                     request,
                 }));
-            }
-            Transition::TurnOutlookAndViewAndAttach {
-                session,
-                catalog_origins,
-            } => {
-                asks.push(runtime(RuntimeRequest::TurnOutlook { catalog_origins }));
-                asks.push(runtime(RuntimeRequest::ViewAndAttach(session)));
             }
             Transition::FollowRenamedSession {
                 session,
@@ -1141,14 +1134,12 @@ impl RunLoop {
         }
     }
 
-    /// Takes the Client's current Workspace along with a Move the open Session
-    /// has been heard to make, however it was heard: on its stream, in a
-    /// snapshot it was attached or reconciled to, or in a Session just created.
-    /// Called once per loop iteration, so no event can leave one unasked.
-    fn sync_move_follow(&mut self) {
+    /// Reads the Move picker afresh after a Move the open Session has been
+    /// heard to make, however it was heard: on its stream, in a snapshot it was
+    /// attached or reconciled to, or in a Session just created. Called once per
+    /// loop iteration, so no event can leave one unasked.
+    fn sync_move_picker(&mut self) {
         let mut asks = Vec::new();
-        let follow = self.application.take_move_follow();
-        self.asks_for(follow, &mut asks);
         let read = self.application.take_move_picker_read();
         self.asks_for(read, &mut asks);
         let _ = self.carry_out(asks);
@@ -1193,7 +1184,7 @@ impl RunLoop {
     /// Carries out what the Application's surfaces have asked since the last
     /// turn of the loop, ahead of the frame.
     fn sync(&mut self) {
-        self.sync_move_follow();
+        self.sync_move_picker();
         self.sync_title_proposal();
         self.sync_interactive_owners();
         self.sync_serving_standing();
@@ -2097,7 +2088,6 @@ impl RunLoop {
             // one the Outlook was turned toward.
             | ApplicationTransition::TurnOutlook { .. }
             | ApplicationTransition::TurnOutlookAndResolveWorkspace { .. }
-            | ApplicationTransition::TurnOutlookAndViewAndAttach { .. }
             | ApplicationTransition::FollowRenamedSession { .. }) => {
                 self.asks_for(transition, asks);
             }
@@ -2188,14 +2178,10 @@ impl RunLoop {
             }
             OwnSubmissionResult::OperationSucceeded => {}
             OwnSubmissionResult::OperationFailed {
-                session,
+                session: _,
                 asked_from,
                 error,
             } => {
-                let session = self.application.resolve_reference(&session);
-                if self.application.outlook() != &session.origin {
-                    return Ok(());
-                }
                 let asked_from = asked_from
                     .as_ref()
                     .map(|reference| self.application.resolve_reference(reference));
@@ -2204,9 +2190,6 @@ impl RunLoop {
             }
             OwnSubmissionResult::SessionDeletionFailed { session, error } => {
                 let session = self.application.resolve_reference(&session);
-                if self.application.outlook() != &session.origin {
-                    return Ok(());
-                }
                 self.application
                     .handle_event(ApplicationEvent::SessionDeletionFailed {
                         reference: session,
@@ -2221,11 +2204,7 @@ impl RunLoop {
                 self.application
                     .handle_event(ApplicationEvent::SettingMutationFailed { request, error })?;
             }
-            OwnSubmissionResult::WorkspaceIconSetFailed { origin, error } => {
-                let origin = self.application.resolve_origin(&origin);
-                if self.application.outlook() != &origin {
-                    return Ok(());
-                }
+            OwnSubmissionResult::WorkspaceIconSetFailed { error } => {
                 // A Workspace's Icon is no Session's, so whichever is open says so.
                 let asked_from = self.application.session_reference();
                 self.application
@@ -2237,7 +2216,7 @@ impl RunLoop {
 
     fn receive_model_listing(&mut self, result: ModelPickerResult) -> Result<()> {
         self.needs_redraw = true;
-        let resolved_outlook = {
+        let origin = {
             let request = match &result {
                 ModelPickerResult::Listed { request, .. }
                 | ModelPickerResult::Refreshed { request, .. }
@@ -2245,22 +2224,22 @@ impl RunLoop {
             };
             self.application.resolve_origin(request.outlook())
         };
-        if &resolved_outlook != self.application.outlook() {
+        if &origin != self.application.origin_in_view() {
             return Ok(());
         }
         match result {
             ModelPickerResult::Listed { request, catalog } => {
-                let request = request.with_outlook(resolved_outlook);
+                let request = request.with_outlook(origin);
                 self.application
                     .handle_event(ApplicationEvent::ModelsListed { request, catalog })?;
             }
             ModelPickerResult::Refreshed { request, catalog } => {
-                let request = request.with_outlook(resolved_outlook);
+                let request = request.with_outlook(origin);
                 self.application
                     .handle_event(ApplicationEvent::ModelsRefreshed { request, catalog })?;
             }
             ModelPickerResult::Failed { request, error } => {
-                let request = request.with_outlook(resolved_outlook);
+                let request = request.with_outlook(origin);
                 self.application
                     .handle_event(ApplicationEvent::ModelListingFailed { request, error })?;
             }

@@ -4,9 +4,9 @@
 //! where it now works, and the Client's current Workspace goes with it.
 
 use crate::tui_rendering::support::{
-    answer_workspace_resolution, application_looking_at_studio, click_mouse, connected_application,
-    deliver_settings, drawn_in_sidebar, enter_active_session, enter_session, fixture_instance_id,
-    invoke, key, listed_session, named_workspace_path, ready_health, rendered_application_buffer,
+    application_looking_at_studio, click_mouse, connected_application, deliver_settings,
+    drawn_in_sidebar, enter_active_session, enter_session, fixture_instance_id, invoke, key,
+    listed_session, named_workspace_path, ready_health, rendered_application_buffer,
     rendered_application_rows, rendered_application_rows_at, selector_label,
     studio_stops_answering, text_position, type_terminal_text, workspace_dir, workspace_resolution,
 };
@@ -31,7 +31,7 @@ use shaman::{
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, DirectoryListingId,
-        SemanticCommandId, WorkspaceResolutionSurface,
+        SemanticCommandId,
     },
 };
 use std::{
@@ -102,33 +102,6 @@ fn hear_moved(application: &mut Application, snapshot: &SessionSnapshot, destina
             },
         )))
         .expect("hear the session move");
-}
-
-/// The Client asking the Session's Server to resolve where it now works, as
-/// the Workspace Picker asks of a Workspace, and taking the answer.
-fn follow(application: &mut Application, destination: &Path) {
-    let transition = application.take_move_follow();
-    let ApplicationTransition::ResolveWorkspace {
-        surface, request, ..
-    } = &transition
-    else {
-        panic!("a move is followed by resolving its destination, not {transition:?}");
-    };
-    assert_eq!(*surface, WorkspaceResolutionSurface::Move);
-    assert_eq!(
-        request.workspace_id,
-        Some(Workspace::directory(destination.to_owned()).id),
-        "the destination's workspace is resolved"
-    );
-    assert_eq!(
-        request
-            .remembered_execution_directory
-            .as_ref()
-            .map(|directory| directory.path.as_path()),
-        Some(destination),
-        "standing where the session works"
-    );
-    answer_workspace_resolution(application, transition);
 }
 
 #[test]
@@ -306,10 +279,9 @@ fn slash_move_is_refused_while_the_sessions_server_is_unreachable() {
 
 /// A Move is a fact about the Session, so a Client that did not ask for it
 /// hears it on the Session's stream as the one that did: the Session is shown
-/// where it now works, and the Client's current Workspace goes with it — the
-/// next Landing opens there.
+/// where it now works, and the Landing stays where it was left.
 #[test]
-fn a_moved_session_is_shown_where_it_now_works_and_the_current_workspace_follows_it() {
+fn a_moved_session_is_shown_where_it_now_works_and_the_landing_stays_put() {
     let directories = directories();
     let mut application = connected_application(&directories.alpha);
     let (_, snapshot) = enter_session(&mut application, &directories.alpha);
@@ -322,13 +294,12 @@ fn a_moved_session_is_shown_where_it_now_works_and_the_current_workspace_follows
         "the session is shown in its new workspace: {screen}"
     );
 
-    follow(&mut application, &directories.beta);
     type_terminal_text(&mut application, "/new");
     press_enter(&mut application);
     let landing = rendered_application_rows_at(&application, WIDE, HEIGHT).join("\n");
     assert!(
-        landing.contains("beta-work") && !landing.contains("alpha-work"),
-        "the client's current workspace followed the session: {landing}"
+        landing.contains("alpha-work") && !landing.contains("beta-work"),
+        "the landing stands where it was left: {landing}"
     );
 }
 
@@ -371,7 +342,6 @@ fn the_sidebar_groups_a_moved_session_under_its_new_workspace() {
     assert!(selector_label(&rows).contains("alpha-work"), "{rows:#?}");
 
     hear_moved(&mut application, &snapshot, &directories.beta);
-    follow(&mut application, &directories.beta);
     let transition = application
         .handle_event(ApplicationEvent::Managed(
             ManagedEvent::SessionCatalogInvalidated { session_id },
@@ -405,9 +375,9 @@ fn the_sidebar_groups_a_moved_session_under_its_new_workspace() {
 }
 
 /// A Client whose stream lapsed while the Session Moved hears of it in the
-/// snapshot it resubscribes to, and follows it as if it had heard the Move.
+/// snapshot it resubscribes to, and shows it as if it had heard the Move.
 #[test]
-fn a_session_found_moved_on_resubscribing_takes_the_current_workspace_with_it() {
+fn a_session_found_moved_on_resubscribing_leaves_the_landing_where_it_was() {
     let directories = directories();
     let mut application = connected_application(&directories.alpha);
     let (_, mut snapshot) = enter_session(&mut application, &directories.alpha);
@@ -420,30 +390,13 @@ fn a_session_found_moved_on_resubscribing_takes_the_current_workspace_with_it() 
     application
         .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
         .expect("resubscribe to the session");
-    follow(&mut application, &directories.beta);
 
     type_terminal_text(&mut application, "/new");
     press_enter(&mut application);
     let landing = rendered_application_rows_at(&application, WIDE, HEIGHT).join("\n");
     assert!(
-        landing.contains("beta-work") && !landing.contains("alpha-work"),
-        "the client's current workspace followed the session: {landing}"
-    );
-}
-
-/// A snapshot of the open Session standing where it stood asks nothing.
-#[test]
-fn a_session_resubscribed_where_it_stood_follows_nowhere() {
-    let directories = directories();
-    let mut application = connected_application(&directories.alpha);
-    let (_, snapshot) = enter_session(&mut application, &directories.alpha);
-
-    application
-        .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
-        .expect("resubscribe to the session");
-    assert_eq!(
-        application.take_move_follow(),
-        ApplicationTransition::Continue
+        landing.contains("alpha-work") && !landing.contains("beta-work"),
+        "the landing stands where it was left: {landing}"
     );
 }
 
@@ -477,10 +430,6 @@ fn the_answer_to_a_move_waits_on_the_sessions_stream() {
     assert!(
         screen.contains("alpha-work") && !screen.contains("beta-work"),
         "the session stands where its stream last placed it: {screen}"
-    );
-    assert_eq!(
-        application.take_move_follow(),
-        ApplicationTransition::Continue
     );
 }
 
@@ -744,7 +693,6 @@ fn learn_of_move(
         }
         Learned::OnResubscribing => resubscribe_moved(application, snapshot, destination),
     }
-    follow(application, destination);
 }
 
 fn submitted(application: &mut Application) -> AdmitPromptRequest {
@@ -2014,11 +1962,6 @@ fn a_pending_move_failing_at_settlement_is_said_beneath_the_composer() {
     )]);
     assert!(unwrapped(&rows).contains(&told), "{}", rows.join("\n"));
     assert!(unwrapped(&rows).contains(&row), "{}", rows.join("\n"));
-    assert_eq!(
-        application.take_move_follow(),
-        ApplicationTransition::Continue,
-        "the session went nowhere"
-    );
 }
 
 /// A Move waiting on a Continuation owed has a Session reading as idle, so the
@@ -3485,33 +3428,6 @@ fn a_session_that_moves_beneath_a_question_leaves_the_question_standing() {
     assert!(drawn.contains(" Move session "), "{drawn}");
     assert!(drawn.contains("* main"), "{drawn}");
     assert!(drawn.contains("› Another workspace…"), "{drawn}");
-}
-
-/// A follow that has landed is later news than an Outlook answer still on its
-/// way, so the Client stays with the Session it followed.
-#[test]
-fn a_late_outlook_answer_does_not_undo_a_landed_follow() {
-    let directories = directories();
-    let mut application = Application::new(&directories.alpha, Default::default());
-    let outlook_answer = application
-        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(fixture_instance_id(), 42_424),
-        )))
-        .expect("connect");
-    assert!(
-        workspace_resolution(&outlook_answer).is_some(),
-        "the outlook's server is asked where the client works: {outlook_answer:?}"
-    );
-    let (_, snapshot) = enter_session(&mut application, &directories.alpha);
-    hear_moved(&mut application, &snapshot, &directories.beta);
-    follow(&mut application, &directories.beta);
-
-    answer_workspace_resolution(&mut application, outlook_answer);
-
-    invoke(&mut application, SemanticCommandId::SessionNew);
-    let landing = screen(&application);
-    assert!(landing.contains("beta-work"), "{landing}");
-    assert!(!landing.contains("alpha-work"), "{landing}");
 }
 
 /// A refusal is said beneath the composer of the Session it was asked from, if

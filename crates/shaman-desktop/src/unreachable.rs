@@ -217,13 +217,8 @@ pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
 }
 
 /// Inline unreachable notice drawn inside an open modal dialog (Workspace Picker, Worktree Selector, Directory
-/// Browser, or future pickers) when the Outlook's Remote stops answering while the dialog stands open.
-pub(crate) fn dialog_banner(window: &Window, dialog_prefix: &str, kit: &Kit) -> Option<El> {
-    dialog_banner_for_origin(window, window.model.outlook(), dialog_prefix, kit)
-}
-
-/// Inline unreachable notice drawn inside an open modal dialog targeting `origin` when `origin` stops answering.
-pub(crate) fn dialog_banner_for_origin(
+/// Browser, or future pickers) targeting `origin` when `origin` stops answering while the dialog stands open.
+pub(crate) fn dialog_banner(
     window: &Window,
     origin: &shaman_protocol::Origin,
     dialog_prefix: &str,
@@ -342,7 +337,7 @@ impl Window {
         }
     }
 
-    /// Retries the current Outlook's Unreachable Remote immediately (`"Try again"` or `⌘R` / `Ctrl+R`), or says why
+    /// Retries the Unreachable Remote in view immediately (`"Try again"` or `⌘R` / `Ctrl+R`), or says why
     /// the command is unavailable on the composer line.
     pub(crate) fn retry_unreachable_outlook(&mut self, tx: &mut Tx) {
         if let CommandAvailability::Unavailable(reason) = self.model.command_availability(
@@ -380,11 +375,6 @@ impl Window {
             self.model.say(format!("{name} is unreachable"));
         }
         true
-    }
-
-    /// Refuses an act bound for the current Outlook when it is an Unreachable Remote.
-    pub(crate) fn refuse_outlook_if_unreachable(&mut self) -> bool {
-        self.model.refuse_outlook_if_unreachable().is_some()
     }
 
     /// Refuses an act bound for the open Session when its Origin is an Unreachable Remote.

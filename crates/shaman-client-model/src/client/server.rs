@@ -65,8 +65,8 @@ impl ClientModel {
     }
 
     /// How many Sessions on this machine's own Server (`Origin::Local`)
-    /// currently have a working Turn that a Restart would interrupt, whatever
-    /// the Outlook is turned to. Sessions working on paired Remotes are never
+    /// currently have a working Turn that a Restart would interrupt, wherever
+    /// the Landing stands. Sessions working on paired Remotes are never
     /// counted.
     pub fn local_working_sessions(&self) -> usize {
         self.working_sessions_on(&Origin::Local)
@@ -135,17 +135,7 @@ impl ClientModel {
         self.sidebar.note_working_event(&Origin::Local, event);
         self.take_departure(&Origin::Local, event);
         self.take_server_loss(&Origin::Local, event);
-        // The stream belongs to the local Server; a Remote Outlook keeps only
-        // what the Sidebar lists of it and what Notifications track of its
-        // whole catalog.
-        let mut news = if self.outlook != Origin::Local
-            && (event.moves_the_session_catalog()
-                || matches!(event, ManagedEvent::SkillCatalogUpdated(_)))
-        {
-            Applied::default()
-        } else {
-            self.take_news(&Origin::Local, event)
-        };
+        let mut news = self.take_news(&Origin::Local, event);
         let open_route = self.open.route().cloned();
         let setting = self.settings.notifications.events;
         news.notifications
@@ -203,10 +193,8 @@ impl ClientModel {
                 };
             }
             // A Remote whose Pairing was revoked or whose Shaman cannot be
-            // spoken with ends its participation: if the Outlook was turned to
-            // it, close any open Session, move its draft to this machine's
-            // Landing, turn to Local, and raise the Notice; otherwise drop its
-            // rows and Notifications silently.
+            // spoken with ends its participation: what stands there leaves it
+            // ([`Self::origin_ended`]), and its rows and Notifications go.
             ManagedEvent::RemoteFailed { status, message } => {
                 return self.take_remote_failed(origin, *status, message, now);
             }
@@ -245,13 +233,7 @@ impl ClientModel {
                 event,
                 ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_)
             );
-        if recovered
-            && (self.outlook == *origin
-                || self
-                    .open
-                    .route()
-                    .is_some_and(|route| route.origin == *origin))
-        {
+        if recovered && *self.open_origin() == *origin {
             self.submissions.clear_unreachable_line();
         }
         let file_change_diffs = if recovered {
@@ -339,17 +321,7 @@ impl ClientModel {
                 notifications,
                 ..Applied::default()
             };
-            // The open Session may live on a Server the Outlook is not turned
-            // toward, as a remote Subagent opened from its parent's tree does:
-            // its deletion there ends it all the same.
-            if let ManagedEvent::SessionDeleted(deleted) = event
-                && self
-                    .open
-                    .reference()
-                    .is_some_and(|open| open.origin == *origin)
-            {
-                applied.take_ending(self.session_missing(deleted.session_id));
-            }
+            applied.take_ending(self.take_open_session_catalog(origin, event));
             return applied;
         }
         let mut applied = self.take_news(origin, event);
@@ -390,15 +362,44 @@ impl ClientModel {
     }
 
     /// The Remotes whose catalog streams this Client follows as things stand:
-    /// every Remote its listing ranges over, and the Outlook's own. A Client
-    /// may follow more for a surface of its own, which only makes this ask too
-    /// little of them.
-    fn remotes_followed_now(&self) -> HashSet<Origin> {
+    /// every Remote its listing ranges over, the Landing's, and the open
+    /// Session's. A Client may follow more for a surface of its own, which
+    /// only makes this ask too little of them.
+    pub fn remotes_followed_now(&self) -> HashSet<Origin> {
         let mut followed = self.sidebar.catalog_origins();
-        if matches!(self.outlook, Origin::Remote(_)) {
-            followed.insert(self.outlook.clone());
-        }
+        followed.extend(
+            [&self.outlook, self.open_origin()]
+                .into_iter()
+                .filter(|origin| origin.remote_name().is_some())
+                .cloned(),
+        );
         followed
+    }
+
+    /// What `event` of `origin`'s Session catalog says of the open Session,
+    /// where it lives there: one deleted, or missing from a whole reading of
+    /// that catalog, has ended.
+    fn take_open_session_catalog(&mut self, origin: &Origin, event: &ManagedEvent) -> Ending {
+        let Some(open) = self
+            .open
+            .reference()
+            .filter(|open| open.origin == *origin)
+            .cloned()
+        else {
+            return Ending::default();
+        };
+        let missing = match event {
+            ManagedEvent::SessionDeleted(deleted) => deleted.session_id == open.session_id,
+            ManagedEvent::SessionCatalogReconciled(snapshot) => {
+                !snapshot.session_ids.contains(&open.session_id)
+            }
+            _ => false,
+        };
+        if missing {
+            self.session_missing(open)
+        } else {
+            Ending::default()
+        }
     }
 
     /// Notes each Remote whose catalog stream this Client has stopped
@@ -417,8 +418,9 @@ impl ClientModel {
         self.remotes_followed = followed;
     }
 
-    /// What an event of the Server the Outlook is turned toward says of the
-    /// Client's own Server, its Settings and the open Session.
+    /// What an event of the Client's own Server, or of the one the Landing
+    /// stands on, says of the Client's own Server, its Settings and the open
+    /// Session.
     fn take_news(&mut self, origin: &Origin, event: &ManagedEvent) -> Applied {
         // A fatal error, and a Server of another release, are the managed
         // Client's own, whichever way they reached the Client, so they are the
@@ -441,7 +443,6 @@ impl ClientModel {
         }
         let mut news = Applied {
             lifecycle: Some(self.take_lifecycle(lifecycle_origin, event)),
-            news_of_outlook: true,
             ..Applied::default()
         };
         match event {
@@ -460,9 +461,9 @@ impl ClientModel {
                         &health.identity.build_identity,
                         matches!(news.lifecycle, Some(Lifecycle::Replaced { .. })),
                     );
+                    news.landing_selection_taken =
+                        self.take_server_landing_selection(health.landing_agent_selection.clone());
                 }
-                news.landing_selection_taken =
-                    self.take_server_landing_selection(health.landing_agent_selection.clone());
             }
             ManagedEvent::Onboarded(onboarded) => {
                 if lifecycle_origin == &Origin::Local
@@ -495,9 +496,6 @@ impl ClientModel {
                 news.notifications.extend(withdrawals);
                 news.file_change_diffs = self.reconcile_file_change_diffs();
             }
-            ManagedEvent::SessionDeleted(deleted) => {
-                news.take_ending(self.session_missing(deleted.session_id));
-            }
             // The updater is this machine's Server's, whichever Server the
             // event came by.
             ManagedEvent::UpdateStatus(snapshot) => self.update.hear(snapshot.as_ref().clone()),
@@ -508,12 +506,8 @@ impl ClientModel {
             ManagedEvent::Recovering(_) if lifecycle_origin == &Origin::Local => {
                 self.update.server_lost();
             }
-            ManagedEvent::SessionCatalogReconciled(snapshot) => {
-                if let Some(session_id) = self.open.projection().map(|open| open.session_id())
-                    && !snapshot.session_ids.contains(&session_id)
-                {
-                    news.take_ending(self.session_missing(session_id));
-                }
+            ManagedEvent::SessionDeleted(_) | ManagedEvent::SessionCatalogReconciled(_) => {
+                news.take_ending(self.take_open_session_catalog(origin, event));
             }
             _ => {}
         }
@@ -635,19 +629,10 @@ impl ClientModel {
         Ending::default()
     }
 
-    /// The open Session, where it is `session_id` on the Server the Outlook
-    /// is turned toward, is not held there. One of this machine's own
-    /// reported so while its Server is away is judged as that Server
-    /// answers; any other is judged now.
-    fn session_missing(&mut self, session_id: shaman_protocol::SessionId) -> Ending {
-        let Some(reference) = self
-            .open
-            .reference()
-            .filter(|reference| reference.session_id == session_id)
-            .cloned()
-        else {
-            return Ending::default();
-        };
+    /// The open Session `reference` is not held by its Server. One of this
+    /// machine's own reported so while its Server is away is judged as that
+    /// Server answers; any other is judged now.
+    fn session_missing(&mut self, reference: SessionReference) -> Ending {
         if reference.origin == Origin::Local && self.own_server_away() {
             self.hold_missing_until_answer(reference);
             return Ending::default();
@@ -684,7 +669,8 @@ impl ClientModel {
             self.drafts
                 .return_withdrawn_prompt(DraftKey::Session(reference.clone()), &prompt);
         }
-        self.drafts.recover_session_to_landing(reference.clone());
+        let left_behind = self.recover_draft_to_landing(&reference);
+        self.note_left_behind_attachments(&left_behind.in_draft);
         self.end_session(reference, NOT_HELD)
     }
 
@@ -723,7 +709,7 @@ impl ClientModel {
         message: &str,
         now: Instant,
     ) -> Applied {
-        let Origin::Remote(name) = origin else {
+        let Some(name) = origin.remote_name() else {
             return Applied::default();
         };
         let Some(reason) = RemoteLeftReason::from_terminal_status(status) else {
@@ -733,7 +719,6 @@ impl ClientModel {
         let mut applied = Applied::default();
         self.origin_ended(
             origin,
-            name,
             reason,
             message.to_owned(),
             &way_back,
@@ -750,14 +735,6 @@ impl ClientModel {
                 .extend(self.purge_incompatible_origin(origin));
         }
         applied
-    }
-
-    /// The Remote the Outlook is turned toward failed for good, which the
-    /// composer line says.
-    pub(crate) fn settle_remote_failure(&mut self, message: String) {
-        let outlook = self.outlook.clone();
-        self.end_recovery(&outlook);
-        self.say(message);
     }
 }
 

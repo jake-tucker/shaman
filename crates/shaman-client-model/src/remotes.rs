@@ -193,13 +193,9 @@ pub struct RemotesChanged {
     /// (`Revoked`, `Behind`, or `Ahead`) in this listing, keyed by the name it
     /// was known by before any rename in the same listing.
     pub status_failed: Vec<(String, RemoteStatus)>,
-    /// Where the Remote the Outlook was turned toward was removed, its name
-    /// and the words to show on this machine's Landing.
-    pub outlook_removed: Option<OutlookRemoved>,
-    /// Where the Remote the Outlook was turned toward was renamed, how it
-    /// moved and the Session open there, if any, to re-subscribe under the
-    /// new name.
-    pub outlook_renamed: Option<OutlookRenamed>,
+    /// The Session open on a renamed Remote, to subscribe to under the new
+    /// name.
+    pub open_renamed: Option<OpenSessionRenamed>,
 }
 
 impl RemotesChanged {
@@ -223,7 +219,7 @@ impl RemotesChanged {
     }
 }
 
-/// Why the Client left a Remote for this machine's Landing.
+/// Why nothing stands on a Remote any more.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RemoteLeftReason {
     /// Removed from this machine's Server (by whichever Client or command).
@@ -239,7 +235,7 @@ pub enum RemoteLeftReason {
 }
 
 impl RemoteLeftReason {
-    /// Maps a terminal [`RemoteStatus`] to the reason for leaving the Remote,
+    /// Maps a terminal [`RemoteStatus`] to the reason for leaving it,
     /// or `None` for non-terminal statuses (`Available`, `Unavailable`).
     pub const fn from_terminal_status(status: RemoteStatus) -> Option<Self> {
         match status {
@@ -267,31 +263,23 @@ impl RemoteLeftReason {
     }
 }
 
-/// Report that the model left the Remote the Outlook was turned toward and
-/// returned to this machine's Landing (`Origin::Local`).
+/// The Landing stood on a Remote whose Pairing ended, or that can no longer
+/// be spoken with, and stands on this machine now.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OutlookLeftRemote {
+pub struct LandingSentHome {
+    /// The Remote it stood on.
     pub origin: Origin,
     pub reason: RemoteLeftReason,
 }
 
-/// The Remote the Outlook was turned toward having been removed from this
-/// machine.
+/// The Session the main view has open lives on a Remote that goes by a new
+/// name.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OutlookRemoved {
-    pub name: String,
-    pub message: String,
-}
-
-/// The Remote the Outlook was turned toward having been renamed.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OutlookRenamed {
-    pub from: Origin,
-    pub to: Origin,
-    /// The Session open on the renamed Remote, already re-keyed to `to`.
-    pub open_session: Option<SessionReference>,
-    /// Whether `open_session` was already hydrated (so its live stream should
-    /// re-subscribe with retry rather than one-shot attach).
+pub struct OpenSessionRenamed {
+    /// That Session, already named by the Remote's new name.
+    pub session: SessionReference,
+    /// Whether it was already hydrated (so its live stream should re-subscribe
+    /// with retry rather than one-shot attach).
     pub hydrated: bool,
 }
 

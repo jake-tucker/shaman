@@ -1432,8 +1432,6 @@ fn a_new_worktree_intent_lets_no_stale_binding_through_a_moved_sessions_composer
         },
     )))
     .unwrap();
-    let transition = app.take_move_follow();
-    answer(&mut app, transition, layout.at(&destination));
 
     assert_eq!(
         app.handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))

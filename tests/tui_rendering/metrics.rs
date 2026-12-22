@@ -3890,7 +3890,7 @@ fn a_click_on_a_session_row_opens_it_from_the_server_the_view_reads() {
     );
     assert!(!screen(&application)[0].starts_with(" metrics"));
 
-    // Another machine's open there, the Outlook turning toward it.
+    // Another machine's open there.
     let mut remote = reader_beside_studio();
     let (_, request_id, query) = ask_studio(&mut remote);
     let report = with_top_sessions(&query);
@@ -3898,14 +3898,9 @@ fn a_click_on_a_session_row_opens_it_from_the_server_the_view_reads() {
     answer(&mut remote, request_id, Ok(report));
     let buffer = rendered_application_buffer(&remote, WIDTH, HEIGHT);
     let position = text_position(&buffer, "Fix Windows path fixtures");
-    let opened = press_at(&mut remote, position);
-    assert!(
-        matches!(
-            &opened,
-            ApplicationTransition::TurnOutlookAndViewAndAttach { session, .. }
-                if *session == SessionReference::new(studio(), session_id)
-        ),
-        "{opened:?}"
+    assert_eq!(
+        press_at(&mut remote, position),
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(studio(), session_id))
     );
 }
 
@@ -4028,8 +4023,10 @@ fn a_chosen_machine_that_revokes_the_pairing_gives_way_to_this_one() {
         )),
         "{asked:?}"
     );
+    // With no Remote left to choose instead, no machine is offered.
     let title = screen(&application)[0].clone();
-    assert!(title.contains("▐This machine▌"), "{title}");
+    assert!(!title.contains("studio"), "{title}");
+    assert!(!title.contains("This machine"), "{title}");
 }
 
 #[test]

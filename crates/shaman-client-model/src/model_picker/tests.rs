@@ -770,7 +770,7 @@ fn remote_pinned_session_reads_setting_posture_from_catalog() {
         }
     }
     let mut picker = ModelPicker::default();
-    picker.adopt_outlook(remote.clone());
+    picker.look_at(remote.clone());
     picker.adopt_catalog(remote, catalog);
 
     let current = claude_sonnet().default_agent_selection();
@@ -1803,7 +1803,7 @@ fn an_acp_providers_posture_is_one_group_of_its_three_values() {
             providers: vec![acp_catalog(Some(acp_posture(AcpPermissions::DontAsk)))],
         },
     );
-    assert!(picker.provider_has_approval_posture(&ProviderId::new("gemini")));
+    assert!(picker.provider_has_approval_posture(&Origin::Local, &ProviderId::new("gemini")));
     let current = acp_catalog(None).models[0].default_agent_selection();
     let settings = EffectiveSettings::default();
     let _req = picker.open(
@@ -1963,7 +1963,7 @@ fn setting_mode_browses_and_refreshes_local_without_mutating_remote_outlook() {
             }],
         },
     );
-    picker.adopt_outlook(remote.clone());
+    picker.look_at(remote.clone());
     picker.adopt_catalog(
         remote.clone(),
         ModelCatalog {
@@ -2229,7 +2229,7 @@ fn setting_mode_rows_mark_setting_pin_and_selection_readings_resolve_against_loc
         },
     );
     // Turn active Outlook to a Remote whose catalog is empty.
-    picker.adopt_outlook(Origin::Remote("studio".to_owned()));
+    picker.look_at(Origin::Remote("studio".to_owned()));
 
     // Setting selection readings always read Origin::Local, ignore RoutingTier default,
     // and include only non-default non-user-only overrides.
@@ -2378,4 +2378,76 @@ fn model_mention_labels_follow_catalog_names_without_options_or_a_machine() {
         client.model_mention_label(reference).unwrap(),
         format!("{glyph} Claude · Sonnet")
     );
+}
+
+#[test]
+fn an_open_session_reads_its_own_servers_catalog_and_the_landing_its_own() {
+    let studio = fixtures::studio();
+    for (landing, elsewhere) in [
+        (Origin::Local, studio.clone()),
+        (studio.clone(), Origin::Local),
+    ] {
+        let mut model = fixtures::model();
+        fixtures::act(&mut model, ReaderAct::TurnOutlook(landing.clone()));
+        let named = |name: &str| {
+            let mut catalog = sample_catalog();
+            for provider in &mut catalog.providers {
+                for model in &mut provider.models {
+                    if model.id == claude_sonnet().id {
+                        model.display_name = name.to_owned();
+                    }
+                }
+            }
+            catalog
+        };
+        model
+            .model_picker_mut()
+            .adopt_catalog(landing.clone(), named("Landing's Sonnet"));
+        model
+            .model_picker_mut()
+            .adopt_catalog(elsewhere.clone(), named("Session's Sonnet"));
+        let sonnet = claude_sonnet().default_agent_selection();
+        fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(sonnet.clone()));
+        let read = |model: &crate::client::ClientModel| {
+            let provider = ProviderId::new("claude");
+            let listed = model
+                .model_picker()
+                .catalog_for(model.model_picker().active_outlook());
+            listed
+                .iter()
+                .find(|listed| listed.provider == provider)
+                .and_then(|listed| {
+                    listed
+                        .models
+                        .iter()
+                        .find(|model| model.id == claude_sonnet().id)
+                })
+                .map(|model| model.display_name.clone())
+        };
+
+        let mut session = fixtures::snapshot();
+        session.session.agent_selection = Some(sonnet);
+        fixtures::open_at(&mut model, elsewhere.clone(), &session);
+        assert_eq!(model.model_picker().active_outlook(), &elsewhere);
+        assert_eq!(read(&model).as_deref(), Some("Session's Sonnet"));
+        assert!(
+            model
+                .composer_agent_reading()
+                .selection_parts
+                .iter()
+                .any(|part| part.contains("Session's Sonnet")),
+            "{:?}",
+            model.composer_agent_reading().selection_parts
+        );
+
+        fixtures::open_landing(&mut model);
+        assert_eq!(read(&model).as_deref(), Some("Landing's Sonnet"));
+        assert!(
+            model
+                .composer_agent_reading()
+                .selection_parts
+                .iter()
+                .any(|part| part.contains("Landing's Sonnet"))
+        );
+    }
 }

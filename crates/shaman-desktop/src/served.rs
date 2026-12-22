@@ -1456,10 +1456,10 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     });
     assert!(
         find(&served.rt, "band-remote").is_none(),
-        "turned toward this machine nothing names a machine"
+        "a Session of this machine's names no machine"
     );
 
-    // Both machines' Sessions stand together, and opening the Remote's turns the Outlook toward its Origin.
+    // Both machines' Sessions stand together, and opening the Remote's leaves the landing here.
     served.until("both local and Remote Sessions stand together", |rt| {
         (find(rt, &local_row).is_some() && find(rt, &remote_row).is_some()).then_some(())
     });
@@ -1472,21 +1472,18 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
         "local row names no machine"
     );
 
-    // Open the Remote's Session directly while the Outlook is Local.
+    // Open the Remote's Session directly while the landing is on this machine.
     assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
     press(&mut served.rt, &remote_row);
-    served.until(
-        "opening the Remote's Session turns the Outlook and reads it live",
-        |rt| {
-            let open = rt.state.model.open().reference()?;
-            if open.origin == desk && open.session_id == remote_session {
-                row_saying(rt, "Answered live from studio.")
-            } else {
-                None
-            }
-        },
-    );
-    assert_eq!(served.rt.state.model.outlook(), &desk);
+    served.until("opening the Remote's Session reads it live", |rt| {
+        let open = rt.state.model.open().reference()?;
+        if open.origin == desk && open.session_id == remote_session {
+            row_saying(rt, "Answered live from studio.")
+        } else {
+            None
+        }
+    });
+    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
     assert_eq!(
         served.rt.state.model.sidebar().scope(),
         &shaman_client_model::listing::ListingScope::AllWorkspaces
@@ -1983,7 +1980,7 @@ fn two_models_over_one_server_in_process_call_for_the_same_session_and_stand_in_
 }
 
 #[test]
-fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook() {
+fn a_paired_remotes_notification_opens_its_session_and_leaves_the_landing_here() {
     use crate::notifications::notification_id;
     use crate::os::{NotificationPress, OsNotification};
     use shaman::protocol::Origin;
@@ -2032,7 +2029,7 @@ fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook
         (recorded_notifs.standing() == [expected.clone()]).then_some(())
     });
 
-    // Pressing the Notification brings the window forward, turns the Outlook to `studio`, and opens the Session.
+    // Pressing the Notification brings the window forward and opens the Session, the landing staying here.
     let press_id = expected.id.clone();
     served.rt.update(move |window, _| {
         window.notification_pressed(NotificationPress {
@@ -2042,7 +2039,7 @@ fn paired_remote_raises_notification_under_local_outlook_and_press_turns_outlook
     });
     served.rt.frame(1.0 / 60.0);
     assert_eq!(*served.recorded.brought_forward.borrow(), 1);
-    assert_eq!(served.rt.state.model.outlook(), &studio);
+    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
     served.until("Remote Session opens", |rt| {
         (rt.state.model.open().reference() == Some(&remote_ref)).then_some(())
     });

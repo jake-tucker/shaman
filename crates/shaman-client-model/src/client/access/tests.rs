@@ -161,7 +161,6 @@ fn a_command_its_remote_does_not_allow_says_why_and_the_rest_stand() {
     let reading = PeerGrantPreset::Observe.grant();
     let model = open_there(&snapshot(), reading.clone());
     for id in [
-        Id::SessionNew,
         Id::SessionSettle,
         Id::SessionRename,
         Id::SessionMove,
@@ -191,6 +190,8 @@ fn a_command_its_remote_does_not_allow_says_why_and_the_rest_stand() {
         Some("Usage metrics are not allowed on studio")
     );
     for id in [
+        // The Landing is gone to, and says itself that none begins there.
+        Id::SessionNew,
         Id::SessionList,
         Id::WorkspaceList,
         Id::SessionContext,

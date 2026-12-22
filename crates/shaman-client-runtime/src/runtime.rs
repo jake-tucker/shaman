@@ -163,9 +163,12 @@ pub struct Runtime<C: Client> {
 /// replied since and so refused it.
 #[derive(Clone, Debug)]
 enum Judgment {
-    /// An answer from this Server, awaited while the Outlook is turned
-    /// toward it.
+    /// An answer from this Server to what the Landing asked of it, awaited
+    /// while the Landing stands on it.
     Outlook(Origin),
+    /// An answer from this Server for what is in view, awaited while that is
+    /// one of its own.
+    InView(Origin),
     /// An answer for this Session, awaited while it is open.
     Session(SessionReference),
     /// The answer to this attach, awaited while no other has superseded it
@@ -609,6 +612,7 @@ impl<C: Client> Runtime<C> {
     fn still_awaited(&self, judgment: &Judgment) -> bool {
         match judgment {
             Judgment::Outlook(outlook) => &self.whereabouts.outlook == outlook,
+            Judgment::InView(origin) => self.whereabouts.origin_in_view() == origin,
             Judgment::Session(session) => self.whereabouts.session.as_ref() == Some(session),
             Judgment::Attach(operation) => self.tasks.awaits_attach(*operation),
             Judgment::Stream(stream) => self.tasks.stream == *stream,
@@ -668,10 +672,10 @@ impl<C: Client> Runtime<C> {
     /// what it now wants.
     fn keep(&mut self, wants: &Wants) {
         if let Some(request) = &wants.skills {
-            let outlook = self.whereabouts.outlook.clone();
+            let origin = self.whereabouts.origin_in_view().clone();
             self.tasks.list_skills_if_needed(
-                self.commands_for(outlook.clone()),
-                outlook,
+                self.commands_for(origin.clone()),
+                origin,
                 request.clone(),
                 &self.arrivals,
             );
@@ -834,6 +838,16 @@ impl<C: Client> Runtime<C> {
         event: Option<Result<SessionEvent, SessionStreamError>>,
     ) -> Result<Option<Event<C>>> {
         self.taking = Taking::default();
+        // Its failure is news of the Session it is of, wherever the Landing
+        // stands.
+        let origin = self
+            .tasks
+            .stream_of()
+            .or(self.whereabouts.session.as_ref())
+            .map_or_else(
+                || self.whereabouts.origin_in_view().clone(),
+                |session| self.known_remotes.resolve_origin(&session.origin),
+            );
         let event = match event {
             Some(Ok(event)) => {
                 // What a stream sends is awaited while it is the stream held,
@@ -844,10 +858,7 @@ impl<C: Client> Runtime<C> {
             Some(Err(error)) => {
                 if let Some(event) = remote_failure_from_session_error(&error) {
                     self.tasks.end_subscription();
-                    RuntimeEvent::SessionStreamFailed {
-                        origin: self.whereabouts.outlook.clone(),
-                        event,
-                    }
+                    RuntimeEvent::SessionStreamFailed { origin, event }
                 } else if error.is_remote_removed() {
                     // The local Server no longer holds the Remote this Session
                     // stream was opened against (removed or renamed). End the
@@ -856,7 +867,7 @@ impl<C: Client> Runtime<C> {
                     // it.
                     self.tasks.end_subscription();
                     RuntimeEvent::SessionStreamFailed {
-                        origin: self.whereabouts.outlook.clone(),
+                        origin,
                         event: ManagedEvent::RemoteRemoved,
                     }
                 } else if let Some(session_id) = error.deleted_session() {
@@ -865,7 +876,7 @@ impl<C: Client> Runtime<C> {
                     // catalog may be behind it, or never bring it at all.
                     self.tasks.end_subscription();
                     RuntimeEvent::SessionStreamFailed {
-                        origin: self.whereabouts.outlook.clone(),
+                        origin,
                         event: ManagedEvent::SessionDeleted(SessionDeleted { session_id }),
                     }
                 } else if !error.is_recoverable() {
@@ -899,8 +910,8 @@ impl<C: Client> Runtime<C> {
                 request,
                 catalog,
             }) => {
-                let outlook = self.known_remotes.resolve_origin(&outlook);
-                self.judge(Judgment::Outlook(outlook))?;
+                let origin = self.known_remotes.resolve_origin(&outlook);
+                self.judge(Judgment::InView(origin))?;
                 RuntimeEvent::SkillsListed { request, catalog }
             }
             Arrival::Skills(SkillCatalogResult::Failed {
@@ -908,8 +919,8 @@ impl<C: Client> Runtime<C> {
                 request,
                 error,
             }) => {
-                let outlook = self.known_remotes.resolve_origin(&outlook);
-                self.judge(Judgment::Outlook(outlook))?;
+                let origin = self.known_remotes.resolve_origin(&outlook);
+                self.judge(Judgment::InView(origin))?;
                 RuntimeEvent::SkillListingFailed { request, error }
             }
             Arrival::Workspace(result) => {
@@ -1037,15 +1048,17 @@ impl<C: Client> Runtime<C> {
                 code,
                 error,
             } => {
-                let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Outlook(answered))?;
                 match session {
+                    // Heard wherever the reader is by now: the Prompt goes
+                    // back to the draft of the Session it was written in.
                     Some(session) => RuntimeEvent::PromptAdmissionFailed {
                         session: self.known_remotes.resolve_reference(&session),
                         prompt_id,
                         error,
                     },
                     None => {
+                        let answered = self.known_remotes.resolve_origin(&answered);
+                        self.judge(Judgment::Outlook(answered))?;
                         let attempt = creation_attempt
                             .expect("session creation failure carries creation attempt");
                         if !self.tasks.take_creation_failure(attempt) {
@@ -1065,21 +1078,21 @@ impl<C: Client> Runtime<C> {
             SubmissionResult::SessionSettled(session) => RuntimeEvent::SessionSettled {
                 session: self.known_remotes.resolve_reference(&session),
             },
+            // Said beneath the composer it was asked from alone, whichever
+            // Server the Session it was asked of lives on.
             SubmissionResult::OperationFailed {
-                session,
+                session: _,
                 asked_from,
                 error,
             } => {
-                let origin = self.known_remotes.resolve_origin(&session.origin);
-                self.judge(Judgment::Outlook(origin))?;
                 let asked_from = asked_from
                     .as_ref()
                     .map(|reference| self.known_remotes.resolve_reference(reference));
                 RuntimeEvent::SessionOperationFailed { asked_from, error }
             }
-            // Heard whichever way the Outlook is turned: cancelling a queued
-            // Prompt for editing tracks per-prompt awaited state that must drop
-            // even if the reader switched Outlooks while the cancel was in
+            // Heard wherever the reader is by now: cancelling a queued Prompt
+            // for editing tracks per-prompt awaited state that must drop even
+            // if the reader opened another Session while the cancel was in
             // flight, while the error is shown only beneath that Session's
             // composer if it is still open.
             SubmissionResult::PromptCancelFailed {
@@ -1091,7 +1104,7 @@ impl<C: Client> Runtime<C> {
                 prompt_id,
                 error,
             },
-            // Heard whichever way the Outlook is turned: the answer is what
+            // Heard wherever the reader is by now: the answer is what
             // ends the Move's being in flight, and is said only beneath the
             // composer of the Session it was asked of.
             SubmissionResult::SessionMoved { session, outcome } => RuntimeEvent::SessionMoved {
@@ -1170,15 +1183,11 @@ impl<C: Client> Runtime<C> {
                 origin,
                 workspace_id,
                 error,
-            } => {
-                let origin = self.known_remotes.resolve_origin(&origin);
-                self.judge(Judgment::Outlook(origin.clone()))?;
-                RuntimeEvent::WorkspaceDescriptionSetFailed {
-                    origin,
-                    workspace_id,
-                    error,
-                }
-            }
+            } => RuntimeEvent::WorkspaceDescriptionSetFailed {
+                origin: self.known_remotes.resolve_origin(&origin),
+                workspace_id,
+                error,
+            },
             SubmissionResult::CheckoutRemoval {
                 outlook,
                 request_id,

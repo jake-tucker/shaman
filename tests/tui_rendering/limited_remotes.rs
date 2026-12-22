@@ -260,7 +260,6 @@ fn a_command_is_run_where_a_session_may_only_be_read() {
 #[test]
 fn what_changes_sessions_is_refused_saying_why_where_they_may_only_be_read() {
     for command in [
-        SemanticCommandId::SessionNew,
         SemanticCommandId::SessionSidekick,
         SemanticCommandId::SessionSettle,
         SemanticCommandId::SessionRename,

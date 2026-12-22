@@ -43,7 +43,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let c = &kit.c;
     let session = window.dialogs.context.session();
     let banner = session.and_then(|session| {
-        crate::unreachable::dialog_banner_for_origin(window, &session.origin, "context-dialog", kit)
+        crate::unreachable::dialog_banner(window, &session.origin, "context-dialog", kit)
     });
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
 

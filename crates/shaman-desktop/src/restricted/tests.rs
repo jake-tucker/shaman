@@ -708,7 +708,7 @@ fn the_pickers_of_a_move_go_as_its_remote_stops_allowing_it() {
         session: session.clone(),
     };
     rt.update(move |window, _| {
-        let _ = window.model.workspace_picker_mut().open(moving);
+        let _ = window.model.open_workspace_picker(moving);
     });
     settled(&mut rt);
     assert!(rt.state.has_picker_open());

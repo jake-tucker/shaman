@@ -611,10 +611,9 @@ fn open_workspace_dialog_stays_open_shows_reason_keeps_rows_disabled_and_carries
             );
             fixtures::turned(w, remote.clone());
             fixtures::landing_in_repository(w);
-            let request = w
-                .model
-                .workspace_picker_mut()
-                .open(shaman_client_model::destination::DestinationPurpose::Landing);
+            let request = w.model.open_workspace_picker(
+                shaman_client_model::destination::DestinationPurpose::Landing,
+            );
             let workspace = Workspace::directory(fixtures::workspace().join("api"));
             w.model.workspace_picker_mut().load(
                 &request,
@@ -765,10 +764,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
             fixtures::turned(w, remote.clone());
             fixtures::landing_in_repository(w);
             // Open Workspace Picker first, then step into Directory Browser with FromWorkspacePicker provenance.
-            let ws_req = w
-                .model
-                .workspace_picker_mut()
-                .open(DestinationPurpose::Landing);
+            let ws_req = w.model.open_workspace_picker(DestinationPurpose::Landing);
             w.model.workspace_picker_mut().load(
                 &ws_req,
                 WorkspaceListing {

@@ -801,7 +801,7 @@ fn paired_remotes_are_always_held_and_raise_under_local_outlook_and_rename() {
 }
 
 #[test]
-fn press_opens_subagent_or_top_level_turns_remote_outlook_closes_overlays_and_ignores_withdrawn() {
+fn press_opens_subagent_or_top_level_leaves_the_landing_closes_overlays_and_ignores_withdrawn() {
     let parent = session_in("shaman");
     let other = session_in("shaman");
     let subagent_id = SessionId::new();
@@ -906,8 +906,8 @@ fn press_opens_subagent_or_top_level_turns_remote_outlook_closes_overlays_and_ig
     assert_eq!(rt.state.model.open().route(), Some(&subagent_ref));
     assert!(asked(&mut replies).is_empty());
 
-    // Pair a Remote `studio`, raise a Notification for a Remote Subagent, and press it: turns Outlook to `studio` and
-    // opens the Remote Subagent!
+    // Pair a Remote `studio`, raise a Notification for a Remote Subagent, and press it: opens the
+    // Remote Subagent, the landing staying on this machine.
     land(
         &mut rt,
         server(ManagedEvent::Remotes(vec![fixtures::remote(
@@ -963,14 +963,15 @@ fn press_opens_subagent_or_top_level_turns_remote_outlook_closes_overlays_and_ig
         });
     });
     rt.frame(0.0);
-    assert_eq!(rt.state.model.outlook(), &studio);
+    assert_eq!(rt.state.model.outlook(), &Origin::Local);
     assert_eq!(rt.state.model.open().route(), Some(&remote_sub_ref));
     let asks = asked(&mut replies);
-    assert!(asks.iter().any(|ask| matches!(
-        ask,
-        Ask::Runtime(RuntimeRequest::TurnOutlook { catalog_origins })
-            if catalog_origins.contains(&studio)
-    )));
+    assert!(
+        !asks
+            .iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::TurnOutlook { .. }))),
+        "{asks:?}"
+    );
     assert!(asks.iter().any(|ask| matches!(
         ask,
         Ask::Runtime(RuntimeRequest::Attach(reference)) if *reference == remote_sub_ref
@@ -1517,8 +1518,7 @@ fn press_notification(rt: &mut Runtime<Window>, id: String) {
 }
 
 #[test]
-fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_with_the_outlook_on_the_parents_origin()
- {
+fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_and_leaves_the_landing_alone() {
     let parent = session_in("shaman");
     let subagent = SessionId::new();
     let parent_ref = SessionReference::new(Origin::Local, parent.id);
@@ -1565,8 +1565,8 @@ fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_with_the_out
 
     assert_eq!(
         rt.state.model.outlook(),
-        &Origin::Local,
-        "the Outlook turns to the parent's Origin, not the subagent's"
+        &Origin::Remote("studio".to_owned()),
+        "opening it leaves the landing where the reader put it"
     );
     assert_eq!(rt.state.model.open().route(), Some(&subagent_ref));
     assert_eq!(

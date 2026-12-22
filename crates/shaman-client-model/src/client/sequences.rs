@@ -1,13 +1,13 @@
 //! What a reader does to where the main view stands — opening a Session,
-//! leaving for the Landing, turning the Outlook — and what they ask of the
-//! open Session itself, compacting it or Moving it, each as one sequence
-//! whose order the model keeps.
+//! leaving for the Landing, moving the Landing to another Server — and what
+//! they ask of the open Session itself, compacting it or Moving it, each as
+//! one sequence whose order the model keeps.
 
 use std::path::PathBuf;
 
 use shaman_protocol::{
     CompactSessionRequest, MoveDestination, MoveOutcome, MoveSessionRequest, Origin,
-    SessionReference,
+    SessionReference, Workspace,
 };
 
 use super::{AvailabilityContext, ClientModel, CommandAvailability};
@@ -55,48 +55,32 @@ impl ClientModel {
         (self.leave_route(), released)
     }
 
-    /// Opens the Landing with a cleared composer, carrying over whatever
-    /// Agent was chosen for the Session being left.
+    /// Returns to the Landing as it was left, its draft and the Agent it
+    /// begins with among the rest. The Session left keeps its own draft; a
+    /// command spelled in a composer is its Client's to take back out of it.
     pub(crate) fn open_landing(&mut self) -> (bool, Option<ProvisionalSession>) {
-        let inherited = self.agent_selection().cloned();
-        let source = self.draft_in_view();
-        self.drafts.draft_mut(source).clear();
-        self.drafts.draft_mut(DraftKey::Landing).clear();
         self.clear_composer_line();
         self.keys.close();
         let (left, released) = self.leave_session();
         if left {
-            let outlook = self.outlook.clone();
-            self.clear_mismatched_landing_posture(&outlook, inherited.as_ref());
-            self.selections.land_with(inherited);
             self.block_session_events();
         } else {
             self.unblock_session_events();
         }
+        if let Some(unsaid) = self.landing.unsaid.take() {
+            self.say(unsaid);
+        }
         (left, released)
     }
 
-    /// Turns the Client toward `outlook`: the Landing's Agent Selection is
-    /// remembered for the Server turned from, the Session left, the Landing's
-    /// Attachments — stored on the Server turned from — left behind as plain
-    /// labels after the route is left, which may have handed the Landing back
-    /// a Prompt written there, and the Prompt on its way there let go of. The
-    /// Prompts it follows in Sessions there are kept, as leaving a Session for
-    /// the Landing keeps them, to settle when the reader is back.
-    pub(crate) fn turn_outlook(&mut self, outlook: Origin) -> Applied {
-        self.selections.remember_landing_for(&self.outlook);
-        self.turn_to(outlook);
+    /// Moves the Landing to `origin`, as the reader chose, and shows it
+    /// there: the Session open is left, as leaving one for the Landing leaves
+    /// it.
+    pub(crate) fn turn_outlook(&mut self, origin: Origin) -> Applied {
         let (_, released) = self.leave_session();
-        let left_behind = if self.drafts.holds(&DraftKey::Landing) {
-            self.drafts
-                .draft_mut(DraftKey::Landing)
-                .leave_attachments_behind()
-        } else {
-            LeftBehind::default()
-        };
         self.block_session_events();
-        self.submissions.forget_on_its_way();
-        self.selections.resume_landing_for(&self.outlook);
+        let left_behind = self.stand_landing_on(origin);
+        self.selections.forget_session_selections();
         self.keys.close();
         self.subagent_picker.close();
         self.aside_focus.clear();
@@ -108,6 +92,39 @@ impl ClientModel {
         }
     }
 
+    /// Stands the Landing on `origin`, where it last stood there, touching
+    /// nothing of a Session that may be open: its Agent Selection is
+    /// remembered for the Server it leaves, its Worktree intent and the
+    /// Session a Prompt on its way was asking that Server for are let go of,
+    /// and the Attachments its draft binds, stored there, are left behind as
+    /// plain labels.
+    pub(crate) fn stand_landing_on(&mut self, origin: Origin) -> LeftBehind {
+        self.selections.remember_landing_for(&self.outlook);
+        self.submissions.forget_beginning();
+        self.landing.unsaid = None;
+        self.landing.take_new_worktree();
+        let left_behind = if self.drafts.holds(&DraftKey::Landing) {
+            self.drafts
+                .draft_mut(DraftKey::Landing)
+                .leave_attachments_behind()
+        } else {
+            LeftBehind::default()
+        };
+        // Where it never stood there, that Server says where this is, or, not
+        // letting this side ask, it stands nowhere.
+        let directory = self
+            .why_browsing_not_allowed(&origin)
+            .is_none()
+            .then(|| PathBuf::from("."));
+        self.landing.turn_to(
+            &origin,
+            (Workspace::directory(PathBuf::from(".")), directory),
+        );
+        self.turn_to(origin);
+        self.selections.resume_landing_for(&self.outlook);
+        left_behind
+    }
+
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works, so the Prompt waiting on its preparation is given back.
     pub(crate) fn leave_worktree_intent(&mut self) -> Option<ProvisionalSession> {
@@ -115,30 +132,19 @@ impl ClientModel {
         self.fail_pending_submission(prompt_id, INTENT_LEFT.to_owned())
     }
 
-    /// The Remote `origin` can no longer be worked in: what was about to be
-    /// submitted there fails with `message`, and an open Session's draft
-    /// comes home to the Landing. Answers the Session left and the claim let
-    /// go of.
-    pub(crate) fn leave_remote(
-        &mut self,
-        origin: &Origin,
-        message: &str,
-    ) -> (Option<SessionReference>, Option<ProvisionalSession>) {
-        let released = self
-            .submission_pending_to(origin)
-            .and_then(|prompt_id| self.fail_pending_submission(prompt_id, message.to_owned()));
-        let left = self.open.route().cloned();
-        if let Some(reference) = &left {
-            // A remote child can disappear while its local parent survives.
-            // Keep the parent's landing in place and salvage the child in history.
-            if self.outlook == *origin {
-                self.drafts.recover_session_to_landing(reference.clone());
-            }
-            self.drop_view(reference);
-        }
-        self.subagent_picker.close();
-        self.aside_focus.clear();
-        (left, released)
+    /// Hands the Landing the draft of the Session `reference`, which can be
+    /// worked in no more. What it attached is stored on that Session's
+    /// Server, so it is left behind as plain labels where the Landing stands
+    /// on another.
+    pub(crate) fn recover_draft_to_landing(&mut self, reference: &SessionReference) -> LeftBehind {
+        let key = DraftKey::Session(reference.clone());
+        let left_behind = if reference.origin != self.outlook && self.drafts.holds(&key) {
+            self.drafts.draft_mut(key).leave_attachments_behind()
+        } else {
+            LeftBehind::default()
+        };
+        self.drafts.recover_session_to_landing(reference.clone());
+        left_behind
     }
 
     /// The open Session a command acts on, or `None` with the command

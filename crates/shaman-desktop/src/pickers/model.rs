@@ -222,7 +222,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .clip_rounded(kit.radius.xl)
         .fill(c.bg_base)
         .child(header)
-        .children(crate::unreachable::dialog_banner_for_origin(
+        .children(crate::unreachable::dialog_banner(
             window,
             outlook,
             "model-picker",
@@ -1498,7 +1498,7 @@ impl Window {
     /// Opens the unified Model Picker dialog (`⇧⌘M` / `Ctrl+Shift+M`, `/models`,
     /// `/options`, `/posture`, or pressing the under-composer reading).
     pub(crate) fn open_model_picker(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_view_if_unreachable() {
             return;
         }
         if self.model.open().route().is_none() && self.model.provisional().is_some() {
@@ -1626,7 +1626,7 @@ impl Window {
 
     /// Cycles the current Model's unique Reasoning Effort option (`⌘T` / `Ctrl+T`).
     pub(crate) fn cycle_reasoning_effort(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_view_if_unreachable() {
             return;
         }
         let Some(model) = self.model.current_model_descriptor().cloned() else {
@@ -1650,7 +1650,7 @@ impl Window {
     /// Cycles the Approval Posture (`⌘G` / `Ctrl+G`) in the open Session or on
     /// the Landing.
     pub(crate) fn cycle_approval_posture(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_view_if_unreachable() {
             return;
         }
         let Some((session, request)) = self.model.cycle_approval_posture() else {
@@ -1663,7 +1663,7 @@ impl Window {
 
     /// Resends a failed Approval Posture update from `"Try again"` under the composer.
     pub(crate) fn retry_approval_posture(&mut self) {
-        if self.refuse_if_unreachable() {
+        if self.refuse_view_if_unreachable() {
             return;
         }
         let Some((session, request)) = self.model.retry_posture_request() else {

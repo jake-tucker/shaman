@@ -47,12 +47,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     };
     let c = &kit.c;
     let unreachable = crate::sessions::is_origin_unreachable(window, &dialog.session.origin);
-    let banner = crate::unreachable::dialog_banner_for_origin(
-        window,
-        &dialog.session.origin,
-        "delete-dialog",
-        kit,
-    );
+    let banner =
+        crate::unreachable::dialog_banner(window, &dialog.session.origin, "delete-dialog", kit);
     let live_refusal = window.model.delete_session_refusal(&dialog.session);
     let refusal = live_refusal.as_deref().or(dialog.error.as_deref());
     let title = live_session_title(window, dialog);

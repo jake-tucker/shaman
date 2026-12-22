@@ -2178,8 +2178,16 @@ fn pairing_ended_and_catalog_reconcile_deletion_withdraw_standing_notifications(
         vec![NotificationChange::Withdraw(local_ref(local_id))]
     );
 
-    // PairingEnded for `studio` -> withdraws `remote_id`.
-    let ended = apply(&mut model, ClientEvent::PairingEnded(studio)).notifications;
+    // `studio`'s Pairing ending -> withdraws `remote_id`.
+    let ended = catalog(
+        &mut model,
+        studio,
+        ManagedEvent::RemoteFailed {
+            status: shaman_protocol::RemoteStatus::Revoked,
+            message: "studio ended the pairing".to_owned(),
+        },
+        now,
+    );
     assert_eq!(
         ended,
         vec![NotificationChange::Withdraw(remote_ref(
