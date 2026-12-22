@@ -11,7 +11,7 @@ use crossterm::event::{
 use shaman::{
     managed_client::{ManagedEvent, SessionEvent},
     protocol::{
-        AgentSelection, AppearanceSettings, EffectiveSettings, ModelAdvisory,
+        AgentSelection, AppearanceSettings, EffectiveSettings, LandingChoice, ModelAdvisory,
         ModelAdvisorySeverity, ModelAvailability, ModelCatalog, ModelDetails, ModelId,
         ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
         ModelOptionKind, ModelOptionRole, ModelOptionValue, ModelPrice, ModelPriceCategory,
@@ -79,7 +79,7 @@ fn provider_icons_decorate_agent_summaries_on_the_landing_and_in_sessions() {
                     KeyModifiers::NONE,
                 )))
                 .expect("select the provider's model"),
-            ApplicationTransition::ConfirmLandingAgentSelection(_)
+            ApplicationTransition::RememberLandingChoice(_)
         ));
         let landing_frame = rendered_application_rows_at(&landing, 104, 16).join("\n");
         assert!(
@@ -455,12 +455,13 @@ fn model_picker_hands_off_to_ordered_options_and_applies_complete_landing_select
     let staged = rendered_application_rows(&application).join("\n");
     assert!(staged.contains("Reasoning · High"));
     assert!(staged.contains("Fast · On"));
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::CONTROL,
-        )))
-        .expect("apply complete options")
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
+        application
+            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL,
+            )))
+            .expect("apply complete options")
     else {
         panic!("landing options should confirm the complete agent selection");
     };
@@ -1154,12 +1155,13 @@ fn a_session_begins_with_the_landings_selection_and_never_the_one_left() {
             .expect("select landing model"),
         ApplicationTransition::Continue
     );
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::CONTROL,
-        )))
-        .expect("apply landing model options")
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
+        application
+            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL,
+            )))
+            .expect("apply landing model options")
     else {
         panic!("landing options should confirm the complete agent selection");
     };
@@ -1488,7 +1490,7 @@ fn model_picker_shows_an_unavailable_provider_with_its_reason_and_refuses_select
                     KeyModifiers::NONE,
                 )))
                 .expect("select the repaired model"),
-            ApplicationTransition::ConfirmLandingAgentSelection(selection)
+            ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(selection))
                 if selection.model == ModelId::new("gpt-fixture")
         ),
         "the model a fixed provider serves is selectable again"
@@ -2012,7 +2014,7 @@ fn open_on_thirty_models() -> Application {
                                 "alpha",
                                 &format!("m{ordinal:02}"),
                                 &format!("Model {ordinal:02}"),
-                                ordinal == 0,
+                                false,
                                 ModelAvailability::Available,
                             )
                         })

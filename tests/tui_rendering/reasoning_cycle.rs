@@ -8,7 +8,7 @@ use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     managed_client::SessionEvent,
     protocol::{
-        AgentSelection, AgentSelectionOperationId, ModelAvailability, ModelCatalog,
+        AgentSelection, AgentSelectionOperationId, LandingChoice, ModelAvailability, ModelCatalog,
         ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor,
         ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionValue, ProviderCatalogStatus,
         ProviderId, ProviderModelCatalog, SessionChange, SessionId, SessionRevision, SessionUpdate,
@@ -175,49 +175,26 @@ fn reasoning_cycle_advances_provider_order_wrapping_through_the_default() {
         cycling_model(cycling_effort_ladder(), "medium"),
     );
 
-    // The landing default starts at Medium, so advertised order continues High.
-    let ApplicationTransition::ConfirmLandingAgentSelection(high) =
-        press_reasoning_cycle(&mut application)
-    else {
-        panic!("the first landing selection should dispatch immediately");
-    };
-    assert_reasoning_summary(&application, "High");
-
-    assert_eq!(
-        press_reasoning_cycle(&mut application),
-        ApplicationTransition::Continue
-    );
-    assert_reasoning_summary(&application, "Low");
-
-    // The explicit default participates as an ordinary choice on the wrap.
-    assert_eq!(
-        press_reasoning_cycle(&mut application),
-        ApplicationTransition::Continue
-    );
-    assert_reasoning_summary(&application, "Medium");
-
-    let ApplicationTransition::ConfirmLandingAgentSelection(latest) = application
-        .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(high))
-        .expect("settle the first landing confirmation")
-    else {
-        panic!("settling should flush only the latest coalesced landing selection");
-    };
-    assert_eq!(
-        latest
-            .options
-            .iter()
-            .find(|option| option.id == ModelOptionId::new("reasoning_effort"))
-            .map(|option| &option.value),
-        Some(&ModelOptionValue::Select {
-            choice: ModelOptionChoiceId::new("medium"),
-        })
-    );
-    assert_eq!(
-        application
-            .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(latest))
-            .expect("settle the latest landing confirmation"),
-        ApplicationTransition::Continue
-    );
+    // The landing default starts at Medium, so advertised order continues High,
+    // and the explicit default participates as an ordinary choice on the wrap.
+    for (effort, summary) in [("high", "High"), ("low", "Low"), ("medium", "Medium")] {
+        let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(chosen)) =
+            press_reasoning_cycle(&mut application)
+        else {
+            panic!("each landing choice is remembered as it is made");
+        };
+        assert_eq!(
+            chosen
+                .options
+                .iter()
+                .find(|option| option.id == ModelOptionId::new("reasoning_effort"))
+                .map(|option| &option.value),
+            Some(&ModelOptionValue::Select {
+                choice: ModelOptionChoiceId::new(effort),
+            })
+        );
+        assert_reasoning_summary(&application, summary);
+    }
 }
 
 #[test]
@@ -239,10 +216,6 @@ fn reasoning_cycle_reports_unavailable_effort_without_mutation() {
     );
     let rows = reasoning_summary(&single);
     assert!(rows.contains("Cycling GPT has no alternate reasoning effort choice"));
-    assert!(
-        !rows.contains("codex · Cycling GPT · Medium · Off"),
-        "no selection is staged"
-    );
 
     let mut without = Application::default();
     let mut model = cycling_model(Vec::new(), "medium");

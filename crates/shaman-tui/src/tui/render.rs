@@ -17,9 +17,10 @@ use ratatui::{
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
-use shaman_client_model::client::RowBadge;
+use shaman_client_model::client::{AgentInView, RowBadge};
 use shaman_client_model::completion::COMPLETION_ROWS;
 use shaman_client_model::header::SessionHeader;
+use shaman_client_model::model_picker::AGENT_UNAVAILABLE;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::remote_access::{Barred, RemoteAccess};
 use shaman_client_model::remotes::THIS_MACHINE;
@@ -5393,7 +5394,7 @@ fn render_model_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
             room.saturating_sub(footer_rows),
             room,
             content_width,
-            state.agent_selection(),
+            state.agent_selection().as_ref(),
             RowLayout {
                 identified_beside: split.is_some(),
             },
@@ -10366,8 +10367,10 @@ fn agent_selection_readings(
     detail: ResponsiveDetail,
     style: Style,
 ) -> Vec<SlotText> {
-    let Some(selection) = state.agent_selection() else {
-        return vec![SlotText::new("Agent unavailable", style)];
+    let selection = match state.model.agent_in_view() {
+        AgentInView::Selected(selection) => selection,
+        AgentInView::Unavailable => return vec![SlotText::new(AGENT_UNAVAILABLE, style)],
+        AgentInView::NotKnown => return Vec::new(),
     };
     let detailed = detail.shows_secondary();
     let show_icons = state.settings().appearance.show_icons;
@@ -10375,7 +10378,7 @@ fn agent_selection_readings(
     let origin = state.model.open_origin();
     for reading in state
         .model_picker
-        .selection_readings_on(origin, selection, detailed)
+        .selection_readings_on(origin, &selection, detailed)
     {
         if !readings.is_empty() {
             readings.push(SlotText::new(" · ", style));

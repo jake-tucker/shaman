@@ -1499,7 +1499,11 @@ impl Window {
         if self.landing_wait().is_some() {
             return None;
         }
-        let selection = self.model.agent_selection()?;
+        let shaman_client_model::client::AgentInView::Selected(selection) =
+            self.model.agent_in_view()
+        else {
+            return None;
+        };
         let execution_directory = self
             .model
             .open()

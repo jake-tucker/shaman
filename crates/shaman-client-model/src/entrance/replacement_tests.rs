@@ -171,10 +171,6 @@ fn a_replaced_server_keeps_the_reader_in_the_open_session_with_its_draft() {
         None,
         "the model says nothing of its own"
     );
-    assert!(
-        !applied.landing_selection_taken,
-        "the Landing is not in view"
-    );
 
     // The new Server reads the Session afresh as it settled it: the Turn the
     // stop left open failed, saying why, which the Transcript's own rows say.

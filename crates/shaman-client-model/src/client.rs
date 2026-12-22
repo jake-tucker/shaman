@@ -12,9 +12,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    AgentSelection, ApprovalPosture, ApprovalPostureApplication, EffectiveSettings,
-    ModelDescriptor, Origin, ProviderId, RemoteStatus, SessionChange, SessionId, SessionReference,
-    SettingsDiagnostic, SettingsSnapshot, TurnStatus, UpdateApprovalPostureRequest, Workspace,
+    ApprovalPosture, ApprovalPostureApplication, EffectiveSettings, ModelDescriptor, Origin,
+    ProviderId, RemoteStatus, SessionChange, SessionId, SessionReference, SettingsDiagnostic,
+    SettingsSnapshot, TurnStatus, UpdateApprovalPostureRequest, Workspace,
 };
 
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
+    landing_memory::RememberedLanding,
     listing::SessionListRequest,
     model_picker::{
         AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureCycle, PostureStatus,
@@ -70,6 +71,8 @@ mod file_diffs;
 #[path = "invite_ways.rs"]
 pub mod invite_ways;
 mod landing;
+#[cfg(test)]
+mod landing_agent_tests;
 mod losing;
 mod pull_request_work;
 mod questionnaires;
@@ -87,6 +90,7 @@ pub use access::operates_sessions;
 pub use attaching::{images_held, images_refused};
 pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, PaneVisibility};
 pub use pull_request_work::{GitPill, LinksPill, RowBadge, RowPullRequest};
+pub use selecting::AgentInView;
 pub use working::SubagentInterventionCounts;
 
 /// The Remote in view, the open Session's or else the Landing's, while the
@@ -143,9 +147,11 @@ pub struct ClientModel {
     /// What the reader asked of Sessions and has not yet heard the end of,
     /// with the Provisional Session and the composer line.
     submissions: Submissions,
-    /// The Agent Selections the reader chose, the Landing's and the open
-    /// Session's, until their Servers confirm them.
+    /// The Agent Selection the reader chose for the open Session, until its
+    /// Server confirms it, and what each Server gives a Session naming none.
     selections: AgentSelections,
+    /// What was chosen on the Landing, as this Client knows it.
+    remembered: RememberedLanding,
     /// Which surface holds the keys and which composer mode is active.
     pub(crate) keys: Keys,
     /// When each live output the open Session shows was first sighted.
@@ -338,6 +344,7 @@ impl ClientModel {
             drafts: Drafts::default(),
             submissions: Submissions::default(),
             selections: AgentSelections::default(),
+            remembered: RememberedLanding::default(),
             keys: Keys::default(),
             live_outputs: LiveOutputs::default(),
             moves: MovesInFlight::default(),
@@ -502,7 +509,7 @@ impl ClientModel {
     /// for the Origin the open Session lives on, else the Landing's.
     pub fn current_model_descriptor(&self) -> Option<&ModelDescriptor> {
         self.model_picker
-            .current_model_descriptor_on(self.open_origin(), self.agent_selection())
+            .current_model_descriptor_on(self.open_origin(), self.agent_selection().as_ref())
     }
 
     /// The one-Session Approval Posture override chosen on the Landing, or
@@ -517,14 +524,15 @@ impl ClientModel {
             .set_approval_posture(&self.landing_origin, posture);
     }
 
-    /// The Provider whose Approval Posture applies on the Landing: the
-    /// Landing's chosen Agent Selection's Provider, else the Server's
-    /// `new_session_agent` Provider from `Health`, else the unique default
-    /// Model's Provider in the cached catalog.
+    /// The Provider whose Approval Posture applies on the Landing: that of
+    /// the Agent a Session begun there begins with, else the unique default
+    /// Model's in the cached catalog. None while it is not known which.
     pub fn landing_posture_provider(&self) -> Option<ProviderId> {
+        if !self.landing_agent_is_known() {
+            return None;
+        }
         self.landing_agent_selection()
-            .map(|selection| selection.provider.clone())
-            .or_else(|| self.worktree_provider())
+            .map(|selection| selection.provider)
             .or_else(|| {
                 self.model_picker
                     .current_model_descriptor_on(&self.landing_origin, None)
@@ -548,19 +556,15 @@ impl ClientModel {
         }
     }
 
-    /// Clears `origin`'s Landing Approval Posture override if it belongs to a
-    /// different Provider than `selection`: a change of Provider carries
-    /// nothing across.
-    pub(crate) fn clear_mismatched_landing_posture(
-        &mut self,
-        origin: &Origin,
-        selection: Option<&AgentSelection>,
-    ) {
-        if let Some(selection) = selection
-            && let Some(posture) = self.landing.approval_posture(origin)
-            && !posture.governs(&selection.provider)
+    /// Clears the Approval Posture chosen on the Landing if it belongs to
+    /// another Provider than a Session begun there now begins with: a change
+    /// of Provider carries nothing across.
+    pub(crate) fn clear_mismatched_landing_posture(&mut self) {
+        if let Some(provider) = self.landing_posture_provider()
+            && let Some(posture) = self.landing.approval_posture(&self.landing_origin)
+            && !posture.governs(&provider)
         {
-            self.landing.clear_approval_posture(origin);
+            self.landing.clear_approval_posture(&self.landing_origin);
         }
     }
 
@@ -755,22 +759,25 @@ impl ClientModel {
     /// change was made while a Turn works, Approval Posture in plain words (or
     /// `"Unknown posture"`), and posture application status.
     pub fn composer_agent_reading(&self) -> ComposerAgentReading {
-        let selection = self.agent_selection();
+        let in_view = self.agent_in_view();
+        let selection = match &in_view {
+            AgentInView::Selected(selection) => Some(selection),
+            AgentInView::NotKnown | AgentInView::Unavailable => None,
+        };
         let provider = selection.map(|sel| sel.provider.clone());
         let origin = self.open_origin();
         let provider_glyph = provider
             .as_ref()
             .and_then(|provider| self.model_picker.glyph_on(origin, provider));
-        let selection_parts = match selection {
-            Some(sel) => self
+        let selection_parts = match &in_view {
+            AgentInView::Selected(selection) => self
                 .model_picker
-                .selection_readings_on(origin, sel, true)
+                .selection_readings_on(origin, selection, true)
                 .into_iter()
                 .map(|reading| reading.text)
                 .collect(),
-            // A Session on its way has not said which it runs on yet.
-            None if self.open.is_loading() => Vec::new(),
-            None => vec![AGENT_UNAVAILABLE.to_owned()],
+            AgentInView::NotKnown => Vec::new(),
+            AgentInView::Unavailable => vec![AGENT_UNAVAILABLE.to_owned()],
         };
         if self.open.route().is_none() {
             // Provisional Session or Landing.
@@ -868,6 +875,7 @@ impl ClientModel {
             ManagedEvent::ModelCatalog(catalog) => {
                 self.model_picker
                     .adopt_catalog(origin.clone(), catalog.clone());
+                self.clear_mismatched_landing_posture();
             }
             ManagedEvent::WorkspaceListing(listing) => {
                 self.workspace_picker.hear(origin.clone(), listing.clone());
@@ -898,6 +906,7 @@ impl ClientModel {
             }
             ManagedEvent::Connected(health) => {
                 self.selections.note_server_health(origin, health);
+                self.clear_mismatched_landing_posture();
                 if origin == &self.landing_origin {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());

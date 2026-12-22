@@ -206,8 +206,9 @@ pub enum RuntimeEvent {
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
     },
-    LandingAgentSelectionConfirmed(AgentSelection),
-    LandingAgentSelectionConfirmationFailed(String),
+    /// The Client's own Server could not remember what was chosen on the
+    /// Landing, and why.
+    LandingChoiceNotRemembered(String),
     AgentSelectionUpdated {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,

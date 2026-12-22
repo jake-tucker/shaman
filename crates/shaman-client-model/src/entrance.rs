@@ -49,10 +49,11 @@ use std::{path::PathBuf, time::Instant};
 
 use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
-    CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, MoveDestination,
-    MoveOutcome, MoveSessionRequest, Origin, PrepareCheckoutRequest, PromptDelivery, PromptId,
-    QuestionnaireId, QuestionnaireSubmission, SessionErrorCode, SessionListItem, SessionReference,
-    SessionSnapshot, SettingsDiagnostic, TurnId, UpdateAgentSelectionRequest,
+    CompactSessionRequest, CreateSessionRequest, Decision, FileChangeDiffs, LandingChoice,
+    MoveDestination, MoveOutcome, MoveSessionRequest, Origin, PrepareCheckoutRequest,
+    PromptDelivery, PromptId, QuestionnaireId, QuestionnaireSubmission, SessionErrorCode,
+    SessionListItem, SessionReference, SessionSnapshot, SettingsDiagnostic, TurnId,
+    UpdateAgentSelectionRequest,
 };
 
 use crate::{
@@ -202,10 +203,9 @@ pub enum ClientEvent {
         code: Option<SessionErrorCode>,
         error: String,
     },
-    /// The Client's own Server confirmed the Landing's Agent Selection.
-    LandingAgentSelectionConfirmed(AgentSelection),
-    /// The Client's own Server refused the Landing's Agent Selection.
-    LandingAgentSelectionConfirmationFailed(String),
+    /// The Client's own Server could not remember what was chosen on the
+    /// Landing, and why.
+    LandingChoiceNotRemembered(String),
     /// A Session's Server took the Agent Selection `operation_id` asked for.
     AgentSelectionUpdated {
         operation_id: AgentSelectionOperationId,
@@ -582,7 +582,8 @@ pub enum ClientTransition {
     /// Report a root Session as Viewed, its Turn having Settled while it is
     /// open.
     ViewSession(SessionReference),
-    ConfirmLandingAgentSelection(AgentSelection),
+    /// Have the Client's own Server remember what was chosen on the Landing.
+    RememberLandingChoice(LandingChoice),
     UpdateAgentSelection {
         session: SessionReference,
         request: UpdateAgentSelectionRequest,
@@ -655,8 +656,6 @@ pub struct Applied {
     /// The problems a Server found in its configuration, where the event
     /// pushed Settings.
     pub diagnostics: Option<Vec<SettingsDiagnostic>>,
-    /// Whether the Landing in view took the Agent Selection a Server said.
-    pub landing_selection_taken: bool,
     /// The Origin an event says is newer than this Client.
     pub newer: Option<Origin>,
     /// The Attachments the Landing no longer binds, left behind on the Server
@@ -733,8 +732,8 @@ impl Applied {
     fn selection(ask: Option<SelectionAsk>) -> Self {
         Self::asking(match ask {
             None => ClientTransition::Continue,
-            Some(SelectionAsk::ConfirmLanding(selection)) => {
-                ClientTransition::ConfirmLandingAgentSelection(selection)
+            Some(SelectionAsk::RememberForLanding(selection)) => {
+                ClientTransition::RememberLandingChoice(LandingChoice::AgentSelection(selection))
             }
             Some(SelectionAsk::Update { session, request }) => {
                 ClientTransition::UpdateAgentSelection { session, request }
@@ -1083,11 +1082,9 @@ impl ClientModel {
                 code,
                 error,
             } => self.take_creation_failure(attempt, prompt_id, code, error),
-            ClientEvent::LandingAgentSelectionConfirmed(selection) => {
-                Applied::selection(self.take_landing_confirmation(selection))
-            }
-            ClientEvent::LandingAgentSelectionConfirmationFailed(error) => {
-                Applied::selection(self.take_landing_confirmation_failure(error))
+            ClientEvent::LandingChoiceNotRemembered(error) => {
+                self.landing_choice_not_remembered(&error);
+                Applied::default()
             }
             ClientEvent::AgentSelectionUpdated {
                 operation_id,

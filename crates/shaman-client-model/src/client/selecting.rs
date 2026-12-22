@@ -1,11 +1,26 @@
 //! The Agent Selection, as the model sequences it over what the Client holds.
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, Origin, ProviderCapabilities, ProviderId,
+    AgentSelection, AgentSelectionOperationId, LandingChoice, LandingMemory, Origin,
+    ProviderCapabilities, ProviderId,
 };
 
 use super::ClientModel;
-use crate::agent_selection::{SelectionAsk, SelectionTaken};
+use crate::{
+    agent_selection::{SelectionAsk, SelectionTaken},
+    model_picker::ModelOffer,
+};
+
+/// What may be said of the Agent the composer in view writes to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AgentInView {
+    /// Nothing yet: a Session on its way has not said which it runs on, or the
+    /// Landing's Server has not said which Models it offers.
+    NotKnown,
+    /// There is none to work with.
+    Unavailable,
+    Selected(AgentSelection),
+}
 
 impl ClientModel {
     /// The Agent Selection the composer in view reads: the Landing's, a
@@ -13,30 +28,58 @@ impl ClientModel {
     /// choice the reader made there standing in front of its Server's word
     /// until that word catches up. A Session still on its way has none to read
     /// yet, rather than the Landing's.
-    pub fn agent_selection(&self) -> Option<&AgentSelection> {
-        let open = self.open.reference().zip(self.open.snapshot());
-        if open.is_none() && self.open.is_loading() {
-            return None;
+    pub fn agent_selection(&self) -> Option<AgentSelection> {
+        match self.open.reference().zip(self.open.snapshot()) {
+            Some((session, snapshot)) => self.selections.of_session(session, snapshot).cloned(),
+            None if self.open.is_loading() => None,
+            None => self.landing_agent_selection(),
         }
-        self.selections.reading(open)
     }
 
-    /// The Agent Selection a Session begun on the Landing begins from.
-    pub fn landing_agent_selection(&self) -> Option<&AgentSelection> {
-        self.selections.landing()
+    /// What may be said of the Agent the composer in view writes to.
+    pub fn agent_in_view(&self) -> AgentInView {
+        let on_the_landing = self.open.reference().zip(self.open.snapshot()).is_none();
+        if self.open.is_loading() || (on_the_landing && !self.landing_agent_is_known()) {
+            return AgentInView::NotKnown;
+        }
+        self.agent_selection()
+            .map_or(AgentInView::Unavailable, AgentInView::Selected)
     }
 
-    /// The Provider a new Worktree on the Landing is prepared for: the
-    /// Landing's explicit Agent Selection where one is chosen, or else the
-    /// Landing's Server's `new_session_agent` from its latest `Health`. `None`
-    /// where no Agent is available on that Server.
+    /// The Agent Selection a Session begun on the Landing begins from: the one
+    /// remembered, wherever it was chosen, held to the Model Options the
+    /// Landing's Server offers on that Model; or, where that Server does not
+    /// offer the Model or nothing is remembered, that Server's own default.
+    /// What is remembered stands either way, for a machine that offers it.
+    pub fn landing_agent_selection(&self) -> Option<AgentSelection> {
+        let origin = &self.landing_origin;
+        if let Some(remembered) = self.remembered.agent_selection() {
+            match self.model_picker.offer_on(origin, remembered) {
+                ModelOffer::NotKnown => return Some(remembered.clone()),
+                ModelOffer::Offered(selection) => return Some(selection),
+                ModelOffer::NotOffered => {}
+            }
+        }
+        self.selections
+            .server_default(origin)
+            .cloned()
+            .or_else(|| self.model_picker.default_selection_on(origin))
+    }
+
+    /// Whether the Landing's Server has said enough of its Models to say what
+    /// a Session begun there begins with.
+    pub(super) fn landing_agent_is_known(&self) -> bool {
+        self.remembered.agent_selection().is_none_or(|remembered| {
+            self.model_picker.offer_on(&self.landing_origin, remembered) != ModelOffer::NotKnown
+        })
+    }
+
+    /// The Provider a new Worktree on the Landing is prepared for: that of
+    /// the Agent a Session begun there begins with. `None` where no Agent is
+    /// available on that Server.
     pub fn worktree_provider(&self) -> Option<ProviderId> {
         self.landing_agent_selection()
-            .map(|selection| selection.provider.clone())
-            .or_else(|| {
-                self.selections
-                    .server_worktree_provider(&self.landing_origin)
-            })
+            .map(|selection| selection.provider)
     }
 
     /// The open Session's Provider, as its Server runs it, beside the Origin
@@ -111,38 +154,17 @@ impl ClientModel {
         }
         self.model_picker.remember_selection(Some(&selection));
         let Some(session) = self.open.reference().cloned() else {
-            let origin = self.landing_origin.clone();
-            self.clear_mismatched_landing_posture(&origin, Some(&selection));
+            self.remembered
+                .choose(LandingChoice::AgentSelection(selection.clone()));
             // Turning to a Provider that takes no images leaves the draft's
             // images where they are, under the standing warning
             // `composer_notice` reads; turning back takes it away.
-            return self.selections.choose_for_landing(selection);
+            self.clear_mismatched_landing_posture();
+            self.submissions.clear_line();
+            return Some(SelectionAsk::RememberForLanding(selection));
         };
         self.submissions.clear_line();
         self.selections.choose_for_session(session, selection)
-    }
-
-    /// The Client's own Server confirmed `selection` for the Landing.
-    pub(crate) fn take_landing_confirmation(
-        &mut self,
-        selection: AgentSelection,
-    ) -> Option<SelectionAsk> {
-        let answer = self
-            .selections
-            .take_landing_confirmation(selection, &self.landing_origin);
-        self.settled_clearing(answer)
-    }
-
-    /// The Client's own Server refused the Landing's selection, for `error`.
-    pub(crate) fn take_landing_confirmation_failure(
-        &mut self,
-        error: String,
-    ) -> Option<SelectionAsk> {
-        let answer = self.selections.take_landing_refusal();
-        let origin = self.landing_origin.clone();
-        let reverted = self.selections.landing().cloned();
-        self.clear_mismatched_landing_posture(&origin, reverted.as_ref());
-        self.settled_saying(answer, error)
     }
 
     /// A Session's Server took the Agent Selection `operation_id` asked for,
@@ -196,26 +218,17 @@ impl ClientModel {
         }
     }
 
-    /// Forgets the Landing's selection remembered for `origin`, whose Pairing
-    /// has ended.
-    pub(crate) fn forget_landing_selection(&mut self, origin: &Origin) {
-        self.selections.forget_landing_for(origin);
+    /// Takes what the Client's own Server remembers was chosen on the Landing.
+    /// It is read once, as the Client opens.
+    pub(crate) fn hear_landing_memory(&mut self, memory: LandingMemory) {
+        if self.remembered.hear(memory) {
+            self.clear_mismatched_landing_posture();
+        }
     }
 
-    /// The Client's own Server said, as it connected, what a Session begun on
-    /// its Landing begins from. The Landing takes it while it is in view on
-    /// that Server, and otherwise where nothing was chosen there yet; answers
-    /// whether it did.
-    pub(crate) fn take_server_landing_selection(
-        &mut self,
-        selection: Option<AgentSelection>,
-    ) -> bool {
-        let taken = self.landing_origin == Origin::Local
-            && (self.open.projection().is_none() || self.landing_agent_selection().is_none());
-        if taken || self.landing_origin != Origin::Local {
-            self.clear_mismatched_landing_posture(&Origin::Local, selection.as_ref());
-        }
-        self.selections.take_server_landing(selection, taken);
-        taken
+    /// The Client's own Server could not remember what was chosen on the
+    /// Landing, for `error`. The choice stands in this Client.
+    pub(crate) fn landing_choice_not_remembered(&mut self, error: &str) {
+        self.say_at_landing(format!("Your choice won't be remembered: {error}"));
     }
 }

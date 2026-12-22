@@ -1596,7 +1596,7 @@ fn choosing_waits_while_an_agent_selection_change_is_unsettled() {
 
     let landing = rendered_application_rows_at(&application, WIDTH, HEIGHT).join("\n");
     assert!(
-        !landing.contains("Reasoning GPT"),
+        !landing.contains("Reasoning GPT · High"),
         "the landing takes nothing of the session left: {landing}"
     );
 }

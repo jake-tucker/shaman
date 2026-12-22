@@ -1557,7 +1557,7 @@ fn hear_codex_and_imageless_gemini(rt: &mut Runtime<Window>) {
         |provider: &str, name: &str, kind, capabilities| shaman_protocol::ProviderModelCatalog {
             provider: ProviderId::new(provider),
             display_name: name.to_owned(),
-            models: Vec::new(),
+            models: vec![crate::fixtures::model_of(provider, "model", "Model")],
             status: shaman_protocol::ProviderCatalogStatus::Fresh,
             approval_posture: None,
             kind: Some(kind),

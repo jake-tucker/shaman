@@ -3198,7 +3198,7 @@ fn application_choosing_skills(workspace: &Path) -> Application {
     let mut application = Application::new(workspace, Default::default());
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(fixture_instance_id(), 42_424).with_landing_agent_selection(Some(
+            ready_health(fixture_instance_id(), 42_424).with_new_session_agent_selection(Some(
                 AgentSelection {
                     provider: ProviderId::new("codex"),
                     model: ModelId::new("gpt-fixture"),

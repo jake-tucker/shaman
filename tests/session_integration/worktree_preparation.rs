@@ -653,7 +653,7 @@ async fn the_tui_prepares_a_worktree_named_from_its_prompt_and_starts_its_sessio
     .await;
     let mut app = Application::new(&main, Default::default());
     // The Landing's Agent Selection, as confirmed before the first Prompt.
-    let health = health.with_landing_agent_selection(Some(support::hosted_selection(
+    let health = health.with_new_session_agent_selection(Some(support::hosted_selection(
         "controlled",
         "controlled-model",
     )));

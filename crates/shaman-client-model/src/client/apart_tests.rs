@@ -113,7 +113,7 @@ fn opening_a_session_and_going_back_leaves_the_landing_as_it_was() {
         assert_eq!(model.landing().execution_directory(), Some(root()));
         assert!(model.landing().new_worktree().is_some());
         assert_eq!(model.landing().approval_posture(&landing), Some(posture));
-        assert_eq!(model.landing_agent_selection(), Some(&selection("careful")));
+        assert_eq!(model.landing_agent_selection(), Some(selection("careful")));
         assert_eq!(model.drafts().text(&DraftKey::Landing), written);
         assert_eq!(
             model.drafts().bound_attachments(&DraftKey::Landing).len(),

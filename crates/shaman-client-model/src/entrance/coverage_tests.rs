@@ -66,10 +66,6 @@ fn a_preparation_answered_with_an_error_refuses_the_claim_and_a_retry_prepares_a
         &mut model,
         ReaderAct::ChooseAgentSelection(selection("claude")),
     );
-    apply(
-        &mut model,
-        ClientEvent::LandingAgentSelectionConfirmed(selection("claude")),
-    );
     write(&mut model, "Begin");
     let (attempt, prompt_id, request) = preparing(submit_preparing(&mut model));
     assert_eq!(request.prompt.text, "Begin");
@@ -892,33 +888,6 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
             "fp-2's Landing workspace survived under its new name `studio`"
         );
     }
-}
-
-#[test]
-fn a_pairing_ended_forgets_the_landing_selection_remembered_there() {
-    let mut model = model();
-    act(&mut model, ReaderAct::MoveLanding(studio()));
-    act(
-        &mut model,
-        ReaderAct::ChooseAgentSelection(selection("codex")),
-    );
-    apply(
-        &mut model,
-        ClientEvent::LandingAgentSelectionConfirmed(selection("codex")),
-    );
-    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
-
-    catalog(
-        &mut model,
-        &studio(),
-        ManagedEvent::RemoteFailed {
-            status: shaman_protocol::RemoteStatus::Revoked,
-            message: "studio ended the pairing".to_owned(),
-        },
-    );
-    act(&mut model, ReaderAct::MoveLanding(studio()));
-
-    assert_eq!(model.landing_agent_selection(), None);
 }
 
 #[test]

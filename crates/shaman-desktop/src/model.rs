@@ -456,14 +456,14 @@ impl Window {
                 return self.take_checkout_removal(request_id, result.map(|outcome| *outcome));
             }
             RuntimeEvent::ModelsListed { request, catalog } => {
-                let current = self.model.agent_selection().cloned();
+                let current = self.model.agent_selection();
                 self.model
                     .model_picker_mut()
                     .load(&request, catalog, current.as_ref());
                 return Vec::new();
             }
             RuntimeEvent::ModelsRefreshed { request, catalog } => {
-                let current = self.model.agent_selection().cloned();
+                let current = self.model.agent_selection();
                 let picker = self.model.model_picker_mut();
                 picker.load(&request, catalog, current.as_ref());
                 picker.finish(&request);

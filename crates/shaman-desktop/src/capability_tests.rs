@@ -50,7 +50,11 @@ fn hear_gemini(rt: &mut Runtime<Window>, origin: Origin, capabilities: ProviderC
                 providers: vec![ProviderModelCatalog {
                     provider: ProviderId::new("gemini"),
                     display_name: "Gemini".to_owned(),
-                    models: Vec::new(),
+                    models: vec![crate::fixtures::model_of(
+                        "gemini",
+                        "gemini-pro",
+                        "Gemini Pro",
+                    )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
                     kind: Some(ProviderKind::Acp),
@@ -289,16 +293,11 @@ fn a_paired_remotes_acp_provider_heads_its_models_with_the_plug_in_the_model_pic
                 providers: vec![ProviderModelCatalog {
                     provider: ProviderId::new("gemini"),
                     display_name: "Gemini".to_owned(),
-                    models: vec![shaman_protocol::ModelDescriptor {
-                        id: ModelId::new("gemini-pro"),
-                        provider: ProviderId::new("gemini"),
-                        display_name: "Gemini Pro".to_owned(),
-                        description: String::new(),
-                        is_default: true,
-                        availability: shaman_protocol::ModelAvailability::Available,
-                        options: Vec::new(),
-                        details: shaman_protocol::ModelDetails::default(),
-                    }],
+                    models: vec![crate::fixtures::model_of(
+                        "gemini",
+                        "gemini-pro",
+                        "Gemini Pro",
+                    )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
                     kind: Some(ProviderKind::Acp),

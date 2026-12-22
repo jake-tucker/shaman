@@ -70,11 +70,8 @@ pub fn model_event(event: RuntimeEvent, moment: Instant) -> Result<ClientEvent, 
             prompt_id,
             error,
         },
-        RuntimeEvent::LandingAgentSelectionConfirmed(selection) => {
-            ClientEvent::LandingAgentSelectionConfirmed(selection)
-        }
-        RuntimeEvent::LandingAgentSelectionConfirmationFailed(error) => {
-            ClientEvent::LandingAgentSelectionConfirmationFailed(error)
+        RuntimeEvent::LandingChoiceNotRemembered(error) => {
+            ClientEvent::LandingChoiceNotRemembered(error)
         }
         RuntimeEvent::AgentSelectionUpdated {
             operation_id,

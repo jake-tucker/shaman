@@ -1324,7 +1324,7 @@ fn beside_a_remote() -> Desk {
     let holder = workspace_dir();
     let mut app = connected_application(holder.path()).with_session_clock(|| SessionTimestamp(NOW));
     app.handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-        ready_health(fixture_instance_id(), 42_424).with_landing_agent_selection(Some(
+        ready_health(fixture_instance_id(), 42_424).with_new_session_agent_selection(Some(
             AgentSelection {
                 provider: ProviderId::new("codex"),
                 model: ModelId::new("gpt"),
@@ -1880,7 +1880,7 @@ fn a_session_begins_from_an_issue_on_a_landing_made_ready_for_it() {
     let mut desk = Desk::on_an_issue();
     desk.app
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(fixture_instance_id(), 42_424).with_landing_agent_selection(Some(
+            ready_health(fixture_instance_id(), 42_424).with_new_session_agent_selection(Some(
                 AgentSelection {
                     provider: ProviderId::new("codex"),
                     model: ModelId::new("gpt"),

@@ -1534,7 +1534,7 @@ fn resolved(number: u64, title: &str, fork: Option<bool>) -> ResolvedPullRequest
 fn land(desk: &mut Desk) {
     desk.app
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(fixture_instance_id(), 42_424).with_landing_agent_selection(Some(
+            ready_health(fixture_instance_id(), 42_424).with_new_session_agent_selection(Some(
                 AgentSelection {
                     provider: ProviderId::new("codex"),
                     model: ModelId::new("gpt"),

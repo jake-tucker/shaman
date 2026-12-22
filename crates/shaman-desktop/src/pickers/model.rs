@@ -267,7 +267,7 @@ fn build_list_pane(window: &Window, kit: &Kit, narrow: bool) -> El {
     let c = &kit.c;
     let picker = window.model.model_picker();
     let current = window.model.agent_selection();
-    let rows = picker.rows(current);
+    let rows = picker.rows(current.as_ref());
 
     let active_key = rows.iter().find_map(|item| match item {
         ModelPickerRow::Model {
@@ -1513,7 +1513,7 @@ impl Window {
         self.model.directory_browser_mut().close();
         self.model.close_subagent_picker();
 
-        let current = self.model.agent_selection().cloned();
+        let current = self.model.agent_selection();
         let open_snapshot = self.model.open().snapshot();
         let in_open_session = open_snapshot.is_some();
         let request = if in_open_session {
@@ -1633,7 +1633,7 @@ impl Window {
                 .say("No concrete model is loaded yet; use /models to choose one".to_owned());
             return;
         };
-        let current = self.model.agent_selection().cloned();
+        let current = self.model.agent_selection();
         match cycle_reasoning_effort(&model, current.as_ref()) {
             ReasoningCycle::Advanced(selection) => {
                 self.apply_and_reply(ClientEvent::Reader(ReaderAct::ChooseAgentSelection(

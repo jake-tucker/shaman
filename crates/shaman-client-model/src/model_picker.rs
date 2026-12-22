@@ -168,6 +168,18 @@ pub enum ModelListSelection {
     Retry(ProviderId),
 }
 
+/// What a Server makes of an Agent Selection, as its catalog says.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ModelOffer {
+    /// Its catalog has not said which Models the Provider has.
+    NotKnown,
+    /// It has the Model, and offers the selection as this: without the options
+    /// the Model does not have there.
+    Offered(AgentSelection),
+    /// The Provider is not hosted or not enabled there, or lists no such Model.
+    NotOffered,
+}
+
 /// One Provider as a normalized catalog lists it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderModels {
@@ -483,6 +495,9 @@ pub struct ModelPicker {
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
     cached_providers: HashMap<Origin, Vec<ProviderModels>>,
+    /// What each cached catalog gives a Session that names no Agent Selection,
+    /// read in the order its Server gave its Providers.
+    default_selections: HashMap<Origin, AgentSelection>,
     catalog_revision: u64,
     providers: Vec<ProviderModels>,
     provider_scope: Option<ProviderId>,
@@ -597,6 +612,7 @@ impl ModelPicker {
             active.rename_origins(renames);
         }
         renames.rekey_origin_map(&mut self.cached_providers);
+        renames.rekey_origin_map(&mut self.default_selections);
         for presentation in &mut self.selection_presentations {
             renames.apply_origin(&mut presentation.origin);
         }
@@ -625,12 +641,29 @@ impl ModelPicker {
 
     pub fn forget_origin(&mut self, origin: &Origin) {
         self.cached_providers.remove(origin);
+        self.default_selections.remove(origin);
         self.selection_presentations
             .retain(|presentation| &presentation.origin != origin);
     }
 
+    /// Reads `catalog` for what `origin`'s Server gives a Session that names no
+    /// Agent Selection, while its Providers are still in that Server's order.
+    fn note_default_selection(&mut self, origin: &Origin, catalog: &ModelCatalog) {
+        let default = catalog
+            .providers
+            .iter()
+            .filter(|provider| !is_unavailable(&provider.status) && !is_disabled(&provider.status))
+            .find_map(|provider| provider.models.iter().find(|model| model.is_default))
+            .map(ModelDescriptor::default_agent_selection);
+        match default {
+            Some(selection) => self.default_selections.insert(origin.clone(), selection),
+            None => self.default_selections.remove(origin),
+        };
+    }
+
     /// Takes in a catalog pushed unasked by `origin`'s Server.
     pub fn adopt_catalog(&mut self, origin: Origin, catalog: ModelCatalog) {
+        self.note_default_selection(&origin, &catalog);
         let providers = normalize_catalog(catalog.providers);
         let sync_open = self.open && origin == *self.active_origin();
         if sync_open {
@@ -803,6 +836,7 @@ impl ModelPicker {
         if self.active_request.as_ref() != Some(request) {
             return;
         }
+        self.note_default_selection(request.origin(), &catalog);
         let providers = normalize_catalog(catalog.providers);
         self.cached_providers
             .insert(request.origin().clone(), providers.clone());
@@ -1654,6 +1688,53 @@ impl ModelPicker {
             .models
             .iter()
             .find(|descriptor| &descriptor.id == model)
+    }
+
+    /// What `origin`'s Server makes of `selection`, chosen there or on
+    /// another machine, as the catalog last heard from it says.
+    pub(crate) fn offer_on(&self, origin: &Origin, selection: &AgentSelection) -> ModelOffer {
+        let Some(catalog) = self.cached_providers.get(origin) else {
+            return ModelOffer::NotKnown;
+        };
+        let Some(provider) = catalog
+            .iter()
+            .find(|provider| provider.provider == selection.provider)
+        else {
+            return ModelOffer::NotOffered;
+        };
+        if is_disabled(&provider.status) {
+            return ModelOffer::NotOffered;
+        }
+        if provider.models.is_empty() && still_to_be_listed(&provider.status) {
+            return ModelOffer::NotKnown;
+        }
+        provider
+            .models
+            .iter()
+            .find(|model| model.id == selection.model)
+            .map_or(ModelOffer::NotOffered, |model| {
+                ModelOffer::Offered(AgentSelection {
+                    options: selection
+                        .options
+                        .iter()
+                        .filter(|chosen| {
+                            model.options.iter().any(|option| {
+                                option.id == chosen.id
+                                    && option_value_is_available(option, &chosen.value)
+                            })
+                        })
+                        .cloned()
+                        .collect(),
+                    ..selection.clone()
+                })
+            })
+    }
+
+    /// The Agent Selection `origin`'s Server gives a Session that names none,
+    /// as its catalog says it: the default Model of the first Provider that
+    /// can work.
+    pub(crate) fn default_selection_on(&self, origin: &Origin) -> Option<AgentSelection> {
+        self.default_selections.get(origin).cloned()
     }
 
     /// The concrete `ModelDescriptor` on `origin` for `current` (or that
@@ -2973,6 +3054,16 @@ fn is_unavailable(status: &ProviderCatalogStatus) -> bool {
     matches!(
         provider_condition(status),
         Some(ProviderCondition::Unavailable { .. })
+    )
+}
+
+/// Whether a Provider that lists no Models may only not have listed them yet.
+fn still_to_be_listed(status: &ProviderCatalogStatus) -> bool {
+    matches!(
+        status,
+        ProviderCatalogStatus::Refreshing
+            | ProviderCatalogStatus::Stale { .. }
+            | ProviderCatalogStatus::Unknown
     )
 }
 

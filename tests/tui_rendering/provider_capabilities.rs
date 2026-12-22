@@ -283,20 +283,14 @@ fn choose_on_landing(application: &mut Application, catalog: &ModelCatalog, name
         .expect("list the models");
     type_terminal_text(application, named);
     let mut transition = press(application, KeyCode::Enter, KeyModifiers::NONE);
-    if !matches!(
-        transition,
-        ApplicationTransition::ConfirmLandingAgentSelection(_)
-    ) {
+    if !matches!(transition, ApplicationTransition::RememberLandingChoice(_)) {
         // A Model with options opens them: take them as they stand.
         transition = press(application, KeyCode::Enter, KeyModifiers::CONTROL);
     }
-    let ApplicationTransition::ConfirmLandingAgentSelection(selection) = transition else {
-        panic!("choosing {named} confirms the Landing's selection: {transition:?}");
-    };
-    // The Server takes it, as the next choice waits on.
-    application
-        .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(selection))
-        .expect("the server confirms the selection");
+    assert!(
+        matches!(transition, ApplicationTransition::RememberLandingChoice(_)),
+        "choosing {named} is remembered: {transition:?}"
+    );
 }
 
 #[test]

@@ -34,15 +34,19 @@ use shaman_managed_client::{
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
     ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
-    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ManualCompactionRefusal,
-    ModelCatalog, MoveOutcome, MoveSessionRequest, Origin, PrepareCheckoutResult, PromptId,
-    QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest,
-    RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
-    SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
-    SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
-    UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
+    CreateSessionRequest, Decision, InsightsQuery, LandingChoice, ListDirectoryRequest,
+    ManualCompactionRefusal, ModelCatalog, MoveOutcome, MoveSessionRequest, Origin,
+    PrepareCheckoutResult, PromptId, QuestionnaireId, QuestionnaireOutcome,
+    QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult, ResolvedWorkspace,
+    SessionError, SessionErrorCode, SessionId, SessionListItem, SessionReference, SessionSnapshot,
+    SettingMutation, SkillCatalog, SkillCatalogRequest, UpdateAgentSelectionRequest,
+    UpdateApprovalPostureRequest, UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest,
+    WorkspaceId, WorkspaceListing,
 };
-use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::{
+    sync::mpsc::{UnboundedSender, unbounded_channel},
+    task::JoinHandle,
+};
 
 use crate::{Client, Refusals, RuntimeEvent, attach::AttachOperationId, refusals::peer_refusal};
 
@@ -186,14 +190,6 @@ pub(crate) enum SubmissionResult {
     /// not be asked.
     SessionMoveFailed {
         session: SessionReference,
-        error: String,
-    },
-    LandingAgentSelectionConfirmed {
-        origin: Origin,
-        selection: AgentSelection,
-    },
-    LandingAgentSelectionConfirmationFailed {
-        origin: Origin,
         error: String,
     },
     AgentSelectionUpdated {
@@ -765,22 +761,24 @@ pub(crate) fn spawn_skill_catalog_operation(
     })
 }
 
-pub(crate) fn spawn_landing_agent_selection_confirmation(
-    commands: SessionCommands,
-    origin: Origin,
-    selection: AgentSelection,
+/// Has the Client's own Server remember what is chosen on the Landing, in the
+/// order it is chosen, and tells the Client of each it could not. Must be
+/// made on the tokio runtime it is to run on.
+pub(crate) fn spawn_landing_choices(
     arrivals: Arrivals,
-) {
+) -> UnboundedSender<(Administration, LandingChoice)> {
+    let (choices, mut chosen) = unbounded_channel::<(Administration, LandingChoice)>();
     tokio::spawn(async move {
-        let result = match commands.confirm_landing_agent_selection(selection).await {
-            Ok(selection) => SubmissionResult::LandingAgentSelectionConfirmed { origin, selection },
-            Err(error) => SubmissionResult::LandingAgentSelectionConfirmationFailed {
-                error: arrivals.said(&origin, &error),
-                origin,
-            },
-        };
-        let _ = arrivals.send(Arrival::Submission(result));
+        while let Some((administration, choice)) = chosen.recv().await {
+            if let Err(error) = administration.remember_landing_choice(&choice).await {
+                let error = arrivals.said(&Origin::Local, &error);
+                let _ = arrivals.send(Arrival::Answer(RuntimeEvent::LandingChoiceNotRemembered(
+                    error,
+                )));
+            }
+        }
     });
+    choices
 }
 
 pub(crate) fn spawn_agent_selection_update(

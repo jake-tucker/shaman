@@ -8,7 +8,7 @@ use crate::tui_rendering::support::{
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
 use shaman::{
     protocol::{
-        AgentSelection, ModelAvailability, ModelCatalog, ModelId, ModelOptionChoice,
+        AgentSelection, LandingChoice, ModelAvailability, ModelCatalog, ModelId, ModelOptionChoice,
         ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
         ModelOptionRole, ModelOptionSelection, ModelOptionValue, ProviderCatalogStatus, ProviderId,
         ProviderModelCatalog, SessionId,
@@ -114,7 +114,16 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
     else {
         panic!("landing prompt should create a session");
     };
-    assert_eq!(request.agent_selection, None);
+    assert_eq!(
+        request.agent_selection.map(|begun| begun.options),
+        Some(vec![ModelOptionSelection {
+            id: ModelOptionId::new("reasoning_effort"),
+            value: ModelOptionValue::Select {
+                choice: ModelOptionChoiceId::new("medium"),
+            },
+        }]),
+        "the session begins with the default the landing shows"
+    );
 
     let mut unavailable = Application::default();
     let ApplicationTransition::ListModels(request) = unavailable
@@ -167,7 +176,7 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
                 KeyModifiers::NONE,
             )))
             .expect("apply a model without descriptors immediately"),
-        ApplicationTransition::ConfirmLandingAgentSelection(_)
+        ApplicationTransition::RememberLandingChoice(_)
     ));
     assert!(
         !rendered_application_rows(&unavailable)
@@ -211,8 +220,8 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
     assert!(status.contains("No concrete model is available"));
     assert!(status.contains("/models"));
 
-    let mut ambiguous = Application::default();
-    let ApplicationTransition::ListModels(request) = ambiguous
+    let mut several = Application::default();
+    let ApplicationTransition::ListModels(request) = several
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             shaman::tui::SemanticCommandId::ModelOptions,
         )))
@@ -245,18 +254,19 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
             capabilities: None,
         }
     };
-    ambiguous
+    several
         .handle_event(ApplicationEvent::ModelsRefreshed {
             request,
             catalog: ModelCatalog {
                 providers: vec![provider_default("codex"), provider_default("copilot")],
             },
         })
-        .expect("finish ambiguous provider resolution");
-    let status = rendered_application_rows(&ambiguous).join("\n");
-    assert!(!status.contains("Model options"));
-    assert!(status.contains("No concrete model is available"));
-    assert!(status.contains("/models"));
+        .expect("finish resolution among several providers");
+    let options = rendered_application_rows(&several).join("\n");
+    assert!(
+        options.contains("codex default") && options.contains("Fast"),
+        "the first provider the server lists is the one it begins with: {options}"
+    );
 }
 
 #[test]
@@ -966,12 +976,13 @@ fn context_tier_is_configurable_and_surfaces_once_it_leaves_its_default() {
             .join("\n")
             .contains("› Confirm")
     );
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )))
-        .expect("apply the staged context tier")
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
+        application
+            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .expect("apply the staged context tier")
     else {
         panic!("landing options should confirm the complete Agent Selection");
     };
@@ -992,12 +1003,13 @@ fn context_tier_is_configurable_and_surfaces_once_it_leaves_its_default() {
 #[test]
 fn a_context_tier_left_at_its_default_remains_a_present_selection_summary_field() {
     let mut application = landing_on_the_tiered_model();
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::CONTROL,
-        )))
-        .expect("apply the provider defaults")
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
+        application
+            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL,
+            )))
+            .expect("apply the provider defaults")
     else {
         panic!("landing options should confirm the complete agent selection");
     };
@@ -1108,7 +1120,7 @@ fn selection_summary_orders_unlabelled_provider_model_and_supported_options() {
                 KeyModifiers::CONTROL,
             )))
             .expect("apply the complete agent selection"),
-        ApplicationTransition::ConfirmLandingAgentSelection(_)
+        ApplicationTransition::RememberLandingChoice(_)
     ));
 
     let screen = rendered_application_rows_at(&application, 140, 16).join("\n");
@@ -1201,7 +1213,7 @@ fn confirm_stays_pinned_and_focused_across_navigation_and_catalog_refresh() {
         application
             .handle_terminal_event(key(KeyCode::Enter))
             .expect("confirm refreshed selection"),
-        ApplicationTransition::ConfirmLandingAgentSelection(expected)
+        ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(expected))
     );
 }
 
@@ -1499,7 +1511,7 @@ fn taking_the_default_routing_tier_stores_none_and_reads_as_the_picker_showed_it
     let options = rendered_application_rows_at(&application, 140, 18).join("\n");
     assert!(options.contains("Routing tier · Standard"), "{options}");
 
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) =
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
         press(&mut application, KeyCode::Enter, KeyModifiers::CONTROL)
     else {
         panic!("the landing confirms its selection");
@@ -1530,7 +1542,7 @@ fn going_back_to_the_default_routing_tier_stores_none() {
     let options = rendered_application_rows_at(&application, 140, 18).join("\n");
     assert!(options.contains("Routing tier · Standard"), "{options}");
 
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) =
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
         press(&mut application, KeyCode::Enter, KeyModifiers::CONTROL)
     else {
         panic!("the landing confirms its selection");
@@ -1544,7 +1556,7 @@ fn a_chosen_routing_tier_stands_in_the_selection_summary() {
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
     press(&mut application, KeyCode::Down, KeyModifiers::NONE);
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) =
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
         press(&mut application, KeyCode::Enter, KeyModifiers::CONTROL)
     else {
         panic!("the landing confirms its selection");
@@ -1629,7 +1641,7 @@ fn the_pointer_walks_options_and_their_choices_and_pressing_acts_as_enter_does()
     );
 
     let confirm = cell(&application, "Confirm");
-    let ApplicationTransition::ConfirmLandingAgentSelection(confirmed) =
+    let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(confirmed)) =
         left_click_at(&mut application, confirm)
     else {
         panic!("pressing Confirm confirms the staged agent selection");

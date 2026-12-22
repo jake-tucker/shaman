@@ -694,6 +694,9 @@ fn worktree_model_reasoning_and_posture_availability_cases() {
         )
     );
     let mut landing_claude = model();
+    let mut claude = crate::fixtures::listed("claude", "Claude", None, None);
+    claude.models = vec![crate::fixtures::model_of("claude", "claude-sonnet-4-6")];
+    crate::fixtures::hear_catalog(&mut landing_claude, &Origin::Local, vec![claude]);
     act(
         &mut landing_claude,
         ReaderAct::ChooseAgentSelection(AgentSelection {

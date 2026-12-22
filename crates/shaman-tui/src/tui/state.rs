@@ -1406,7 +1406,11 @@ impl TuiState {
         if self.model.open().route().is_none() && self.resolving_workspace().is_some() {
             return None;
         }
-        let selection = self.agent_selection()?;
+        let shaman_client_model::client::AgentInView::Selected(selection) =
+            self.model.agent_in_view()
+        else {
+            return None;
+        };
         let execution_directory = self
             .model
             .open()
@@ -2576,10 +2580,6 @@ impl TuiState {
                     self.cancel_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
                     self.sync_composer_completion();
                 }
-                if applied.landing_selection_taken {
-                    self.model_picker
-                        .refocus(self.model.landing_agent_selection());
-                }
                 let onboarded = health.onboarded;
                 // A re-check asked before the reconnect was asked of a
                 // connection that is gone, and the Server pushes what it is now.
@@ -2725,8 +2725,10 @@ impl TuiState {
             ManagedEvent::SessionCatalogReconciled(_) => {}
             ManagedEvent::Fatal(_)
             | ManagedEvent::AnotherRelease(_)
-            | ManagedEvent::RecoveryAttemptFailed(_)
-            | ManagedEvent::LandingMemory(_) => {}
+            | ManagedEvent::RecoveryAttemptFailed(_) => {}
+            ManagedEvent::LandingMemory(_) => self
+                .model_picker
+                .refocus(self.model.landing_agent_selection().as_ref()),
         }
     }
 
@@ -2946,7 +2948,7 @@ impl TuiState {
         self.opening_led = None;
         self.leave_route_surfaces();
         self.model_picker
-            .refocus(self.model.landing_agent_selection());
+            .refocus(self.model.landing_agent_selection().as_ref());
         self.sync_composer_completion();
     }
 
@@ -3002,7 +3004,7 @@ impl TuiState {
         let moment = self.moment();
         self.model.settle_landing(&taken, moment);
         if taken.agent_selection_changed {
-            let current = self.agent_selection().cloned();
+            let current = self.agent_selection();
             self.model_picker.refocus(current.as_ref());
         }
         self.reconcile_subagent_picker();
@@ -3203,7 +3205,7 @@ impl TuiState {
         self.composers().down_is_inert(self.composer_key())
     }
 
-    pub(super) fn agent_selection(&self) -> Option<&AgentSelection> {
+    pub(super) fn agent_selection(&self) -> Option<AgentSelection> {
         self.model.agent_selection()
     }
 
@@ -3212,7 +3214,7 @@ impl TuiState {
     /// populate the picker; the second adopts friendly metadata only when the
     /// event genuinely changed the Agent Selection.
     fn remember_agent_selection_presentation(&mut self) {
-        let selection = self.agent_selection().cloned();
+        let selection = self.agent_selection();
         let origin = self.model.open_origin().clone();
         self.model_picker
             .remember_selection(&origin, selection.as_ref());
@@ -4268,8 +4270,7 @@ pub enum ApplicationEvent {
         request: SkillCatalogRequest,
         error: String,
     },
-    LandingAgentSelectionConfirmed(AgentSelection),
-    LandingAgentSelectionConfirmationFailed(String),
+    LandingChoiceNotRemembered(String),
     AgentSelectionUpdated {
         operation_id: AgentSelectionOperationId,
         selection: AgentSelection,
@@ -5061,7 +5062,7 @@ pub enum ApplicationTransition {
     RetryCatalogOrigin(SessionListRequest),
     ListModels(ModelListRequest),
     RefreshSkills(SkillCatalogRequest),
-    ConfirmLandingAgentSelection(AgentSelection),
+    RememberLandingChoice(crate::protocol::LandingChoice),
     UpdateAgentSelection {
         session: SessionReference,
         request: UpdateAgentSelectionRequest,
@@ -7458,11 +7459,8 @@ impl Application {
                 self.state.load_skill_catalog(request, catalog);
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::LandingAgentSelectionConfirmed(selection) => {
-                self.confirm_landing_agent_selection(selection)
-            }
-            ApplicationEvent::LandingAgentSelectionConfirmationFailed(error) => {
-                self.fail_landing_agent_selection(error)
+            ApplicationEvent::LandingChoiceNotRemembered(error) => {
+                self.apply_to_model(ClientEvent::LandingChoiceNotRemembered(error))
             }
             ApplicationEvent::AgentSelectionUpdated {
                 operation_id,
@@ -10216,7 +10214,7 @@ impl Application {
                 let current = self
                     .state
                     .model_picker
-                    .selection_in_force(self.state.agent_selection());
+                    .selection_in_force(self.state.agent_selection().as_ref());
                 self.state.model_picker.close();
                 // Left open as its Server came to allow no change, it changes
                 // nothing.
@@ -11289,7 +11287,7 @@ impl Application {
         listing: CatalogListing,
     ) -> ApplicationTransition {
         let accepted = self.state.model_picker.is_active_request(request);
-        let current = self.state.agent_selection().cloned();
+        let current = self.state.agent_selection();
         if accepted {
             self.state
                 .model
@@ -11334,17 +11332,6 @@ impl Application {
             self.reconcile_model_options(CatalogListing::Complete);
         }
         ApplicationTransition::Continue
-    }
-
-    fn confirm_landing_agent_selection(
-        &mut self,
-        selection: AgentSelection,
-    ) -> Result<ApplicationTransition> {
-        self.apply_to_model(ClientEvent::LandingAgentSelectionConfirmed(selection))
-    }
-
-    fn fail_landing_agent_selection(&mut self, error: String) -> Result<ApplicationTransition> {
-        self.apply_to_model(ClientEvent::LandingAgentSelectionConfirmationFailed(error))
     }
 
     /// Hands `event` to the model's one entrance, where the TUI has nothing
@@ -13225,7 +13212,7 @@ impl Application {
                 if self.refuse_if_unavailable(SemanticCommandId::ModelList) {
                     return Ok(ApplicationTransition::Continue);
                 }
-                let current = self.state.agent_selection().cloned();
+                let current = self.state.agent_selection();
                 let provider_scope = self
                     .state
                     .model
@@ -15174,7 +15161,7 @@ impl Application {
     /// Advances the current Model's reasoning effort one step, refreshing the
     /// catalog instead when no concrete Model is cached to cycle through.
     fn cycle_model_reasoning_effort(&mut self) -> Result<ApplicationTransition> {
-        let current = self.state.agent_selection().cloned();
+        let current = self.state.agent_selection();
         let has_model = self
             .state
             .model_picker
@@ -15254,7 +15241,7 @@ impl Application {
             self.state.pending_model_options = false;
             return;
         }
-        let current = self.state.agent_selection().cloned();
+        let current = self.state.agent_selection();
         let Some(model) = self
             .state
             .model_picker
@@ -16498,8 +16485,8 @@ fn application_transition(transition: ClientTransition) -> ApplicationTransition
             ApplicationTransition::SettleSession { session, settled }
         }
         ClientTransition::ViewSession(session) => ApplicationTransition::ViewSession(session),
-        ClientTransition::ConfirmLandingAgentSelection(selection) => {
-            ApplicationTransition::ConfirmLandingAgentSelection(selection)
+        ClientTransition::RememberLandingChoice(choice) => {
+            ApplicationTransition::RememberLandingChoice(choice)
         }
         ClientTransition::UpdateAgentSelection { session, request } => {
             ApplicationTransition::UpdateAgentSelection { session, request }

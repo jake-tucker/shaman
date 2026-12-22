@@ -1,15 +1,14 @@
-//! The Agent Selection a Client holds: the Landing's, which a Session begun
-//! there begins from, remembered for each Origin; and the one a reader asked of
-//! the open Session, from the moment they chose it until its Server confirmed
-//! it. Each is sent one at a time, a newer choice made meanwhile waiting for
-//! the answer to the one in flight, so transport stays serialized and only the
-//! newest complete choice is sent.
+//! The Agent Selection a reader asked of the open Session, from the moment
+//! they chose it until its Server confirmed it; and the one each Server gives
+//! a Session that names none. A choice is sent one at a time, a newer one made
+//! meanwhile waiting for the answer to the one in flight, so transport stays
+//! serialized and only the newest complete choice is sent.
 
 use std::collections::HashMap;
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, Health, NewSessionAgent, Origin, ProviderId,
-    SessionReference, SessionSnapshot, UpdateAgentSelectionRequest,
+    AgentSelection, AgentSelectionOperationId, Health, NewSessionAgent, Origin, SessionReference,
+    SessionSnapshot, UpdateAgentSelectionRequest,
 };
 
 #[cfg(test)]
@@ -18,9 +17,9 @@ mod tests;
 /// What a Client asks a Server for the Agent Selection a reader chose.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SelectionAsk {
-    /// Ask the Client's own Server to confirm what a Session begun on the
-    /// Landing would begin from.
-    ConfirmLanding(AgentSelection),
+    /// Ask the Client's own Server to remember what was chosen on the
+    /// Landing.
+    RememberForLanding(AgentSelection),
     /// Ask `session`'s Server to take a new Agent Selection.
     Update {
         session: SessionReference,
@@ -51,16 +50,9 @@ struct PendingAgentSelection {
 /// The Agent Selections a Client holds.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgentSelections {
-    /// The Landing's selection on each Origin it has moved from.
-    by_origin: HashMap<Origin, Option<AgentSelection>>,
-    /// The Provider a new Worktree is prepared for on each Server, as that
-    /// Server's latest `Health` said it (`new_session_agent`), when the user
-    /// has not pinned a Landing selection of their own.
-    server_worktree_provider: HashMap<Origin, Option<ProviderId>>,
-    landing: Option<AgentSelection>,
-    confirmed_landing: Option<AgentSelection>,
-    pending_landing: Option<AgentSelection>,
-    queued_landing: Option<AgentSelection>,
+    /// What each Server gives a Session begun with no Agent Selection, as its
+    /// latest `Health` said it (`new_session_agent`).
+    server_defaults: HashMap<Origin, AgentSelection>,
     pending: Option<PendingAgentSelection>,
     /// Newest complete Agent Selection awaiting the in-flight request; rapid
     /// cycles coalesce here so transport stays serialized per Session.
@@ -69,17 +61,15 @@ pub(crate) struct AgentSelections {
 }
 
 impl AgentSelections {
-    /// The selection the composer reads with `open` the Session open, if
-    /// any: the Landing's, a Subagent's as its latest Turn began it, or the
-    /// open Session's, a choice the reader made there standing in front of
-    /// its Server's word until that word catches up.
-    pub(crate) fn reading<'a>(
+    /// The selection the composer reads with `session` open, as `snapshot`
+    /// last said it: a Subagent's as its latest Turn began it, or the open
+    /// Session's, a choice the reader made there standing in front of its
+    /// Server's word until that word catches up.
+    pub(crate) fn of_session<'a>(
         &'a self,
-        open: Option<(&SessionReference, &'a SessionSnapshot)>,
+        session: &SessionReference,
+        snapshot: &'a SessionSnapshot,
     ) -> Option<&'a AgentSelection> {
-        let Some((session, snapshot)) = open else {
-            return self.landing.as_ref();
-        };
         if snapshot.session.is_subagent() {
             return snapshot
                 .turns
@@ -106,22 +96,8 @@ impl AgentSelections {
             .or(snapshot.session.agent_selection.as_ref())
     }
 
-    pub(crate) fn landing(&self) -> Option<&AgentSelection> {
-        self.landing.as_ref()
-    }
-
     pub(crate) fn update_pending(&self) -> bool {
         self.pending.is_some() || self.queued.is_some()
-    }
-
-    /// The reader chose `selection` for the Landing.
-    pub(crate) fn choose_for_landing(&mut self, selection: AgentSelection) -> Option<SelectionAsk> {
-        self.landing = Some(selection.clone());
-        if self.pending_landing.is_some() {
-            self.queued_landing = Some(selection);
-            return None;
-        }
-        Some(self.begin_landing_confirmation(selection))
     }
 
     /// The reader chose `selection` for `session`, the open Session.
@@ -137,11 +113,6 @@ impl AgentSelections {
             return None;
         }
         Some(self.begin_update(session, selection))
-    }
-
-    fn begin_landing_confirmation(&mut self, selection: AgentSelection) -> SelectionAsk {
-        self.pending_landing = Some(selection.clone());
-        SelectionAsk::ConfirmLanding(selection)
     }
 
     fn begin_update(
@@ -162,42 +133,6 @@ impl AgentSelections {
                 selection,
             },
         }
-    }
-
-    /// The Client's own Server confirmed `selection` for the Landing, which
-    /// `origin` is the Landing of. Stale where no confirmation was awaited.
-    pub(crate) fn take_landing_confirmation(
-        &mut self,
-        selection: AgentSelection,
-        origin: &Origin,
-    ) -> SelectionTaken {
-        if self.pending_landing.take().is_none() {
-            return SelectionTaken::Stale;
-        }
-        self.confirmed_landing = Some(selection.clone());
-        if let Some(queued) = self.queued_landing.take()
-            && queued != selection
-        {
-            return SelectionTaken::Asks(self.begin_landing_confirmation(queued));
-        }
-        self.landing = Some(selection);
-        self.by_origin.insert(origin.clone(), self.landing.clone());
-        SelectionTaken::Settled
-    }
-
-    /// The Client's own Server refused the Landing's selection: Stale where no
-    /// confirmation was awaited, a newer choice asked where one supersedes the
-    /// refusal, and otherwise Settled with the last confirmed selection back
-    /// in force and the refusal the reader's to be told.
-    pub(crate) fn take_landing_refusal(&mut self) -> SelectionTaken {
-        if self.pending_landing.take().is_none() {
-            return SelectionTaken::Stale;
-        }
-        if let Some(queued) = self.queued_landing.take() {
-            return SelectionTaken::Asks(self.begin_landing_confirmation(queued));
-        }
-        self.landing = self.confirmed_landing.clone();
-        SelectionTaken::Settled
     }
 
     /// Retires the in-flight Agent Selection update named by `operation_id`,
@@ -292,52 +227,27 @@ impl AgentSelections {
         }
     }
 
-    /// Remembers the Landing's selection as `origin`'s.
-    pub(crate) fn remember_landing_for(&mut self, origin: &Origin) {
-        self.by_origin.insert(origin.clone(), self.landing.clone());
-    }
-
-    /// Takes up the Landing's selection remembered for `origin`.
-    pub(crate) fn resume_landing_for(&mut self, origin: &Origin) {
-        self.landing = self.by_origin.get(origin).cloned().flatten();
-        self.confirmed_landing = self.landing.clone();
-        self.pending_landing = None;
-        self.queued_landing = None;
-    }
-
-    pub(crate) fn forget_landing_for(&mut self, origin: &Origin) {
-        self.by_origin.remove(origin);
-        self.server_worktree_provider.remove(origin);
-    }
-
-    /// Records the Provider a Server's `Health` says a new Session would get,
-    /// matching `shaman-thin-client`'s rule: `new_session_agent()`.
+    /// Takes what `origin`'s Server says, in its `Health`, that a Session
+    /// begun with no Agent Selection would get.
     pub(crate) fn note_server_health(&mut self, origin: &Origin, health: &Health) {
-        let provider = match health.new_session_agent() {
-            NewSessionAgent::Agent(selection) => Some(selection.provider),
-            NewSessionAgent::NoAgent => None,
-        };
-        self.server_worktree_provider
-            .insert(origin.clone(), provider);
-    }
-
-    /// The Provider a new Worktree should be prepared for on `origin`, from
-    /// that Server's latest `Health`.
-    pub(crate) fn server_worktree_provider(&self, origin: &Origin) -> Option<ProviderId> {
-        self.server_worktree_provider.get(origin).cloned().flatten()
-    }
-
-    /// The Client's own Server said what a Session begun on its Landing
-    /// begins from; the Landing stands on that Server and takes it where
-    /// `taken`.
-    pub(crate) fn take_server_landing(&mut self, selection: Option<AgentSelection>, taken: bool) {
-        self.by_origin.insert(Origin::Local, selection.clone());
-        if taken {
-            self.landing = selection.clone();
-            self.confirmed_landing = selection;
-            self.pending_landing = None;
-            self.queued_landing = None;
+        match health.new_session_agent() {
+            NewSessionAgent::Agent(selection) => {
+                self.server_defaults.insert(origin.clone(), selection);
+            }
+            NewSessionAgent::NoAgent => {
+                self.server_defaults.remove(origin);
+            }
         }
+    }
+
+    /// What a Session begun on `origin` with no Agent Selection would get, as
+    /// that Server's latest `Health` said it.
+    pub(crate) fn server_default(&self, origin: &Origin) -> Option<&AgentSelection> {
+        self.server_defaults.get(origin)
+    }
+
+    pub(crate) fn forget_origin(&mut self, origin: &Origin) {
+        self.server_defaults.remove(origin);
     }
 
     /// A Session landed whose Agent Selection may have changed, which its
@@ -352,8 +262,7 @@ impl AgentSelections {
         if renames.is_empty() {
             return;
         }
-        renames.rekey_origin_map(&mut self.by_origin);
-        renames.rekey_origin_map(&mut self.server_worktree_provider);
+        renames.rekey_origin_map(&mut self.server_defaults);
         if let Some(pending) = &mut self.pending {
             renames.apply_reference(&mut pending.session);
         }

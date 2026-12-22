@@ -16,9 +16,10 @@ use shaman::{
         ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryStatus, SessionEvent,
     },
     protocol::{
-        Activity, AgentSelection, CreateSessionRequest, InitialPrompt, ModelAvailability,
-        ModelCatalog, ModelId, PromptId, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
-        ServerShutdown, SessionId, SessionStatus, SessionTimestamp, ShutdownReason, TurnStatus,
+        Activity, AgentSelection, CreateSessionRequest, InitialPrompt, LandingMemory,
+        ModelAvailability, ModelCatalog, ModelId, PromptId, ProviderCatalogStatus, ProviderId,
+        ProviderModelCatalog, ServerShutdown, SessionId, SessionStatus, SessionTimestamp,
+        ShutdownReason, TurnStatus,
     },
     server::ServerConfig,
     tui::{
@@ -137,7 +138,7 @@ fn headless_application_handles_terminal_and_managed_events_through_the_producti
 }
 
 #[test]
-fn connected_application_uses_the_persisted_landing_agent_selection() {
+fn a_client_opening_begins_with_the_agent_remembered_once_its_models_are_known() {
     let workspace = workspace_dir();
     let selected = AgentSelection {
         provider: ProviderId::new("codex"),
@@ -145,15 +146,27 @@ fn connected_application_uses_the_persisted_landing_agent_selection() {
         options: Vec::new(),
     };
     let mut application = Application::new(workspace.path(), Default::default());
-    application
-        .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(fixture_instance_id(), 42_424)
-                .with_landing_agent_selection(Some(selected.clone())),
-        )))
-        .expect("connect with persisted landing agent selection");
+    for event in [
+        ManagedEvent::Connected(ready_health(fixture_instance_id(), 42_424)),
+        ManagedEvent::LandingMemory(Box::new(LandingMemory {
+            agent_selection: Some(selected.clone()),
+            ..LandingMemory::default()
+        })),
+    ] {
+        application
+            .handle_event(ApplicationEvent::Managed(event))
+            .expect("connect to a server remembering an agent selection");
+    }
 
     let before_catalog = rendered_application_rows_at(&application, 100, 16).join("\n");
-    assert!(before_catalog.contains("codex · gpt-remembered"));
+    assert!(
+        !before_catalog.contains("gpt-remembered"),
+        "{before_catalog}"
+    );
+    assert!(
+        !before_catalog.contains("Agent unavailable"),
+        "{before_catalog}"
+    );
     let ApplicationTransition::ListModels(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             shaman::tui::SemanticCommandId::ModelList,

@@ -191,10 +191,7 @@ fn landing() -> Application {
         )))
         .expect("cycle the reasoning effort");
     assert!(
-        matches!(
-            transition,
-            ApplicationTransition::ConfirmLandingAgentSelection(_)
-        ),
+        matches!(transition, ApplicationTransition::RememberLandingChoice(_)),
         "cycling chooses an agent selection on the landing"
     );
     application

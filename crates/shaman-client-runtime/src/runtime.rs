@@ -13,9 +13,10 @@ use shaman_client_model::{
     remotes::{KnownRemotes, RemoteRenames},
 };
 use shaman_managed_client::{
-    ManagedClient, ManagedEvent, SessionCommands, SessionStreamError, SessionSubscription,
+    Administration, ManagedClient, ManagedEvent, SessionCommands, SessionStreamError,
+    SessionSubscription,
 };
-use shaman_protocol::{Origin, SessionDeleted, SessionId, SessionReference};
+use shaman_protocol::{LandingChoice, Origin, SessionDeleted, SessionId, SessionReference};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     time::Sleep,
@@ -30,11 +31,10 @@ use crate::{
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
         spawn_context_breakdown_read, spawn_directory_listing, spawn_file_change_diffs_read,
-        spawn_identity_notice_dismissal, spawn_insights_read,
-        spawn_landing_agent_selection_confirmation, spawn_preview_checkout_removal,
-        spawn_prompt_admission, spawn_remove_checkout, spawn_session_creation,
-        spawn_session_operation, spawn_session_view, spawn_thumbnail, spawn_usage_metrics_read,
-        spawn_workspace_description_set,
+        spawn_identity_notice_dismissal, spawn_insights_read, spawn_landing_choices,
+        spawn_preview_checkout_removal, spawn_prompt_admission, spawn_remove_checkout,
+        spawn_session_creation, spawn_session_operation, spawn_session_view, spawn_thumbnail,
+        spawn_usage_metrics_read, spawn_workspace_description_set,
     },
     tasks::SessionTasks,
     timers::{
@@ -113,6 +113,9 @@ pub struct Runtime<C: Client> {
     interactive: Option<crate::interactive::Owner>,
     reference_search: Option<tokio::task::AbortHandle>,
     arrivals: Arrivals,
+    /// What the reader chose on the Landing, for the Client's own Server to
+    /// remember.
+    landing_choices: UnboundedSender<(Administration, LandingChoice)>,
     arrived: UnboundedReceiver<Arrival>,
     thumbnails: UnboundedSender<ThumbnailArrival<C>>,
     thumbnailed: UnboundedReceiver<ThumbnailArrival<C>>,
@@ -262,6 +265,7 @@ impl<C: Client> Runtime<C> {
         let (thumbnails, thumbnailed) = unbounded_channel();
         let (answers, answered) = unbounded_channel();
         let (access_answers, access_answered) = unbounded_channel();
+        let arrivals = Arrivals::new(arrivals);
         Self {
             managed,
             updates: None,
@@ -273,7 +277,8 @@ impl<C: Client> Runtime<C> {
             reference_search: None,
             whereabouts,
             tasks: SessionTasks::default(),
-            arrivals: Arrivals::new(arrivals),
+            landing_choices: spawn_landing_choices(arrivals.clone()),
+            arrivals,
             arrived,
             thumbnails,
             thumbnailed,
@@ -1110,22 +1115,6 @@ impl<C: Client> Runtime<C> {
                     error,
                 }
             }
-            SubmissionResult::LandingAgentSelectionConfirmed {
-                origin: answered,
-                selection,
-            } => {
-                let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Landing(answered))?;
-                RuntimeEvent::LandingAgentSelectionConfirmed(selection)
-            }
-            SubmissionResult::LandingAgentSelectionConfirmationFailed {
-                origin: answered,
-                error,
-            } => {
-                let answered = self.known_remotes.resolve_origin(&answered);
-                self.judge(Judgment::Landing(answered))?;
-                RuntimeEvent::LandingAgentSelectionConfirmationFailed(error)
-            }
             SubmissionResult::AgentSelectionUpdated {
                 session,
                 operation_id,
@@ -1375,14 +1364,10 @@ impl<C: Client> Runtime<C> {
             ClientTransition::ViewSession(session) => {
                 spawn_session_view(self.commands_for(session.origin.clone()), session);
             }
-            ClientTransition::ConfirmLandingAgentSelection(selection) => {
-                let origin = self.whereabouts.landing_origin.clone();
-                spawn_landing_agent_selection_confirmation(
-                    self.commands_for(origin.clone()),
-                    origin,
-                    selection,
-                    self.arrivals.clone(),
-                );
+            ClientTransition::RememberLandingChoice(choice) => {
+                let _ = self
+                    .landing_choices
+                    .send((self.managed.administration(), choice));
             }
             ClientTransition::UpdateAgentSelection { session, request } => {
                 spawn_agent_selection_update(

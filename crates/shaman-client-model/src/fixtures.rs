@@ -441,8 +441,22 @@ pub(crate) fn on_provider(mut session: SessionSnapshot, provider: &str) -> Sessi
     session
 }
 
+/// `provider`'s Model `id`, not its default and with no options.
+pub(crate) fn model_of(provider: &str, id: &str) -> shaman_protocol::ModelDescriptor {
+    shaman_protocol::ModelDescriptor {
+        provider: shaman_protocol::ProviderId::new(provider),
+        id: shaman_protocol::ModelId::new(id),
+        display_name: id.to_owned(),
+        description: String::new(),
+        is_default: false,
+        availability: shaman_protocol::ModelAvailability::Available,
+        options: Vec::new(),
+        details: shaman_protocol::ModelDetails::default(),
+    }
+}
+
 /// `provider`'s entry in a catalog naming it `name`, of `kind`, declaring
-/// `capabilities`, with no Models.
+/// `capabilities`, with the one Model [`on_provider`] names.
 pub(crate) fn listed(
     provider: &str,
     name: &str,
@@ -452,7 +466,7 @@ pub(crate) fn listed(
     shaman_protocol::ProviderModelCatalog {
         provider: shaman_protocol::ProviderId::new(provider),
         display_name: name.to_owned(),
-        models: Vec::new(),
+        models: vec![model_of(provider, "model")],
         status: shaman_protocol::ProviderCatalogStatus::Fresh,
         approval_posture: None,
         kind,

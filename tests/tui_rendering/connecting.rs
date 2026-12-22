@@ -316,7 +316,7 @@ fn a_pushed_catalog_names_the_landing_model_without_opening_the_picker() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             ready_health(fixture_instance_id(), 42_424)
-                .with_landing_agent_selection(Some(selection)),
+                .with_new_session_agent_selection(Some(selection)),
         )))
         .expect("restore the local landing selection");
     application = super::support::access_ready(application);
@@ -367,7 +367,7 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_landing_moves() {
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
             ready_health(fixture_instance_id(), 42_424)
-                .with_landing_agent_selection(Some(selection)),
+                .with_new_session_agent_selection(Some(selection)),
         )))
         .expect("restore the local landing selection");
     application = super::support::access_ready(application);

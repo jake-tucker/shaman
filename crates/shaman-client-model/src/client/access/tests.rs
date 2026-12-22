@@ -591,7 +591,7 @@ fn a_posture_row_is_disabled_by_its_own_dimension_alone() {
         .open()
         .snapshot()
         .and_then(|open| open.session.approval_posture.clone());
-    let selection = model.agent_selection().cloned();
+    let selection = model.agent_selection();
     let scope = selection.as_ref().map(|chosen| chosen.provider.clone());
     model
         .model_picker_mut()

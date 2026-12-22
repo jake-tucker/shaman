@@ -116,7 +116,7 @@ impl TuiState {
     ) -> R {
         let current_model = self
             .model_picker
-            .cached_model_for_options(self.agent_selection());
+            .cached_model_for_options(self.agent_selection().as_ref());
         read(&AvailabilityContext {
             platform: self.platform,
             in_sidekick_workspace: self.open_session_is_sidekicks(),

@@ -1202,6 +1202,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
 
     // Direct ChooseAgentSelection changing Provider on ClientModel also clears the override.
     let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    fixtures::hear_catalog(&mut model, &Origin::Local, sample_catalog().providers);
     let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
     model.set_landing_approval_posture(Some(accept_edits.clone()));
     assert_eq!(model.landing_approval_posture(), Some(accept_edits));
@@ -1481,6 +1482,7 @@ fn landing_posture_lifecycle_across_location_landing_rename_quit_and_creation() 
 fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
     let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
     let claude_sel = claude_sonnet().default_agent_selection();
+    fixtures::hear_catalog(&mut model, &Origin::Local, sample_catalog().providers);
     let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
     let accept_edits = ApprovalPosture::Claude {
         permission_mode: ClaudePermissionMode::AcceptEdits,
@@ -1659,6 +1661,7 @@ fn cycle_approval_posture_lives_in_model_for_landing_and_open_session() {
 
     // Choose Claude on Landing: EffectiveSettings::default() gives Auto -> cycles to Default.
     let claude_sel = claude_sonnet().default_agent_selection();
+    fixtures::hear_catalog(&mut model, &Origin::Local, sample_catalog().providers);
     let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
     let expected_first = ApprovalPosture::Claude {
         permission_mode: ClaudePermissionMode::Default,

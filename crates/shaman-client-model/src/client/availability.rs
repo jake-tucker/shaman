@@ -620,7 +620,10 @@ impl ClientModel {
                         "A subagent's reasoning effort cannot be changed".to_owned(),
                     );
                 }
-                match reasoning_effort_unavailable(ctx.current_model, self.agent_selection()) {
+                match reasoning_effort_unavailable(
+                    ctx.current_model,
+                    self.agent_selection().as_ref(),
+                ) {
                     Some(reason) => CommandAvailability::Unavailable(reason),
                     None => CommandAvailability::Available,
                 }

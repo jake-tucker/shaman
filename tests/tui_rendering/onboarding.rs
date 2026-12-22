@@ -72,6 +72,16 @@ fn offered_onboarding(workspace: &Path) -> Application {
     application
 }
 
+/// The frame down to the foot of the flow's own panel, without the landing's
+/// footer beneath it, which names the model a session would begin with.
+fn step(application: &Application) -> String {
+    screen(application)
+        .lines()
+        .take_while(|row| !row.contains('└'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn screen(application: &Application) -> String {
     rendered_application_rows_at(application, 108, 24).join("\n")
 }
@@ -2139,7 +2149,7 @@ fn the_derivation_step_follows_enablement_and_availability_as_they_change() {
     let mut settings = settings_deriving_with(DerivationErrand::FollowSession);
     settings.provider.codex.enabled = false;
     deliver_settings(&mut application, settings);
-    let turned_off = screen(&application);
+    let turned_off = step(&application);
     assert!(
         !turned_off.contains("Codex") && !turned_off.contains("GPT-5"),
         "Codex, turned off on the step before, offers nothing: {turned_off}"
@@ -2465,7 +2475,7 @@ fn retrying_on_the_derivation_step_viewing_studio(workspace: &Path) -> Applicati
     type_terminal_text(&mut application, "/onboarding");
     press(&mut application, KeyCode::Enter);
     confirm_step(&mut application);
-    let shown = screen(&application);
+    let shown = step(&application);
     assert!(shown.contains("Step 2 of 4"), "{shown}");
     assert!(
         shown.contains("GPT-5 Mini") && !shown.contains("Studio model"),
@@ -2490,7 +2500,7 @@ fn the_derivation_step_lists_and_retries_the_clients_own_server_while_a_remote_i
     let mut listed = pushed_catalog();
     listed.providers[2].status = ProviderCatalogStatus::Fresh;
     answer_recheck(&mut application, recheck, Ok(listed));
-    let relisted = screen(&application);
+    let relisted = step(&application);
     assert!(
         relisted.contains("Claude model") && !relisted.contains("Studio model"),
         "what the retry found is the step's: {relisted}"
@@ -2802,7 +2812,7 @@ fn a_failed_retry_of_the_clients_own_server_shows_its_retry_rows_while_a_remote_
         Err("the server did not answer".to_owned()),
     );
 
-    let failed = screen(&application);
+    let failed = step(&application);
     assert!(failed.contains("Step 2 of 4"), "{failed}");
     assert!(
         failed.contains("Retry Codex: the server did not answer")
@@ -3051,7 +3061,7 @@ fn a_listing_failure_stands_through_settings_until_a_catalog_supersedes_it() {
     let mut settings = settings_deriving_with(DerivationErrand::FollowSession);
     settings.provider.codex.enabled = false;
     deliver_settings(&mut application, settings);
-    let turned_off = screen(&application);
+    let turned_off = step(&application);
     assert!(
         turned_off.contains("Retry Claude: timed out"),
         "a snapshot of the settings says nothing of the listing: {turned_off}"

@@ -917,9 +917,9 @@ impl RunLoop {
                     request,
                 }));
             }
-            Transition::ConfirmLandingAgentSelection(selection) => asks.push(Ask::Model(
-                ClientTransition::ConfirmLandingAgentSelection(selection),
-            )),
+            Transition::RememberLandingChoice(choice) => {
+                asks.push(Ask::Model(ClientTransition::RememberLandingChoice(choice)));
+            }
             Transition::UpdateAgentSelection { session, request } => {
                 asks.push(Ask::Model(ClientTransition::UpdateAgentSelection {
                     session,
@@ -1608,19 +1608,10 @@ impl RunLoop {
                 self.application
                     .handle_event(ApplicationEvent::CheckoutRemoval { request_id, result })?;
             }
-            RuntimeEvent::LandingAgentSelectionConfirmed(selection) => {
+            RuntimeEvent::LandingChoiceNotRemembered(error) => {
                 self.needs_redraw = true;
-                let transition = self
-                    .application
-                    .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(selection))?;
-                flush_landing_agent_selection(transition, asks);
-            }
-            RuntimeEvent::LandingAgentSelectionConfirmationFailed(error) => {
-                self.needs_redraw = true;
-                let transition = self.application.handle_event(
-                    ApplicationEvent::LandingAgentSelectionConfirmationFailed(error),
-                )?;
-                flush_landing_agent_selection(transition, asks);
+                self.application
+                    .handle_event(ApplicationEvent::LandingChoiceNotRemembered(error))?;
             }
             RuntimeEvent::AgentSelectionUpdated {
                 operation_id,
@@ -2340,14 +2331,6 @@ fn flush_agent_selection(transition: ApplicationTransition, asks: &mut Vec<TuiAs
             session,
             request,
         }));
-    }
-}
-
-fn flush_landing_agent_selection(transition: ApplicationTransition, asks: &mut Vec<TuiAsk>) {
-    if let ApplicationTransition::ConfirmLandingAgentSelection(selection) = transition {
-        asks.push(Ask::Model(ClientTransition::ConfirmLandingAgentSelection(
-            selection,
-        )));
     }
 }
 

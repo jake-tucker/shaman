@@ -288,7 +288,7 @@ fn skill_completion_replaces_only_the_query_binds_it_and_keeps_the_prompt_open()
     let mut application = Application::new(workspace.path(), Default::default());
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(Uuid::new_v4(), 42).with_landing_agent_selection(Some(selection)),
+            ready_health(Uuid::new_v4(), 42).with_new_session_agent_selection(Some(selection)),
         )))
         .expect("connect application");
     let request = SkillCatalogRequest {
@@ -821,11 +821,13 @@ fn a_catalog_warning_spans_the_split_skill_completion_beneath_the_list_and_pane(
     let mut application = Application::new(workspace.path(), Default::default());
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(Uuid::new_v4(), 42).with_landing_agent_selection(Some(AgentSelection {
-                provider: ProviderId::new("codex"),
-                model: ModelId::new("gpt-fixture"),
-                options: Vec::new(),
-            })),
+            ready_health(Uuid::new_v4(), 42).with_new_session_agent_selection(Some(
+                AgentSelection {
+                    provider: ProviderId::new("codex"),
+                    model: ModelId::new("gpt-fixture"),
+                    options: Vec::new(),
+                },
+            )),
         )))
         .expect("connect application");
     let request = SkillCatalogRequest {
@@ -1142,7 +1144,7 @@ fn skill_completion_shows_live_catalog_states_and_retries_failed_discovery() {
     let mut application = Application::new(workspace.path(), Default::default());
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(Uuid::new_v4(), 42).with_landing_agent_selection(Some(selection)),
+            ready_health(Uuid::new_v4(), 42).with_new_session_agent_selection(Some(selection)),
         )))
         .expect("connect application");
     let request = SkillCatalogRequest {
@@ -2184,7 +2186,7 @@ pub(crate) fn application_with_skills(
     let mut application = Application::new(workspace.path(), Default::default());
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(Uuid::new_v4(), 42).with_landing_agent_selection(Some(selection)),
+            ready_health(Uuid::new_v4(), 42).with_new_session_agent_selection(Some(selection)),
         )))
         .expect("connect application");
     let request = SkillCatalogRequest {
@@ -3934,7 +3936,7 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
     let workspace = workspace_dir();
     let mut app = Application::new(workspace.path(), Default::default());
     app.handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-        ready_health(Uuid::new_v4(), 42).with_landing_agent_selection(Some(AgentSelection {
+        ready_health(Uuid::new_v4(), 42).with_new_session_agent_selection(Some(AgentSelection {
             provider: ProviderId::new("codex"),
             model: ModelId::new("gpt-fixture"),
             options: vec![],

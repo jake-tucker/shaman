@@ -1890,3 +1890,18 @@ pub(crate) fn lapsed_relay(
         }],
     }
 }
+
+/// One of `provider`'s Models, available and with no Model Options, for a catalog that offers it.
+#[cfg(test)]
+pub(crate) fn model_of(provider: &str, id: &str, name: &str) -> shaman_protocol::ModelDescriptor {
+    shaman_protocol::ModelDescriptor {
+        id: shaman_protocol::ModelId::new(id),
+        provider: shaman_protocol::ProviderId::new(provider),
+        display_name: name.to_owned(),
+        description: String::new(),
+        is_default: true,
+        availability: shaman_protocol::ModelAvailability::Available,
+        options: Vec::new(),
+        details: shaman_protocol::ModelDetails::default(),
+    }
+}

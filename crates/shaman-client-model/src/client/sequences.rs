@@ -102,14 +102,12 @@ impl ClientModel {
     }
 
     /// Stands the Landing on `origin`, where it last stood there, touching
-    /// nothing of a Session that may be open: its Agent Selection is
-    /// remembered for the Server it leaves, its Worktree intent, the Approval
+    /// nothing of a Session that may be open: its Worktree intent, the Approval
     /// Posture chosen there for the next Session and the Session a Prompt on
     /// its way was asking that Server for are let go of,
     /// the Attachments its draft binds, stored there, are left behind as plain
     /// labels, and whatever was open to choose where it stands closes.
     pub(crate) fn stand_landing_on(&mut self, origin: Origin) -> LeftBehind {
-        self.selections.remember_landing_for(&self.landing_origin);
         self.submissions.forget_beginning();
         self.landing.unsaid = None;
         self.landing.take_new_worktree();
@@ -145,7 +143,6 @@ impl ClientModel {
         if chose_there(self.directory_browser.purpose()) {
             self.directory_browser.close();
         }
-        self.selections.resume_landing_for(&self.landing_origin);
         left_behind
     }
 

@@ -1358,7 +1358,7 @@ fn a_carried_draft_recovered_to_the_landing_is_judged_by_the_landings_rule() {
         .expect("the new server's catalog holds none of the sessions");
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Connected(
-            ready_health(uuid::Uuid::new_v4(), 42_425).with_landing_agent_selection(Some(
+            ready_health(uuid::Uuid::new_v4(), 42_425).with_new_session_agent_selection(Some(
                 AgentSelection {
                     provider: ProviderId::new("codex"),
                     model: ModelId::new("fixture-model"),

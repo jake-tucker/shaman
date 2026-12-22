@@ -315,11 +315,11 @@ fn landing_picker_lists_providers_badges_warning_price_search_and_details() {
     assert!(all_text(&rt).contains("Not accepted"));
 
     // Nothing applied to Landing until "Use": Esc cancels.
-    let before = rt.state.model.agent_selection().cloned();
+    let before = rt.state.model.agent_selection();
     send_key(&mut rt, Key::Escape, BARE);
     settled(&mut rt);
     assert!(!rt.state.model.model_picker().is_open());
-    assert_eq!(rt.state.model.agent_selection().cloned(), before);
+    assert_eq!(rt.state.model.agent_selection(), before);
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,7 +1113,11 @@ fn keyboard_navigation_tab_order_arrows_return_is_use_and_esc_discards() {
         assert!(!rt.state.model.model_picker().is_open());
         assert_eq!(focused(&rt).as_deref(), Some("composer"));
         assert_eq!(
-            rt.state.model.agent_selection().map(|s| s.model.as_str()),
+            rt.state
+                .model
+                .agent_selection()
+                .map(|s| s.model.to_string())
+                .as_deref(),
             Some("claude-sonnet-4-6")
         );
         assert!(
@@ -2537,7 +2541,11 @@ fn model_picker_matches_prototype_surfaces_inline_id_use_button_and_posture_tabl
             "{platform:?}: primary+Enter applies and closes Model Picker"
         );
         assert_eq!(
-            rt.state.model.agent_selection().map(|s| s.model.as_str()),
+            rt.state
+                .model
+                .agent_selection()
+                .map(|s| s.model.to_string())
+                .as_deref(),
             Some("claude-opus-4-6")
         );
     }

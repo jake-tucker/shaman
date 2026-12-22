@@ -461,9 +461,10 @@ impl ClientModel {
                         &health.identity.build_identity,
                         matches!(news.lifecycle, Some(Lifecycle::Replaced { .. })),
                     );
-                    news.landing_selection_taken =
-                        self.take_server_landing_selection(health.landing_agent_selection.clone());
                 }
+            }
+            ManagedEvent::LandingMemory(memory) => {
+                self.hear_landing_memory(memory.as_ref().clone());
             }
             ManagedEvent::Onboarded(onboarded) => {
                 if lifecycle_origin == &Origin::Local
@@ -692,12 +693,11 @@ impl ClientModel {
     }
 
     /// Everything held for a Remote whose Pairing has ended: its recovery is
-    /// past, and the Landing's selection remembered there and the Prompts
-    /// held waiting in its Sessions are forgotten, since none will be read
-    /// again.
+    /// past, and the Agent it gave Sessions naming none and the Prompts held
+    /// waiting in its Sessions are forgotten, since none will be read again.
     pub(crate) fn end_pairing(&mut self, origin: &Origin) {
         self.end_recovery(origin);
-        self.forget_landing_selection(origin);
+        self.selections.forget_origin(origin);
         self.submissions.forget_origin(origin);
     }
 
