@@ -5,6 +5,7 @@ mod beginning;
 mod choosing;
 mod compatibility;
 mod drafts;
+mod landing;
 mod listing;
 mod network_map;
 mod network_sharing;

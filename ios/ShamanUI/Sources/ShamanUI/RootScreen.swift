@@ -44,7 +44,7 @@ public struct RootScreen: View {
         ProgressView()
       case .nowhere:
         PairingScreen(core: core, invite: invite)
-      case .remote(_, let beginsIn):
+      case .unchosen(let beginsIn), .remote(_, let beginsIn):
         let asked = held.launched
         ColumnsScreen(
           core: core, appVersion: appVersion, beginsIn: beginsIn, invite: invite,
@@ -67,13 +67,13 @@ public struct RootScreen: View {
           // A phone holding no Remote has nothing to return to, now or once it pairs again.
           kept = ""
           restoring = false
-        case (.remote, .remote):
+        case (.some(let was), _) where was != .nowhere:
           // Handed already to the listing shown, once this launch.
           restoring = false
         default: break
         }
         self.outlook = outlook
-        if case .remote = outlook {
+        if outlook != .nowhere {
           keep(KeptScene(stored: kept))
         }
       }

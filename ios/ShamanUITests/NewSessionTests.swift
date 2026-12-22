@@ -56,7 +56,6 @@ final class NewSessionTests: XCTestCase {
     XCTAssertEqual(
       element("landing.place", in: app).label, "shaman", "over where it will begin, with one Remote naming no Origin")
     XCTAssertEqual(element("landing.workspace", in: app).label, "shaman")
-    XCTAssertEqual(element("landing.origin", in: app).label, "workstation")
     XCTAssertTrue(element("landing.description", in: app).label.hasPrefix("A terminal client for coding agents"))
     let own = app.buttons.matching(identifier: "landing.models.tile").firstMatch
     XCTAssertTrue(own.waitForExistence(timeout: 5), "the Agent it will get, the Server's own")

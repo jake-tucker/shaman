@@ -37,6 +37,23 @@ impl Behind {
         }
     }
 
+    /// How the Remote stands as such a side has it: the other way round of
+    /// [`Self::of_status`].
+    pub fn status(self) -> RemoteStatus {
+        match self {
+            Self::App => RemoteStatus::Ahead,
+            Self::Server => RemoteStatus::Behind,
+        }
+    }
+
+    /// The side to update, as a tag beside the Remote's name.
+    pub fn tag(self) -> String {
+        match self {
+            Self::App => "Update the app".to_owned(),
+            Self::Server => "Update Shaman there".to_owned(),
+        }
+    }
+
     /// What an act refused for it says, in the banner over the screen that
     /// asked.
     pub fn refusal(self) -> String {
@@ -138,6 +155,9 @@ mod tests {
             Some(Behind::Server)
         );
         assert_eq!(Behind::of_status(RemoteStatus::Revoked), None);
+        for behind in [Behind::App, Behind::Server] {
+            assert_eq!(Behind::of_status(behind.status()), Some(behind));
+        }
     }
 
     #[test]
@@ -153,9 +173,10 @@ mod tests {
                 behind.landing_line("desk"),
                 behind.unread("desk"),
                 behind.tree_refusal(),
+                behind.tag(),
             ] {
-                assert!(words.contains(side), "{words}");
                 let lowered = words.to_lowercase();
+                assert!(lowered.contains(&side.to_lowercase()), "{words}");
                 assert!(
                     !lowered.contains("version") && !lowered.contains("floor"),
                     "{words}"

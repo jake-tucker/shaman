@@ -330,11 +330,7 @@ async fn a_prompt_sent_from_the_landing_is_kept_in_its_draft_until_its_session_i
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let working = workspace(&holder, WORKING);
     desk.begin(&working, "Map the workspace").await;
-    let first = listed(&phone, "Map the workspace").await;
-    drop(phone.open(&first));
-    phone
-        .outlook_until(|outlook| matches!(outlook, Outlook::Remote { .. }))
-        .await;
+    phone.choose_workspace("desk", WORKING).await;
     let landing = phone.landing_until(|landing| landing.can_send).await;
     let key = landing.draft;
     phone
@@ -399,8 +395,9 @@ async fn the_drafts_of_a_remote_no_longer_held_are_dropped_and_no_others() {
     phone
         .window
         .set_draft(in_lab.clone(), "for the lab".to_owned(), 0);
-    // The Landing's is written where the Outlook stands, at the lab, paired
-    // last; the Outlook turning toward the desk drops nothing.
+    // The Landing's is written where it stands, at the lab; opening a Session
+    // on the desk drops nothing.
+    phone.choose_remote("lab").await.expect("chosen");
     let landing = phone.landing_until(|_| true).await.draft;
     phone
         .outlook_until(|outlook| matches!(outlook, Outlook::Remote { name, .. } if name == "lab"))
@@ -409,9 +406,6 @@ async fn the_drafts_of_a_remote_no_longer_held_are_dropped_and_no_others() {
         .window
         .set_draft(landing.clone(), "to begin in the lab".to_owned(), 0);
     drop(phone.open(&on_desk));
-    phone
-        .outlook_until(|outlook| matches!(outlook, Outlook::Remote { name, .. } if name == "desk"))
-        .await;
     assert_eq!(
         phone.window.draft(landing.clone()).text,
         "to begin in the lab"
@@ -514,7 +508,7 @@ async fn a_draft_written_in_a_session_being_begun_is_not_dropped_by_a_listing_th
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let working = workspace(&holder, WORKING);
     desk.begin(&working, "Map the workspace").await;
-    drop(phone.open(&listed(&phone, "Map the workspace").await));
+    phone.choose_workspace("desk", WORKING).await;
     phone.landing_until(|landing| landing.can_send).await;
     // Its Workspace's directory goes, so the Session begun there is refused,
     // and stands where it is being begun.

@@ -27,7 +27,7 @@ pub fn machine_label(origin: &Origin) -> &str {
 
 /// Whether this machine can speak with a Remote of `status`, within reach or
 /// not: its Pairing stands, and neither side is too old for the other.
-pub(crate) const fn speaks_with(status: RemoteStatus) -> bool {
+pub const fn speaks_with(status: RemoteStatus) -> bool {
     RemoteLeftReason::from_terminal_status(status).is_none()
 }
 

@@ -344,7 +344,8 @@
       let note = landingNote.withLock { $0 }
       guard let remote = currentRemote() else {
         return Landing(
-          title: "New session", place: "", workspace: nil, asks: "Pair with a server to begin a session there",
+          title: "New session", place: "", remotes: nil, workspace: nil, finding: nil,
+          asks: "Pair with a server to begin a session there",
           elsewhere: nil, worktree: nil, workingCopy: nil, models: nil, agent: nil, providerGlyph: nil,
           unreachable: nil,
           note: note, tag: nil, withheld: nil,

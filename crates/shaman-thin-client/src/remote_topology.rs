@@ -1728,8 +1728,7 @@ mod tests {
         let remotes = Remotes::new(
             redeemer.clone(),
             relays,
-            &[],
-            &std::collections::BTreeMap::new(),
+            crate::landing::Landings::new(redeemer.clone(), Default::default()),
         );
         let live_refs = Arc::new(Mutex::new(LiveDetailRefStore::default()));
         let (tx, _rx) = watch::channel(RemoteNetworkTopologySnapshot::default());

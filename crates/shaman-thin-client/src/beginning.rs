@@ -1,15 +1,17 @@
-//! Beginning a Session where the Outlook stands: the Landing a phone shows
+//! Beginning a Session where the Landing stands: the Landing a phone shows
 //! as a screen pushed from the listing, and the Provisional Session a first
 //! Prompt turns it into.
 //!
-//! The Landing names where a Session begun now begins, the Workspace the
-//! Outlook stands in on its Remote, and whether send is offered there: not
-//! where no Workspace is remembered for that Remote, and not while it is
-//! Unreachable, when the composer takes a draft and nothing begins. Its
-//! composer keeps a draft of its own. Where its Server names the Agent a
-//! Session would get and its Model Catalog is in hand, the Landing stands a
-//! model selector ([`crate::models`]) by which another is chosen; otherwise
-//! it shows what the Server says, and the Session is left to it.
+//! The Landing names where a Session begun now begins, the Workspace it stands
+//! in on its Remote, and whether send is offered there: not while it stands in
+//! none, or is still finding one, and not while that Remote is Unreachable,
+//! when the composer takes a draft and nothing begins. Where the phone holds
+//! more than one Remote it also offers to begin on another
+//! ([`LandingRemotes`]). Its composer keeps a draft of its own. Where its
+//! Server names the Agent a Session would get and its Model Catalog is in
+//! hand, the Landing stands a model selector ([`crate::models`]) by which
+//! another is chosen; otherwise it shows what the Server says, and the Session
+//! is left to it.
 //!
 //! Sending begins the Session on that Workspace's main Worktree, under an
 //! identity the core chose, and opens it at once as the Provisional Session:
@@ -45,7 +47,8 @@ use shaman_protocol::{
 
 use crate::{
     behind::Behind,
-    device::RememberedWorkspace,
+    landing::Stands,
+    listing::Answered,
     models::{Choosing, ModelSelector, Offer, as_allowed},
     providers::{Named, Providers},
 };
@@ -66,15 +69,21 @@ const PLACEHOLDER: &str = "Message";
 pub struct Landing {
     /// What the navigation bar reads: "New session".
     pub title: String,
-    /// Where it will begin, beneath the title: the Workspace, where one is
-    /// remembered for the Outlook's Remote, preceded by that Remote where the
-    /// phone holds more than one; empty where that says nothing.
+    /// Where it will begin, beneath the title: the Workspace it stands in,
+    /// preceded by its Remote where the phone holds more than one and
+    /// `remotes` does not say it; empty where that says nothing.
     pub place: String,
+    /// Which Remote it will begin on, and the others it may: only where there
+    /// is another to choose, or it stands on one the phone cannot speak with.
+    pub remotes: Option<LandingRemotes>,
     /// The Workspace it will begin in, as the middle of the screen names it,
-    /// where one is remembered for the Outlook's Remote.
+    /// where it stands in one.
     pub workspace: Option<LandingWorkspace>,
-    /// Said where no Workspace is remembered for the Outlook's Remote,
-    /// asking for one.
+    /// Said while it is finding a Workspace on the Remote it came to: nothing
+    /// begins until it has.
+    pub finding: Option<String>,
+    /// Said where it stands in no Workspace and none was found, asking for
+    /// one.
     pub asks: Option<String>,
     /// The offer to begin in another Workspace, of any Remote, which pushes
     /// the Workspace Picker; none while the phone holds no Remote.
@@ -88,8 +97,8 @@ pub struct Landing {
     pub working_copy: Option<String>,
     /// The model selector, by which the Agent a Session begun here gets is
     /// chosen: where its Server names one, lets this phone begin a Session,
-    /// and its Model Catalog is in hand.
-    /// Not kept; the screen starts on the Server's own every time.
+    /// and its Model Catalog is in hand. It opens on the Agent last chosen on
+    /// any Landing, where its Server offers that.
     pub models: Option<ModelSelector>,
     /// The Agent a Session begun here would get, shown and not chosen, where
     /// no selector stands, as its Server's health last said: "Agent
@@ -100,7 +109,7 @@ pub struct Landing {
     /// or the plug every ACP Provider shares. None where that Provider has
     /// none, which Swift leads with a sparkle.
     pub provider_glyph: Option<String>,
-    /// Said above the composer while the Outlook's Remote is Unreachable,
+    /// Said above the composer while its Remote is Unreachable,
     /// or it and the phone can no longer work together, naming the side to
     /// update: the composer takes a draft and nothing begins.
     pub unreachable: Option<String>,
@@ -117,7 +126,7 @@ pub struct Landing {
     pub withheld: Option<String>,
     /// What the empty composer says.
     pub placeholder: String,
-    /// Whether send is offered: only where a Workspace is remembered and its
+    /// Whether send is offered: only where it stands in a Workspace and its
     /// Remote answers and works with the phone.
     pub can_send: bool,
     /// The key the composer's draft is kept under, as Swift hands it back to
@@ -140,19 +149,80 @@ pub struct WorktreeChoice {
 /// of the screen names it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LandingWorkspace {
-    /// Which Workspace it is, by its Remote and its path there, so Swift
+    /// Which Workspace it is, by its Remote and its identity there, so Swift
     /// tells one from another however they are named.
     pub id: String,
     /// The glyph of its Icon, where it has one this build knows.
     pub glyph: Option<String>,
     pub name: String,
-    /// The Remote it is on.
-    pub origin: String,
     /// Its Description, where it has one.
     pub description: Option<String>,
 }
 
-/// What the listing knows of the Workspace the Outlook stands in on its
+/// The Remotes the Landing may be moved among, as the control that says which
+/// it stands on lists them.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LandingRemotes {
+    /// What the control reads: "On desk", or that one is to be chosen.
+    pub words: String,
+    /// What the control chooses, as it is spoken before `value`.
+    pub label: String,
+    /// The Remote it stands on, as it is spoken.
+    pub value: String,
+    /// Said while the Remote chosen is asked whether it speaks with this
+    /// phone, in place of `words`.
+    pub asking: Option<String>,
+    /// Each Remote, in the order the sheet of Servers lists them.
+    pub remotes: Vec<LandingRemote>,
+}
+
+/// One Remote the Landing may be moved to.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LandingRemote {
+    /// The Remote, as the core is handed it back to choose it.
+    pub remote: String,
+    pub name: String,
+    /// Said beside it where a Session begun there meets something: that it is
+    /// Unreachable, the side to update, or what it lets this phone do.
+    pub tag: Option<String>,
+    /// Whether the Landing stands on it.
+    pub chosen: bool,
+}
+
+impl LandingRemotes {
+    /// The Remotes `answered`, the Landing standing on `at`, or on none of
+    /// them, and the one `asking` names by its key's fingerprint being asked
+    /// whether it can.
+    pub(crate) fn new(answered: &[Answered], at: Option<&Answered>, asking: Option<&str>) -> Self {
+        Self {
+            words: at.map_or_else(|| CHOOSE_REMOTE.to_owned(), |at| format!("On {}", at.name)),
+            label: "Begin on".to_owned(),
+            value: at.map_or_else(|| "No server chosen".to_owned(), |at| at.name.clone()),
+            asking: answered
+                .iter()
+                .find(|remote| Some(remote.fingerprint.as_str()) == asking)
+                .map(|remote| format!("Asking {}…", remote.name)),
+            remotes: answered
+                .iter()
+                .map(|remote| LandingRemote {
+                    remote: remote.fingerprint.clone(),
+                    name: remote.name.clone(),
+                    tag: if remote.unreached.is_some() {
+                        Some("Unreachable".to_owned())
+                    } else {
+                        remote
+                            .behind
+                            .map(Behind::tag)
+                            .or_else(|| remote.access(true).tag())
+                    },
+                    chosen: at.is_some_and(|at| at.fingerprint == remote.fingerprint),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What the listing knows of the Workspace the Landing stands in on its
 /// Remote, which the Landing is drawn from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Known {
@@ -293,27 +363,47 @@ const NEW_WORKTREE: &str = "In a new worktree";
 /// What the Landing offers to begin elsewhere by.
 const ELSEWHERE: &str = "Begin somewhere else";
 
+/// What the Landing reads where it stands at none of the Remotes held.
+const CHOOSE_REMOTE: &str = "Choose a server";
+
+/// What the Landing says while it finds a Workspace.
+pub(crate) const FINDING: &str = "Finding a workspace…";
+
 /// What the Landing says where its Workspace is a bare Repository.
 pub(crate) const WORKING_COPY: &str = "This workspace is a bare repository. A session needs a \
      working copy of it to begin in, which this phone cannot choose yet.";
 
-/// The Landing where the Outlook stands at the Remote `remote`, in the
-/// Workspace `workspace` remembered for it, as the listing knows it, saying
-/// `note` beneath its composer, its model selector as `choosing` stands; or
-/// where it stands nowhere.
+/// The Landing standing as `at` says, or at no Remote, offering `remotes` to
+/// begin on, as the listing knows its Workspace, saying `note` beneath its
+/// composer, its model selector as `choosing` stands.
 pub(crate) fn landing(
-    at: Option<(&str, Option<&RememberedWorkspace>)>,
+    at: Option<&Stands>,
+    remotes: Option<LandingRemotes>,
     known: &Known,
     note: Option<String>,
     choosing: Choosing<'_>,
 ) -> Landing {
-    let Some((remote, workspace)) = at else {
+    let Some(Stands {
+        fingerprint,
+        remote,
+        workspace,
+        finding,
+    }) = at
+    else {
+        // The phone holds none, or the reader has yet to choose among them.
+        let asks = if remotes.is_some() {
+            "Choose a server or a workspace to begin in."
+        } else {
+            "Pair with a server to begin a session there"
+        };
         return Landing {
             title: TITLE.to_owned(),
             place: String::new(),
             workspace: None,
-            asks: Some("Pair with a server to begin a session there".to_owned()),
-            elsewhere: None,
+            finding: None,
+            asks: Some(asks.to_owned()),
+            elsewhere: remotes.is_some().then(|| ELSEWHERE.to_owned()),
+            remotes,
             worktree: None,
             working_copy: None,
             models: None,
@@ -328,10 +418,10 @@ pub(crate) fn landing(
             draft: LANDING_DRAFT.to_owned(),
         };
     };
-    // With one Remote, naming it says nothing.
-    let place = known
-        .origin_named
-        .then_some(remote)
+    let workspace = workspace.as_ref();
+    // With one Remote, naming it says nothing; and it is named once.
+    let named_in_place = (known.origin_named && remotes.is_none()).then_some(remote.as_str());
+    let place = named_in_place
         .into_iter()
         .chain(workspace.map(|workspace| workspace.name.as_str()))
         .collect::<Vec<_>>()
@@ -371,15 +461,15 @@ pub(crate) fn landing(
         title: TITLE.to_owned(),
         place,
         workspace: workspace.map(|workspace| LandingWorkspace {
-            id: format!("{remote}/{}", workspace.path.display()),
+            id: format!("{fingerprint}/{}", workspace.id.0),
             glyph: known.glyph.clone(),
             name: workspace.name.clone(),
-            origin: remote.to_owned(),
             description: known.description.clone(),
         }),
-        asks: workspace
-            .is_none()
-            .then(|| asks(known.origin_named.then_some(remote))),
+        asks: (workspace.is_none() && !finding).then(|| asks(named_in_place)),
+        finding: (*finding && unreachable.is_none() && withheld.is_none())
+            .then(|| FINDING.to_owned()),
+        remotes,
         elsewhere: Some(ELSEWHERE.to_owned()),
         models: known.offer.as_ref().map(|offer| offer.selector(choosing)),
         agent: shown.map(|agent| agent.words.clone()),
@@ -399,9 +489,8 @@ pub(crate) fn landing(
     }
 }
 
-/// What the Landing says where no Workspace is remembered for the Outlook's
-/// Remote, as after a first pairing, naming the Remote `named` where the
-/// phone names Origins at all.
+/// What the Landing says where it stands in no Workspace of its Remote, naming
+/// the Remote `named` where nothing else on it does.
 pub(crate) fn asks(named: Option<&str>) -> String {
     let on = named
         .map(|remote| format!(" on {remote}"))
@@ -835,17 +924,27 @@ pub(crate) const BEGUN_WITH_THE_FIRST: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shaman_protocol::ModelCatalog;
+    use shaman_protocol::{ModelCatalog, WorkspaceId};
 
-    use crate::providers::UNCATALOGUED;
+    use crate::{landing::LandingPlace, providers::UNCATALOGUED};
 
     /// The Landing with nothing chosen on it.
     fn landing(
-        at: Option<(&str, Option<&RememberedWorkspace>)>,
+        at: Option<(&str, Option<&LandingPlace>)>,
         known: &Known,
         note: Option<String>,
     ) -> Landing {
-        super::landing(at, known, note, Choosing::default())
+        let at = at.map(|(remote, workspace)| stands(remote, workspace));
+        super::landing(at.as_ref(), None, known, note, Choosing::default())
+    }
+
+    fn stands(remote: &str, workspace: Option<&LandingPlace>) -> Stands {
+        Stands {
+            fingerprint: format!("{remote}-key"),
+            remote: remote.to_owned(),
+            workspace: workspace.cloned(),
+            finding: false,
+        }
     }
 
     /// What a Server that limits nothing lets this phone do.
@@ -853,8 +952,9 @@ mod tests {
         RemoteAccess::unnamed(None)
     }
 
-    fn remembered(name: &str) -> RememberedWorkspace {
-        RememberedWorkspace {
+    fn remembered(name: &str) -> LandingPlace {
+        LandingPlace {
+            id: WorkspaceId(name.to_owned()),
             path: PathBuf::from(name),
             name: name.to_owned(),
         }
@@ -880,10 +980,9 @@ mod tests {
         assert_eq!(
             landing.workspace,
             Some(LandingWorkspace {
-                id: "desk/shaman".to_owned(),
+                id: "desk-key/shaman".to_owned(),
                 glyph: Some("\u{e7a8}".to_owned()),
                 name: "shaman".to_owned(),
-                origin: "desk".to_owned(),
                 description: Some("A terminal client for coding agents".to_owned()),
             })
         );
@@ -1104,6 +1203,59 @@ mod tests {
         assert_eq!(nowhere.place, "");
         assert_eq!(nowhere.asks, Some(asks(None)));
         assert!(!nowhere.asks.unwrap().contains("desk"));
+    }
+
+    #[test]
+    fn a_landing_names_its_remote_once_and_begins_nothing_until_it_stands_in_a_workspace() {
+        let workspace = remembered("shaman");
+        let remotes = || {
+            Some(LandingRemotes {
+                words: "On desk".to_owned(),
+                label: String::new(),
+                value: String::new(),
+                asking: None,
+                remotes: Vec::new(),
+            })
+        };
+        let several = Known {
+            origin_named: true,
+            ..Known::default()
+        };
+        let shown = |at: Option<&Stands>, known: &Known| {
+            super::landing(at, remotes(), known, None, Choosing::default())
+        };
+
+        let landing = shown(Some(&stands("desk", Some(&workspace))), &several);
+        assert_eq!(landing.place, "shaman", "the control beneath names desk");
+        let landing = shown(Some(&stands("desk", None)), &several);
+        assert_eq!(landing.asks, Some(asks(None)));
+        assert!(!landing.can_send);
+
+        let looking = Stands {
+            finding: true,
+            ..stands("desk", None)
+        };
+        let landing = shown(Some(&looking), &several);
+        assert_eq!(
+            (landing.finding.as_deref(), landing.asks, landing.can_send),
+            (Some(FINDING), None, false)
+        );
+        let landing = shown(
+            Some(&looking),
+            &Known {
+                unreachable: true,
+                ..several
+            },
+        );
+        assert_eq!(landing.finding, None, "what keeps it from looking is said");
+        assert!(landing.unreachable.is_some());
+
+        let nowhere = shown(None, &Known::default());
+        assert_eq!(
+            nowhere.asks.as_deref(),
+            Some("Choose a server or a workspace to begin in.")
+        );
+        assert!(nowhere.elsewhere.is_some() && !nowhere.can_send);
     }
 
     #[test]
@@ -1517,7 +1669,13 @@ mod tests {
             offer: Offer::of(Some(&agent), &UNCATALOGUED, &unlimited()),
             ..Known::default()
         };
-        let landing = super::landing(Some(("desk", Some(&at))), &known, None, Choosing::default());
+        let landing = super::landing(
+            Some(&stands("desk", Some(&at))),
+            None,
+            &known,
+            None,
+            Choosing::default(),
+        );
         assert_eq!(landing.models, None);
         assert_eq!(landing.agent.as_deref(), Some("Claude · claude-fable-5-2"));
     }

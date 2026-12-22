@@ -2,7 +2,7 @@
 //! `ThinClient` boundary (Spec #1276 Phase 4, #1251, #1301):
 //! - passive opening starts no probes, dials, permission prompts, or active
 //!   viewing demand (`RemoteViewingMode` stays `ForegroundIdle`), and never
-//!   changes any window's outlook or open session;
+//!   moves any window's landing or changes an open session;
 //! - paired servers appear with full identity fingerprint, offered ways,
 //!   access standing, and live/idle observations;
 //! - multiple watchers share one passive device-wide observation stream;
@@ -100,7 +100,7 @@ async fn watching_network_map_is_passive_and_follows_pairings_wake_and_removal()
     assert_eq!(initial.phone.node_detail, "No paired servers");
 
     // 2. Pair with a real server; watching the map adds no active viewing
-    //    demand and never changes the window's outlook or opens a session.
+    //    demand and never moves the window's landing or opens a session.
     let invite = server
         .invite(vec![Way::Direct(server.serving_address())])
         .await;

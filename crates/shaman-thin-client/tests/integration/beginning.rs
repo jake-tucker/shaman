@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::support::{self, Gate, Phone, ServingServer, WORKING};
 use shaman::protocol::Way;
-use shaman_thin_client::{
-    ActError, BarKind, ConversationItem, ItemKind, Landing, Outlook, PairingOutcome,
-};
+use shaman_thin_client::{ActError, BarKind, ConversationItem, ItemKind, Landing, PairingOutcome};
 
 /// A phone paired with `desk` through `gate`.
 async fn paired_through(desk: &ServingServer, gate: &Gate) -> Phone {
@@ -37,31 +35,11 @@ fn workspace(holder: &tempfile::TempDir, name: &str) -> PathBuf {
     path
 }
 
-/// Has the phone remember the Workspace `path`, named `name`, for `desk`, as
-/// opening a Session there does.
-async fn remember(phone: &Phone, desk: &ServingServer, path: &Path, name: &str) {
+/// Begins a Session in the Workspace `path` of `desk`, named `name`, and
+/// chooses it on the Landing.
+async fn begin_in(phone: &Phone, desk: &ServingServer, path: &Path, name: &str) {
     desk.begin(path, "Map the workspace").await;
-    let listing = phone
-        .listing_until(|listing| {
-            listing
-                .active
-                .iter()
-                .any(|row| row.title == "Map the workspace")
-        })
-        .await;
-    let row = listing
-        .active
-        .into_iter()
-        .find(|row| row.title == "Map the workspace")
-        .expect("listed");
-    let reading = phone.open(&row.session);
-    let place = format!("desk · {name}");
-    phone
-        .outlook_until(
-            |outlook| matches!(outlook, Outlook::Remote { begins_in, .. } if begins_in.place == place),
-        )
-        .await;
-    drop(reading);
+    phone.choose_workspace("desk", name).await;
 }
 
 fn ready(landing: &Landing) -> bool {
@@ -115,13 +93,13 @@ fn session_id(reference: &str) -> shaman::protocol::SessionId {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_first_prompt_turns_the_landing_into_the_session_it_begins_where_the_outlook_stands() {
+async fn a_first_prompt_turns_the_landing_into_the_session_it_begins_where_the_landing_stands() {
     let desk = ServingServer::start("thin-begin").await;
     let gate = Gate::open(desk.serving_address()).await;
     let phone = paired_through(&desk, &gate).await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let working = workspace(&holder, WORKING);
-    remember(&phone, &desk, &working, WORKING).await;
+    begin_in(&phone, &desk, &working, WORKING).await;
 
     let landing = phone.landing_until(ready).await;
     assert_eq!(landing.title, "New session");
@@ -131,7 +109,6 @@ async fn a_first_prompt_turns_the_landing_into_the_session_it_begins_where_the_o
     );
     let named = landing.workspace.expect("the Workspace is named");
     assert_eq!(named.name, WORKING);
-    assert_eq!(named.origin, "desk");
     assert_eq!(landing.asks, None);
     assert_eq!(landing.unreachable, None);
 
@@ -218,7 +195,7 @@ async fn leaving_the_screen_before_its_server_answers_stops_nothing() {
     let gate = Gate::open(desk.serving_address()).await;
     let phone = paired_through(&desk, &gate).await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
-    remember(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
+    begin_in(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
     phone.landing_until(ready).await;
 
     gate.shut_now();
@@ -261,7 +238,7 @@ async fn leaving_the_screen_before_its_server_answers_stops_nothing() {
 async fn refusing(desk: &ServingServer, gate: &Gate, holder: &tempfile::TempDir) -> Phone {
     let phone = paired_through(desk, gate).await;
     let working = workspace(holder, WORKING);
-    remember(&phone, desk, &working, WORKING).await;
+    begin_in(&phone, desk, &working, WORKING).await;
     phone.landing_until(ready).await;
     std::fs::remove_dir_all(&working).expect("take the Workspace's directory away");
     phone
@@ -380,7 +357,7 @@ async fn on_an_unreachable_remote_the_landing_takes_a_draft_and_offers_no_send()
     let gate = Gate::open(desk.serving_address()).await;
     let phone = paired_through(&desk, &gate).await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
-    remember(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
+    begin_in(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
     phone.landing_until(ready).await;
 
     gate.shut_now();
@@ -410,12 +387,14 @@ async fn on_an_unreachable_remote_the_landing_takes_a_draft_and_offers_no_send()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn where_no_workspace_is_remembered_the_landing_asks_for_one_and_nothing_begins() {
+async fn where_a_server_has_no_workspace_to_stand_in_the_landing_asks_for_one_and_nothing_begins() {
     let desk = ServingServer::start("thin-begin-nowhere").await;
     let gate = Gate::open(desk.serving_address()).await;
     let phone = paired_through(&desk, &gate).await;
 
-    let landing = phone.landing_until(|_| true).await;
+    let landing = phone
+        .landing_until(|landing| landing.finding.is_none())
+        .await;
     assert_eq!(landing.place, "", "with one Remote no Origin is named");
     assert_eq!(landing.workspace, None);
     let asks = landing.asks.expect("it asks for a Workspace");
@@ -430,7 +409,7 @@ async fn where_no_workspace_is_remembered_the_landing_asks_for_one_and_nothing_b
     assert_eq!(message, asks);
 
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
-    remember(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
+    begin_in(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
     let Err(ActError::Invalid { .. }) = phone.window.begin_session("  \n ".to_owned(), false)
     else {
         panic!("began with nothing written");
@@ -471,7 +450,7 @@ async fn hurried(desk: &ServingServer, gate: &Gate, holder: &tempfile::TempDir) 
             .await,
         PairingOutcome::Paired { .. }
     ));
-    remember(&phone, desk, &workspace(holder, WORKING), WORKING).await;
+    begin_in(&phone, desk, &workspace(holder, WORKING), WORKING).await;
     phone.landing_until(ready).await;
     phone
 }
@@ -714,7 +693,7 @@ async fn where_the_server_holds_the_session_already_the_screen_turns_into_it() {
     let phone = paired_through(&desk, &gate).await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let working = workspace(&holder, WORKING);
-    remember(&phone, &desk, &working, WORKING).await;
+    begin_in(&phone, &desk, &working, WORKING).await;
     phone.landing_until(ready).await;
 
     // An earlier asking began it, under the identity the core chose, and its
@@ -816,7 +795,7 @@ async fn the_landing_shows_the_agent_its_server_says_a_new_session_would_get() {
     let gate = Gate::open(desk.serving_address()).await;
     let phone = paired_through(&desk, &gate).await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
-    remember(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
+    begin_in(&phone, &desk, &workspace(&holder, WORKING), WORKING).await;
 
     // The test Server's one Provider lists no Models, so a Session begun
     // now would get none, and its health says so.
@@ -835,7 +814,7 @@ async fn a_session_creation_whose_reply_is_lost_repeats_automatically_with_the_e
     let phone = paired_through(&desk, &gate).await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let working = workspace(&holder, WORKING);
-    remember(&phone, &desk, &working, WORKING).await;
+    begin_in(&phone, &desk, &working, WORKING).await;
     phone.landing_until(ready).await;
 
     // Mute replies so `POST /v1/sessions` reaches and commits on the real

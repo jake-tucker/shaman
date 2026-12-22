@@ -1,10 +1,9 @@
 //! A Session on another Server opened from inside a tree, over two real
 //! Serving Servers in process, as a remote brokered Subagent is opened from
 //! inside its parent's tree (ADR-0089, ADR-0095): opened there, it holds the
-//! tree it was opened from, so its sheet is that whole tree, and the window's
-//! Outlook stays on the Server heading it; opened apart from any tree, it
-//! shows the part its own Server holds, and turns the Outlook toward it. Its
-//! Server's Pairing ending while it is open, its screen steps back to the
+//! tree it was opened from, so its sheet is that whole tree; opened apart from
+//! any tree, it shows the part its own Server holds. Neither moves the
+//! window's Landing. Its Server's Pairing ending while it is open, its screen steps back to the
 //! Session it was pushed over, and the window says why.
 //!
 //! A Subagent its Agent spawned on the other Server through the Broker stands
@@ -65,7 +64,7 @@ async fn listed(phone: &Phone, title: &str) -> String {
         .1
 }
 
-/// The name of the Remote the Outlook stands at.
+/// The name of the Remote the Landing stands at.
 fn standing(outlook: &Outlook) -> Option<&str> {
     match outlook {
         Outlook::Remote { name, .. } => Some(name),
@@ -74,7 +73,7 @@ fn standing(outlook: &Outlook) -> Option<&str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_turns_no_outlook() {
+async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_moves_no_landing() {
     let desk = ServingServer::start("thin-remote-subagent-desk").await;
     let lab = ServingServer::start("thin-remote-subagent-lab").await;
     let phone = Phone::new();
@@ -94,17 +93,9 @@ async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_t
     planning
         .frame_until(|frame| frame.title == "Plan the week")
         .await;
-    assert_eq!(
-        standing(
-            &phone
-                .outlook_until(|outlook| standing(outlook) == Some("desk"))
-                .await
-        ),
-        Some("desk")
-    );
 
     // Pushed from inside the desk's tree, the lab's Session shows the desk's
-    // tree, and the Outlook stays on the desk.
+    // tree, and the Landing stays on the desk.
     let within = support::Window::reading(
         phone
             .window
@@ -126,7 +117,7 @@ async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_t
     assert_eq!(standing(&phone.outlook().await), Some("desk"));
 
     // Opened apart from any tree, it shows the part its own Server holds, and
-    // turns the Outlook toward it.
+    // the Landing stays there still.
     let apart = phone.open(&parser);
     apart
         .tree()
@@ -137,14 +128,7 @@ async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_t
                 .is_some_and(|row| row.title == "Write the parser")
         })
         .await;
-    assert_eq!(
-        standing(
-            &phone
-                .outlook_until(|outlook| standing(outlook) == Some("lab"))
-                .await
-        ),
-        Some("lab")
-    );
+    assert_eq!(standing(&phone.outlook().await), Some("desk"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -168,9 +152,6 @@ async fn a_session_opened_from_inside_another_servers_tree_steps_back_as_its_ser
     let planning = phone.open(&plan);
     planning
         .frame_until(|frame| frame.title == "Plan the week")
-        .await;
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some("desk"))
         .await;
     let within = support::Window::reading(
         phone
@@ -234,9 +215,6 @@ async fn a_subagent_spawned_on_another_server_opens_there_inside_its_parents_tre
     let planning = phone.open(&plan);
     planning
         .frame_until(|frame| frame.title == "Plan the week")
-        .await;
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some("desk"))
         .await;
     let tree = planning.tree();
     let lab_key = lab.fingerprint();
@@ -353,9 +331,6 @@ async fn a_session_opened_from_inside_another_servers_tree_steps_back_as_that_se
     let planning = phone.open(&plan);
     planning
         .frame_until(|frame| frame.title == "Plan the week")
-        .await;
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some("desk"))
         .await;
     let within = support::Window::reading(
         phone

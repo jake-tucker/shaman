@@ -49,23 +49,25 @@ use shaman_client::{
 };
 use shaman_client_model::{
     remote_access::RemoteAccess,
+    remotes::speaks_with,
+    repository_address::RepositoryAddress,
     sidebar::{shelves::SettledShelf, words},
 };
 use shaman_pairing::{Redeemer, StoredRemote};
 use shaman_protocol::{
     CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent, PeerCapability, PeerGrant,
-    PeerRefusal, ResolveWorkspaceRequest, ResolvedWorkspace, SessionError, SessionErrorCode,
-    SessionId, SessionListItem, SessionStanding, SessionSummary, SessionTimestamp,
-    SourceControlAvailability, StandingReading, Workspace, WorkspaceId, WorkspaceListing,
-    WorkspaceListingRevision, WorkspacePaths,
+    PeerRefusal, RemoteStatus, ResolveWorkspaceRequest, ResolvedWorkspace, SessionError,
+    SessionErrorCode, SessionId, SessionListItem, SessionStanding, SessionSummary,
+    SessionTimestamp, SourceControlAvailability, StandingReading, Workspace, WorkspaceId,
+    WorkspaceListing, WorkspaceListingRevision, WorkspacePaths,
 };
 use tokio::{runtime::Handle, sync::Notify, sync::watch, task::JoinHandle};
 
 use crate::{
     ActError, acts,
     behind::Behind,
-    device::RememberedWorkspace,
     drafts::Drafts,
+    landing::LandingPlace,
     notices::Notices,
     providers::{Providers, UNCATALOGUED},
     reach::{self, ConnectionStanding, Network, Reach, Reaching, Reading, Unreached},
@@ -258,7 +260,7 @@ pub struct ScopeChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ScopeKind {
     /// Every Remote held, which with one Remote is every Workspace of it.
-    Everywhere,
+    AllWorkspaces,
     /// Every Workspace of one Remote.
     Remote,
     /// One Workspace of one Remote.
@@ -270,7 +272,7 @@ pub enum ScopeKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Scope {
     #[default]
-    Everywhere,
+    AllWorkspaces,
     Remote {
         fingerprint: String,
     },
@@ -281,14 +283,14 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    const EVERYWHERE: &str = "everywhere";
+    const ALL_WORKSPACES: &str = "all-workspaces";
     const REMOTE: &str = "remote/";
     const WORKSPACE: &str = "workspace/";
 
     /// The scope as Swift hands it back: a plain string it keeps.
     pub fn reference(&self) -> String {
         match self {
-            Self::Everywhere => Self::EVERYWHERE.to_owned(),
+            Self::AllWorkspaces => Self::ALL_WORKSPACES.to_owned(),
             Self::Remote { fingerprint } => format!("{}{fingerprint}", Self::REMOTE),
             Self::Workspace {
                 fingerprint,
@@ -297,7 +299,7 @@ impl Scope {
         }
     }
 
-    /// The scope `reference` names, and Everywhere where it names none.
+    /// The scope `reference` names, and all of them where it names none.
     pub fn of(reference: &str) -> Self {
         if let Some(fingerprint) = reference.strip_prefix(Self::REMOTE)
             && !fingerprint.is_empty()
@@ -317,14 +319,14 @@ impl Scope {
                 workspace: WorkspaceId(workspace.to_owned()),
             };
         }
-        Self::Everywhere
+        Self::AllWorkspaces
     }
 
     /// The Remote of `remotes` the scope ranges over, where it ranges over
     /// one alone.
     fn remote<'a>(&self, remotes: &'a [Answered]) -> Option<&'a Answered> {
         let fingerprint = match self {
-            Self::Everywhere => return None,
+            Self::AllWorkspaces => return None,
             Self::Remote { fingerprint } | Self::Workspace { fingerprint, .. } => fingerprint,
         };
         remotes
@@ -332,19 +334,19 @@ impl Scope {
             .find(|remote| remote.fingerprint == *fingerprint)
     }
 
-    /// The scope as it stands among `remotes`: Everywhere where it names a
-    /// Remote not held, or the one Remote held whole, which is everywhere;
+    /// The scope as it stands among `remotes`: every Workspace where it names a
+    /// Remote not held, or the one Remote held whole, which is the same;
     /// and the whole of its Remote where it names a Workspace that Remote
     /// does not offer, but for one handed back after a cold start and still
     /// `unjudged`, which stands while its Remote has yet to say what it
     /// offers.
     fn within(&self, remotes: &[Answered], unjudged: bool) -> Self {
         let Some(remote) = self.remote(remotes) else {
-            return Self::Everywhere;
+            return Self::AllWorkspaces;
         };
         let whole = || {
             if remotes.len() == 1 {
-                Self::Everywhere
+                Self::AllWorkspaces
             } else {
                 Self::Remote {
                     fingerprint: remote.fingerprint.clone(),
@@ -352,7 +354,7 @@ impl Scope {
             }
         };
         match self {
-            Self::Everywhere | Self::Remote { .. } => whole(),
+            Self::AllWorkspaces | Self::Remote { .. } => whole(),
             Self::Workspace { workspace, .. } => {
                 if (unjudged && !remote.offers_known()) || remote.offers(workspace) {
                     self.clone()
@@ -364,20 +366,20 @@ impl Scope {
     }
 
     /// The scope handed back after a cold start as it stands among
-    /// `remotes`: itself, but Everywhere where it is gone, as where it names
+    /// `remotes`: itself, but every Workspace where it is gone, as where it names
     /// a Remote not held, or a Workspace its Remote no longer offers once it
     /// has said what it offers; or none while that Remote has yet to say.
     fn restored(&self, remotes: &[Answered]) -> Option<Self> {
         let Some(remote) = self.remote(remotes) else {
-            return Some(Self::Everywhere);
+            return Some(Self::AllWorkspaces);
         };
         match self {
-            Self::Everywhere | Self::Remote { .. } => Some(self.clone()),
+            Self::AllWorkspaces | Self::Remote { .. } => Some(self.clone()),
             Self::Workspace { workspace, .. } => remote.offers_known().then(|| {
                 if remote.offers(workspace) {
                     self.clone()
                 } else {
-                    Self::Everywhere
+                    Self::AllWorkspaces
                 }
             }),
         }
@@ -386,7 +388,7 @@ impl Scope {
     /// Whether the scope holds the Session `session` on the Remote `remote`.
     fn holds(&self, remote: &Answered, session: &SessionListItem) -> bool {
         match self {
-            Self::Everywhere => true,
+            Self::AllWorkspaces => true,
             Self::Remote { fingerprint } => remote.fingerprint == *fingerprint,
             Self::Workspace {
                 fingerprint,
@@ -403,7 +405,7 @@ impl Scope {
     /// Whether the scope ranges over the Remote `remote`.
     fn reaches(&self, remote: &Answered) -> bool {
         match self {
-            Self::Everywhere => true,
+            Self::AllWorkspaces => true,
             Self::Remote { fingerprint } | Self::Workspace { fingerprint, .. } => {
                 remote.fingerprint == *fingerprint
             }
@@ -440,12 +442,20 @@ impl Narrowing {
     }
 }
 
-/// What narrowing the listing turns the Outlook toward: a Remote, and the
-/// Workspace of it chosen, where one was.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Turn {
-    pub remote: String,
-    pub workspace: Option<RememberedWorkspace>,
+/// What the phone knows of one Remote, and what it is asked over.
+#[derive(Clone)]
+pub(crate) struct Machine {
+    pub answered: Answered,
+    pub commands: SessionCommands,
+    generation: u64,
+}
+
+impl Machine {
+    /// Whether it may be asked anything: it is within reach, and it and the
+    /// phone still work together.
+    pub fn answers(&self) -> bool {
+        !self.answered.stale()
+    }
 }
 
 /// One active Session, as its three lines say it.
@@ -627,7 +637,7 @@ impl Answered {
     }
 
     /// Whether it allows `capability`, as far as it last said.
-    fn allows(&self, capability: PeerCapability) -> bool {
+    pub(crate) fn allows(&self, capability: PeerCapability) -> bool {
         self.grant
             .as_ref()
             .is_none_or(|grant| grant.allows(capability))
@@ -635,7 +645,7 @@ impl Answered {
 
     /// Whether its Sessions may be read, as far as it last said, and as it
     /// last answered being asked for them.
-    fn reads(&self) -> bool {
+    pub(crate) fn reads(&self) -> bool {
         self.refused.is_none() && self.grant.as_ref().is_none_or(PeerGrant::reads)
     }
 
@@ -827,7 +837,7 @@ pub(crate) fn present(
     // says nothing is there only once every Remote in scope has answered.
     let empty = (nothing && (answered || found.is_some())).then(|| match (&found, &scope) {
         (Some(_), _) => "No sessions match".to_owned(),
-        (None, Scope::Everywhere) => "No sessions yet".to_owned(),
+        (None, Scope::AllWorkspaces) => "No sessions yet".to_owned(),
         (None, Scope::Workspace { .. }) => "No sessions in this workspace".to_owned(),
         (None, Scope::Remote { .. }) => format!(
             "No sessions on {}",
@@ -867,21 +877,15 @@ fn title_carries(query: &str, title: &str) -> bool {
     title.to_lowercase().contains(&query.to_lowercase())
 }
 
-/// What Everywhere is called: every Remote's Sessions, or with one Remote
-/// every Workspace's.
-fn everywhere(origin_named: bool) -> &'static str {
-    if origin_named {
-        "Everywhere"
-    } else {
-        "All workspaces"
-    }
-}
+/// What the scope over every Remote's Sessions is called, whether the phone
+/// holds one Remote or many.
+const ALL_WORKSPACES: &str = "All workspaces";
 
-/// What the screen is titled under `scope`: Everywhere, the Remote, or the
+/// What the screen is titled under `scope`: all Workspaces, the Remote, or the
 /// Workspace, preceded by its Remote where the phone names Origins at all.
 fn scope_title(remotes: &[Answered], scope: &Scope, origin_named: bool) -> String {
     let Some(remote) = scope.remote(remotes) else {
-        return everywhere(origin_named).to_owned();
+        return ALL_WORKSPACES.to_owned();
     };
     let Scope::Workspace { workspace, .. } = scope else {
         return remote.name.clone();
@@ -904,9 +908,8 @@ fn scope_title(remotes: &[Answered], scope: &Scope, origin_named: bool) -> Strin
     }
 }
 
-/// The menu the title opens: Everywhere, then each Remote with all of it
-/// and each Workspace it offers; with one Remote, Everywhere reads as all its
-/// Workspaces, and they follow it.
+/// The menu the title opens: all Workspaces, then each Remote with all of it
+/// and each Workspace it offers; with one Remote, each Workspace of it alone.
 fn menu(remotes: &[Answered], scope: &Scope, origin_named: bool) -> Vec<ScopeSection> {
     let choice = |offered: Scope, kind, glyph, words: String| ScopeChoice {
         chosen: offered == *scope,
@@ -918,10 +921,10 @@ fn menu(remotes: &[Answered], scope: &Scope, origin_named: bool) -> Vec<ScopeSec
     let mut sections = vec![ScopeSection {
         header: None,
         choices: vec![choice(
-            Scope::Everywhere,
-            ScopeKind::Everywhere,
+            Scope::AllWorkspaces,
+            ScopeKind::AllWorkspaces,
             None,
-            everywhere(origin_named).to_owned(),
+            ALL_WORKSPACES.to_owned(),
         )],
     }];
     for remote in remotes {
@@ -1376,6 +1379,31 @@ struct Followed {
     _readers: Readers,
 }
 
+impl Followed {
+    fn machine(&self) -> Machine {
+        Machine {
+            answered: self.answered.clone(),
+            commands: self.commands.clone(),
+            generation: self.generation,
+        }
+    }
+}
+
+/// Asks `machine` for its Workspaces afresh, and has `shared` take what it
+/// lists.
+async fn list_workspaces(
+    shared: &std::sync::Weak<Shared>,
+    machine: &Machine,
+) -> anyhow::Result<()> {
+    let listing = machine.commands.list_workspaces().await?;
+    if let Some(shared) = shared.upgrade() {
+        shared.change(&machine.answered.name, machine.generation, |answered| {
+            answered.take_workspaces(listing, false);
+        });
+    }
+    Ok(())
+}
+
 /// Tasks aborted as what owns them goes.
 struct Readers(Vec<JoinHandle<()>>);
 
@@ -1431,7 +1459,7 @@ impl Listings {
         Self { shared }
     }
 
-    /// A window's view of the listing, at Everywhere, searched for nothing
+    /// A window's view of the listing, over every Workspace, searched for nothing
     /// and with the shelf collapsed.
     pub fn view(&self) -> ListingView {
         let id = self.shared.counted.fetch_add(1, Ordering::Relaxed);
@@ -1864,31 +1892,124 @@ impl Listings {
             .remotes
             .iter()
             .filter(|followed| followed.answered.reads())
-            .map(|followed| {
-                (
-                    followed.answered.name.clone(),
-                    followed.generation,
-                    followed.commands.clone(),
-                )
-            })
+            .map(Followed::machine)
             .collect::<Vec<_>>();
-        for (name, generation, commands) in asked {
+        for machine in asked {
             let shared = Arc::downgrade(&self.shared);
             self.shared.runtime.spawn(async move {
-                match commands.list_workspaces().await {
-                    Ok(listing) => {
-                        if let Some(shared) = shared.upgrade() {
-                            shared.change(&name, generation, |answered| {
-                                answered.take_workspaces(listing, false);
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        tracing::debug!("the workspaces of {name} were not listed: {error:#}");
-                    }
+                if let Err(error) = list_workspaces(&shared, &machine).await {
+                    let name = &machine.answered.name;
+                    tracing::debug!("the workspaces of {name} were not listed: {error:#}");
                 }
             });
         }
+    }
+
+    /// Asks `machine` for its Workspaces afresh, and takes what it lists.
+    pub async fn list_workspaces(&self, machine: &Machine) -> anyhow::Result<()> {
+        list_workspaces(&Arc::downgrade(&self.shared), machine).await
+    }
+
+    /// What the phone knows of the Remote whose key's fingerprint is
+    /// `fingerprint`, where it follows it.
+    pub fn machine(&self, fingerprint: &str) -> Option<Machine> {
+        self.shared
+            .lock()
+            .remotes
+            .iter()
+            .find(|followed| followed.answered.fingerprint == fingerprint)
+            .map(Followed::machine)
+    }
+
+    /// How the Remote whose key's fingerprint is `fingerprint` stands with
+    /// this phone, as far as it last heard.
+    pub fn status(&self, fingerprint: &str) -> RemoteStatus {
+        if self.pairing_ended(fingerprint) {
+            return RemoteStatus::Revoked;
+        }
+        match self.machine(fingerprint) {
+            Some(machine) if machine.answers() => RemoteStatus::Available,
+            Some(machine) => machine
+                .answered
+                .behind
+                .map_or(RemoteStatus::Unavailable, Behind::status),
+            None => RemoteStatus::Unavailable,
+        }
+    }
+
+    /// Asks the Remote whose key's fingerprint is `fingerprint`, one side
+    /// having been too old for the other, how it stands now: within
+    /// `deadline`, refused naming the side to update unless it answers as one
+    /// the phone can speak with.
+    pub async fn ask_again(&self, fingerprint: &str, deadline: Duration) -> Result<(), ActError> {
+        let asked = {
+            let state = self.shared.lock();
+            state
+                .remotes
+                .iter()
+                .find(|followed| followed.answered.fingerprint == fingerprint)
+                .map(|followed| (followed.machine(), followed.transport.clone()))
+        };
+        let (machine, transport) = asked.ok_or_else(crate::remotes::gone)?;
+        // Its catalog is read afresh too, and stands as the Remote answers it.
+        transport.say_try_now();
+        let refused = match tokio::time::timeout(deadline, machine.commands.health()).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(error)) => Some(error),
+            Err(_) => None,
+        };
+        // Where it never answers, what it said last holds.
+        let behind = refused
+            .as_ref()
+            .and_then(|error| error.downcast_ref::<SessionError>())
+            .and_then(|refusal| Behind::of_code(refusal.code))
+            .or(machine.answered.behind);
+        Err(match (behind, refused) {
+            (Some(behind), _) => ActError::Refused {
+                message: behind.refusal(),
+            },
+            (None, Some(error)) => failed(error),
+            (None, None) => ActError::Unreachable {
+                message: format!("{} did not answer in time", machine.answered.name),
+            },
+        })
+    }
+
+    /// The Repository a Landing standing in `workspace` of the Remote whose
+    /// key's fingerprint is `fingerprint` leaves as it moves, where that is
+    /// known by its URL.
+    pub fn repository(
+        &self,
+        fingerprint: &str,
+        workspace: &LandingPlace,
+    ) -> Option<RepositoryAddress> {
+        let answered = self.machine(fingerprint)?.answered;
+        answered
+            .resolved
+            .iter()
+            .map(|(_, resolved)| &resolved.workspace)
+            .chain(answered.offered_workspaces())
+            .filter(|known| known.id == workspace.id)
+            .find_map(RepositoryAddress::of)
+    }
+
+    /// The Remotes a Landing standing at the one whose key's fingerprint is
+    /// `standing`, or at none, may be moved among, `asking` being asked
+    /// whether it can be; none where there is nothing to choose between.
+    pub fn remotes_offered(
+        &self,
+        standing: Option<&str>,
+        asking: Option<&str>,
+    ) -> Option<crate::beginning::LandingRemotes> {
+        let answered = self.shared.answered();
+        let speaks = |remote: &Answered| speaks_with(self.status(&remote.fingerprint));
+        let at = answered
+            .iter()
+            .find(|remote| Some(remote.fingerprint.as_str()) == standing);
+        let chosen_between = answered.len() > 1
+            && (answered.iter().filter(|remote| speaks(remote)).count() > 1
+                || at.is_none_or(|at| !speaks(at)));
+        chosen_between.then(|| crate::beginning::LandingRemotes::new(&answered, at, asking))
     }
 
     /// Holds that a Landing is up, until what it answers goes: it has a
@@ -1925,11 +2046,12 @@ impl Listings {
         }
     }
 
-    /// The Workspace Picker over every Remote followed, the Outlook standing
-    /// as `standing` says, searched for `query`.
+    /// The Workspace Picker over every Remote followed, the Landing standing
+    /// in the Workspace `standing` names, by its Remote's key's fingerprint
+    /// and its identity there, searched for `query`.
     pub fn workspaces(
         &self,
-        standing: Option<(&str, &Path)>,
+        standing: Option<(&str, &WorkspaceId)>,
         query: &str,
     ) -> crate::picker::WorkspacePicker {
         let state = self.shared.lock();
@@ -1943,10 +2065,10 @@ impl Listings {
     }
 
     /// What choosing the Workspace a row of the picker hands back as
-    /// `reference` turns the Outlook toward; refused where its Server cannot
-    /// read it, and gone where its Remote, or the Workspace, is no longer
-    /// offered.
-    pub fn choosing(&self, reference: &str) -> Result<Turn, ActError> {
+    /// `reference` stands the Landing in: the Remote, by its key's
+    /// fingerprint, and the Workspace. Refused where its Server cannot read
+    /// it, and gone where its Remote, or the Workspace, is no longer offered.
+    pub fn choosing(&self, reference: &str) -> Result<(String, LandingPlace), ActError> {
         let Scope::Workspace {
             fingerprint,
             workspace,
@@ -1981,18 +2103,19 @@ impl Listings {
                 message: format!("Unavailable: {}", why.reason()),
             });
         }
-        Ok(Turn {
-            remote: remote.name.clone(),
-            workspace: Some(RememberedWorkspace {
+        Ok((
+            fingerprint,
+            LandingPlace {
+                id: offered.id.clone(),
                 path: offered.path.clone(),
                 name: remote.paths.workspace_name(offered),
-            }),
-        })
+            },
+        ))
     }
 
-    /// What the listing knows of the Workspace at `workspace` on the Remote
+    /// What the listing knows of the Workspace `workspace` on the Remote
     /// `name`, as the Landing names it.
-    pub fn landing(&self, name: &str, workspace: Option<&Path>) -> crate::beginning::Known {
+    pub fn landing(&self, name: &str, workspace: Option<&LandingPlace>) -> crate::beginning::Known {
         let state = self.shared.lock();
         let Some(remote) = state
             .remotes
@@ -2006,11 +2129,11 @@ impl Listings {
             };
         };
         let origin_named = state.remotes.len() > 1;
-        let listed = workspace.and_then(|path| {
+        let listed = workspace.and_then(|workspace| {
             remote
                 .offered_workspaces()
                 .into_iter()
-                .find(|offered| offered.path == path)
+                .find(|offered| offered.id == workspace.id)
         });
         let access = remote.access(origin_named);
         crate::beginning::Known {
@@ -2033,7 +2156,7 @@ impl Listings {
                 remote
                     .resolved
                     .iter()
-                    .find(|(path, _)| Some(path.as_path()) == workspace)
+                    .find(|(path, _)| Some(path) == workspace.map(|workspace| &workspace.path))
                     .map(|(_, resolved)| resolved),
             ),
         }
@@ -2165,38 +2288,19 @@ impl ListingView {
         self.change(|view| view.shelf.state.show_more());
     }
 
-    /// Narrows the listing to the scope `reference` names, or to Everywhere
-    /// where it names no Remote held; and what that turns the Outlook
-    /// toward, which Everywhere turns toward nothing.
-    pub fn narrow(&self, reference: &str) -> Option<Turn> {
+    /// Narrows the listing to the scope `reference` names, or to every
+    /// Workspace where it names no Remote held.
+    pub fn narrow(&self, reference: &str) {
         let answered = self.listings.shared.answered();
-        let mut turn = None;
         self.change(|view| {
-            let scope = Scope::of(reference).within(&answered, false);
-            turn = scope.remote(&answered).map(|remote| Turn {
-                remote: remote.name.clone(),
-                workspace: match &scope {
-                    Scope::Workspace { workspace, .. } => remote
-                        .offered_workspaces()
-                        .into_iter()
-                        .find(|offered| offered.id == *workspace)
-                        .map(|offered| RememberedWorkspace {
-                            path: offered.path.clone(),
-                            name: remote.paths.workspace_name(offered),
-                        }),
-                    Scope::Everywhere | Scope::Remote { .. } => None,
-                },
-            });
-            view.narrowing.scope = scope;
+            view.narrowing.scope = Scope::of(reference).within(&answered, false);
             view.narrowing.unjudged = false;
         });
-        turn
     }
 
     /// Narrows the listing to the scope `reference` names, as Swift kept it
-    /// and hands it back after a cold start, turning nothing: held as it is
-    /// while its Remote has yet to say what it offers, and Everywhere where
-    /// it is gone.
+    /// and hands it back after a cold start: held as it is while its Remote
+    /// has yet to say what it offers, and every Workspace where it is gone.
     pub fn restore(&self, reference: &str) {
         self.change(|view| {
             view.narrowing.scope = Scope::of(reference);

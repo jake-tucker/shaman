@@ -1,13 +1,13 @@
 //! A window of the app: a Client of its own over the device's core.
 //!
 //! Each window the app shows asks the device's [`ThinClient`] for one, and
-//! holds for itself what a Client holds: its Outlook and the Workspace it
-//! stands at, its listing's scope, search and shelf, its Landing and what
-//! the Landing says, a Workspace Picker's search, and which notices it has
-//! said. Everything else is the device's, one for the phone however many
-//! windows it shows: the identity and the name, the Pairings, relay logins
-//! and connections, what each Remote says, the front, and every draft, which
-//! a window reads and writes through here but never holds.
+//! holds for itself what a Client holds: where its Landing stands and what
+//! the Landing says, its listing's scope, search and shelf, a Workspace
+//! Picker's search, and which notices it has said. Everything else is the
+//! device's, one for the phone however many windows it shows: the identity and
+//! the name, the Pairings, relay logins and connections, what each Remote
+//! says, the front, and every draft, which a window reads and writes through
+//! here but never holds.
 
 use std::sync::Arc;
 
@@ -18,20 +18,20 @@ use shaman_protocol::AgentSelection;
 use crate::{
     ActError, Draft, DraftListener, LandingListener, ListingListener, NoticeListener, OpenSession,
     OutlookListener, PairingOutcome, PreparePairingOutcome, Subscription, ThinClient, TryInstead,
-    WorkspacesListener, beginning, frame,
+    WorkspacesListener, beginning,
+    landing::{Stands, WindowLanding},
     listing::ListingView,
     models::{Choosing, Offer, OptionSet},
     notices::WindowNotices,
-    pairing,
-    remotes::WindowOutlook,
-    session,
+    pairing, session,
 };
 
 /// What one window holds for itself, while it lives.
 pub(crate) struct Window {
     /// Which window it is, of all the core has handed out.
     pub(crate) id: u64,
-    pub(crate) outlook: Arc<WindowOutlook>,
+    /// Where its Landing stands, and the Agent chosen on it.
+    pub(crate) landing: Arc<WindowLanding>,
     /// The listing as this window narrows it.
     pub(crate) view: ListingView,
     pub(crate) notices: WindowNotices,
@@ -41,15 +41,12 @@ pub(crate) struct Window {
     /// What its Workspace Picker is searched for, until it is opened again.
     pub(crate) workspace_query: watch::Sender<String>,
     /// The new-session screen its Landing was last followed for, as Swift
-    /// tells one from another: what is chosen and searched for is that
-    /// screen's.
+    /// tells one from another: what is searched for is that screen's.
     pub(crate) landing_screen: std::sync::Mutex<String>,
-    /// The Agent chosen on its Landing, where one was, until another
-    /// new-session screen follows it or its Outlook turns to another Remote.
-    pub(crate) chosen: watch::Sender<Option<ChosenAgent>>,
     /// What its model selector's sheet is searched for.
     pub(crate) model_query: watch::Sender<String>,
-    /// Whether it was handed back an Outlook its scene kept, as it was made.
+    /// Whether it was handed back where its scene kept its Landing, as it was
+    /// made.
     pub(crate) handed_back: bool,
     /// Shared device-wide visibility tracker (cleaned up automatically on drop).
     pub(crate) visibility: Arc<crate::recovery::DeviceVisibility>,
@@ -61,23 +58,12 @@ impl Drop for Window {
     }
 }
 
-/// The Agent chosen on a window's Landing, for the Remote its Outlook stood
-/// at then.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ChosenAgent {
-    /// That Remote, by its key's fingerprint, which no renaming changes.
-    pub remote: String,
-    pub agent: AgentSelection,
-}
-
 /// What a window's model selector chooses among.
 pub(crate) struct ModelsChosenAmong {
-    /// The Remote the window's Outlook stands at, by name.
+    /// The Remote the window's Landing stands at, by name.
     pub remote: String,
-    /// The same, by its key's fingerprint.
-    pub fingerprint: String,
     pub offer: Offer,
-    /// What is chosen there, where anything is.
+    /// What was last chosen on whichever Remote, where anything was.
     pub chosen: Option<AgentSelection>,
     /// The combinations kept for the Remote, the latest first.
     pub recents: Vec<AgentSelection>,
@@ -119,14 +105,31 @@ impl ThinClientWindow {
     }
 
     /// Holds `chosen` as what is chosen on this window's Landing, none
-    /// standing for the Server's own.
+    /// standing for the Server's own, and has the phone remember it for the
+    /// next. The Server's own is held by its name, as another Server's may be
+    /// another.
     fn choose(&self, among: &ModelsChosenAmong, chosen: Option<AgentSelection>) {
-        self.window
-            .chosen
-            .send_replace(chosen.map(|agent| ChosenAgent {
-                remote: among.fingerprint.clone(),
-                agent,
-            }));
+        let inner = self.device.inner.clone();
+        inner.landings.choose_agent(
+            &self.window.landing,
+            chosen.unwrap_or_else(|| among.offer.standing(None)),
+        );
+        self.device
+            .runtime()
+            .spawn(async move { inner.remember_landings().await });
+    }
+
+    /// Whether this window's Landing may move to the Remote whose key's
+    /// fingerprint is `remote`: refused, saying why, where it cannot, and
+    /// false where something else was chosen, or what it was chosen from was
+    /// left, while it was asked.
+    async fn may_begin_on(&self, remote: &str) -> Result<bool, ActError> {
+        let inner = self.device.inner.clone();
+        let window = self.window.clone();
+        let remote = remote.to_owned();
+        self.device
+            .run(async move { inner.may_begin_on(&window.landing, &remote).await })
+            .await?
     }
 
     fn set_option(&self, option: &str, value: OptionSet<'_>) -> Result<(), ActError> {
@@ -139,11 +142,11 @@ impl ThinClientWindow {
 
 #[uniffi::export]
 impl ThinClientWindow {
-    /// Tells `listener` where this window's Outlook stands now, and again on
+    /// Tells `listener` where this window's Landing stands now, and again on
     /// every change, until the subscription is cancelled.
     pub fn watch_outlook(&self, listener: Arc<dyn OutlookListener>) -> Arc<Subscription> {
         self.device
-            .watch(self.window.outlook.outlook(), move |outlook| {
+            .watch(self.window.landing.outlook(), move |outlook| {
                 listener.changed(outlook);
             })
     }
@@ -201,12 +204,11 @@ impl ThinClientWindow {
     /// after the last change, and as the app leaves the front.
     pub fn set_draft(&self, session: String, text: String, version: u64) {
         let inner = &self.device.inner;
-        // The Landing's is written for the Remote this window's Outlook
-        // stands at, and dropped with it.
+        // The Landing's is written for the Remote this window's stands at, and
+        // dropped with it.
         let remote = (session == beginning::LANDING_DRAFT)
-            .then(|| inner.remotes.standing(&self.window.outlook))
-            .flatten()
-            .and_then(|(remote, _)| inner.listing.fingerprint(&remote));
+            .then(|| self.window.landing.stands_at())
+            .flatten();
         inner
             .drafts
             .set_for(&session, text, version, remote, Some(self.window.id));
@@ -229,12 +231,12 @@ impl ThinClientWindow {
             })
     }
 
-    /// Tells `listener` what this window's Landing shows now, where its
-    /// Outlook stands, and again on every change, until the subscription is
-    /// cancelled; for the new-session screen `screen` names, as Swift tells
-    /// one from another. What is chosen on the Landing is that screen's,
-    /// followed again or not: another starts on the Server's own Agent, its
-    /// sheet searched for nothing.
+    /// Tells `listener` what this window's Landing shows now, where it stands,
+    /// and again on every change, until the subscription is cancelled; for the
+    /// new-session screen `screen` names, as Swift tells one from another:
+    /// another's model sheet starts searched for nothing. A Remote being asked
+    /// whether the Landing can move to it moves it nowhere once this is
+    /// cancelled.
     pub fn watch_landing(
         &self,
         screen: String,
@@ -249,24 +251,24 @@ impl ThinClientWindow {
                 .unwrap_or_else(|poison| poison.into_inner());
             if *followed != screen {
                 *followed = screen;
-                window.chosen.send_replace(None);
                 window.model_query.send_replace(String::new());
             }
         }
-        let mut outlook = window.outlook.outlook();
+        let mut stood = window.landing.moved();
         let mut moved = inner.listing.moved();
         let mut noted = window.landing_note.subscribe();
-        let mut chosen = window.chosen.subscribe();
+        let mut chosen = window.landing.agent();
         let mut searched = window.model_query.subscribe();
         let mut kept = inner.agents.subscribe();
         let task = self.device.runtime().spawn(async move {
             // Held for as long as the Landing is answered, so a Workspace is
             // resolved for it only while it is up.
             let up = inner.listing.landing_up();
+            let _chosen_from = ChosenFrom(window.landing.clone());
             let mut told = None;
             let mut asked = None;
             loop {
-                outlook.borrow_and_update();
+                stood.borrow_and_update();
                 moved.borrow_and_update();
                 noted.borrow_and_update();
                 chosen.borrow_and_update();
@@ -276,32 +278,18 @@ impl ThinClientWindow {
                 // begin on, are read again as the screen opens and as it
                 // turns elsewhere; and as the Remote comes back, by its
                 // reader.
-                let standing = inner.remotes.standing(&window.outlook);
+                let standing = inner.landings.standing(&window.landing);
                 if standing != asked {
-                    if let Some((remote, _)) = &standing
-                        && asked.as_ref().is_none_or(|(was, _)| was != remote)
+                    if let Some(stands) = &standing
+                        && asked
+                            .as_ref()
+                            .is_none_or(|was: &Stands| was.fingerprint != stands.fingerprint)
                     {
-                        inner.listing.ask_for_agent(remote);
+                        inner.listing.ask_for_agent(&stands.remote);
                     }
-                    // What was chosen for another Remote is chosen no more,
-                    // wherever the Outlook turns after.
-                    let stands_at = standing
-                        .as_ref()
-                        .and_then(|(remote, _)| inner.listing.fingerprint(remote));
-                    window.chosen.send_if_modified(|chosen| {
-                        let elsewhere = chosen
-                            .as_ref()
-                            .is_some_and(|chosen| Some(&chosen.remote) != stands_at.as_ref());
-                        if elsewhere {
-                            *chosen = None;
-                        }
-                        elsewhere
-                    });
-                    chosen.borrow_and_update();
-                    up.aim(standing.as_ref().and_then(|(remote, workspace)| {
-                        workspace
-                            .as_ref()
-                            .map(|workspace| (remote.as_str(), workspace.path.as_path()))
+                    up.aim(standing.as_ref().and_then(|stands| {
+                        let workspace = stands.workspace.as_ref()?;
+                        Some((stands.remote.as_str(), workspace.path.as_path()))
                     }));
                     asked = standing;
                 }
@@ -311,7 +299,7 @@ impl ThinClientWindow {
                     told = Some(landing);
                 }
                 tokio::select! {
-                    changed = outlook.changed() => if changed.is_err() { break },
+                    changed = stood.changed() => if changed.is_err() { break },
                     changed = moved.changed() => if changed.is_err() { break },
                     changed = noted.changed() => if changed.is_err() { break },
                     changed = chosen.changed() => if changed.is_err() { break },
@@ -370,8 +358,8 @@ impl ThinClientWindow {
 
     /// Tells `listener` what this window's Workspace Picker shows now,
     /// searched for nothing, and again on every change, until the
-    /// subscription is cancelled: every Remote's Workspaces, the Outlook's
-    /// ticked.
+    /// subscription is cancelled: every Remote's Workspaces, the one the
+    /// Landing stands in ticked.
     pub fn watch_workspaces(&self, listener: Arc<dyn WorkspacesListener>) -> Arc<Subscription> {
         let inner = self.device.inner.clone();
         let window = self.window.clone();
@@ -379,21 +367,21 @@ impl ThinClientWindow {
         // Remote for its Workspaces afresh.
         window.workspace_query.send_replace(String::new());
         inner.listing.ask_for_workspaces();
-        let mut outlook = window.outlook.outlook();
+        let mut stood = window.landing.moved();
         let mut moved = inner.listing.moved();
         let mut query = window.workspace_query.subscribe();
         let task = self.device.runtime().spawn(async move {
+            let _chosen_from = ChosenFrom(window.landing.clone());
             let mut told = None;
             loop {
-                outlook.borrow_and_update();
+                stood.borrow_and_update();
                 moved.borrow_and_update();
                 let searched = query.borrow_and_update().clone();
-                let standing = inner.remotes.standing(&window.outlook);
+                let standing = inner.landings.standing(&window.landing);
                 let picker = inner.listing.workspaces(
-                    standing.as_ref().and_then(|(remote, workspace)| {
-                        workspace
-                            .as_ref()
-                            .map(|workspace| (remote.as_str(), workspace.path.as_path()))
+                    standing.as_ref().and_then(|stands| {
+                        let workspace = stands.workspace.as_ref()?;
+                        Some((stands.fingerprint.as_str(), &workspace.id))
                     }),
                     &searched,
                 );
@@ -402,7 +390,7 @@ impl ThinClientWindow {
                     told = Some(picker);
                 }
                 tokio::select! {
-                    changed = outlook.changed() => if changed.is_err() { break },
+                    changed = stood.changed() => if changed.is_err() { break },
                     changed = moved.changed() => if changed.is_err() { break },
                     changed = query.changed() => if changed.is_err() { break },
                 }
@@ -417,16 +405,45 @@ impl ThinClientWindow {
         self.window.workspace_query.send_replace(text);
     }
 
-    /// Turns this window's Outlook toward the Workspace a row of the
-    /// Workspace Picker hands back, so the next Session begun in it begins
-    /// there, leaving the listing's scope where it was. Refused where its
-    /// Server cannot read it.
-    pub async fn choose_workspace(&self, workspace: String) -> Result<(), ActError> {
-        let turn = self.device.inner.listing.choosing(&workspace)?;
-        self.turn(turn).await
+    /// Moves this window's Landing to the Remote `remote`, as a row of the
+    /// Landing's Remotes hands it back, to find a Workspace of it to stand in,
+    /// and has the phone remember it for the next. One Unreachable may be
+    /// chosen; one that it and the phone can no longer work together across is
+    /// asked again there and then, and refused, naming the side to update,
+    /// unless it answers. What is written on the Landing stays.
+    pub async fn choose_remote(&self, remote: String) -> Result<(), ActError> {
+        if !self.may_begin_on(&remote).await? {
+            return Ok(());
+        }
+        let inner = &self.device.inner;
+        let landing = &self.window.landing;
+        let leaving = inner.landings.standing(landing).and_then(|stands| {
+            inner
+                .listing
+                .repository(&stands.fingerprint, stands.workspace.as_ref()?)
+        });
+        inner.landings.choose_remote(landing, &remote, leaving);
+        self.landing_moved(remote).await
     }
 
-    /// Begins a Session with the Prompt `text` where this window's Outlook
+    /// Stands this window's Landing in the Workspace a row of the Workspace
+    /// Picker hands back, so the next Session begun in it begins there, and
+    /// has the phone remember it for the next. Refused where its Server cannot
+    /// read it, or where its Remote may not be chosen, as
+    /// [`Self::choose_remote`] says.
+    pub async fn choose_workspace(&self, workspace: String) -> Result<(), ActError> {
+        let inner = &self.device.inner;
+        let (remote, workspace) = inner.listing.choosing(&workspace)?;
+        if !self.may_begin_on(&remote).await? {
+            return Ok(());
+        }
+        inner
+            .landings
+            .choose_workspace(&self.window.landing, &remote, workspace);
+        self.landing_moved(remote).await
+    }
+
+    /// Begins a Session with the Prompt `text` where this window's Landing
     /// stands, on its Workspace's main Worktree or, where `new_worktree`, in
     /// a new one its Server prepares first, under an identity the core
     /// chooses, and opens it at once as the Provisional Session for the
@@ -434,8 +451,8 @@ impl ThinClientWindow {
     /// Session it made, which replaces it in place, or refuses it, which
     /// stands in its conversation. The beginning goes on whatever becomes of
     /// the screen, as an act under way. Refused at once where nothing is
-    /// written, where no Workspace is remembered for the Outlook's Remote,
-    /// where it is a bare Repository, or where a new Worktree is asked of a
+    /// written, where the Landing stands in no Workspace or is still finding
+    /// one, where it is a bare Repository, or where a new Worktree is asked of a
     /// Workspace the Landing offers none in.
     pub fn begin_session(
         &self,
@@ -449,20 +466,18 @@ impl ThinClientWindow {
                 message: "Write something to send".to_owned(),
             });
         }
-        let Some((remote, workspace)) = inner.remotes.standing(&self.window.outlook) else {
-            return Err(ActError::Gone {
-                message: "This phone is paired with no server to begin a session on".to_owned(),
-            });
-        };
-        let Some(workspace) = workspace else {
-            let origin_named = inner.remotes.names().len() > 1;
+        let landing = inner.landing(&self.window);
+        let Some(Stands {
+            fingerprint,
+            workspace: Some(workspace),
+            ..
+        }) = inner.landings.standing(&self.window.landing)
+        else {
             return Err(ActError::Invalid {
-                message: beginning::asks(origin_named.then_some(remote.as_str())),
-            });
-        };
-        let Some(fingerprint) = inner.listing.fingerprint(&remote) else {
-            return Err(ActError::Gone {
-                message: frame::GONE_REMOTE.to_owned(),
+                message: landing
+                    .finding
+                    .or(landing.asks)
+                    .unwrap_or_else(|| beginning::FINDING.to_owned()),
             });
         };
         let session_id = shaman_protocol::SessionId::new();
@@ -476,7 +491,6 @@ impl ThinClientWindow {
             .chain([workspace.name.clone()])
             .collect::<Vec<_>>()
             .join(" · ");
-        let landing = inner.landing(&self.window);
         if let Some(withheld) = landing.withheld {
             return Err(ActError::Forbidden { message: withheld });
         }
@@ -544,8 +558,6 @@ impl ThinClientWindow {
             }
             None => provisional,
         };
-        // The next new-session screen starts on the Server's own.
-        self.window.chosen.send_replace(None);
         // A Session begun anew says nothing more of one left before.
         self.window.landing_note.send_replace(None);
         Ok(session::begin(
@@ -559,17 +571,11 @@ impl ThinClientWindow {
     }
 
     /// Opens the Session `session` names for a screen pushed to read it,
-    /// framed at once by what the listing knows of it, and turns this
-    /// window's Outlook toward its Origin and Workspace. Closing it cancels
-    /// nothing on the Server.
+    /// framed at once by what the listing knows of it, and read from the
+    /// Remote it lives on, wherever this window's Landing stands. Closing it
+    /// cancels nothing on the Server.
     pub fn open_session(&self, session: String) -> Arc<OpenSession> {
         let inner = &self.device.inner;
-        if let Some(opening) = inner.listing.opening(&session) {
-            let (remote, workspace, unkept) = inner
-                .remotes
-                .turn_toward(&self.window.outlook, &opening.listed);
-            self.keep_turn(remote, workspace, unkept);
-        }
         session::open(
             self.device.runtime().handle(),
             &inner.listing,
@@ -582,11 +588,10 @@ impl ThinClientWindow {
     /// Opens the Session `session` names for a screen pushed from inside the
     /// tree of the Session `within` references, as an entry of its tree or a
     /// row of its Turn's work leads to it, framed at once by what the listing
-    /// knows of it. This window's Outlook stays where it stands, on the
-    /// Server heading that tree, wherever the Session lives; and one living
-    /// on another Server shows that tree as its own, steps back to the
-    /// Session it was pushed over should this phone's Pairing with that
-    /// Server end, and says so. Closing it cancels nothing on the Server.
+    /// knows of it. One living on another Server than the one heading that
+    /// tree shows that tree as its own, steps back to the Session it was
+    /// pushed over should this phone's Pairing with that Server end, and says
+    /// so. Closing it cancels nothing on the Server.
     pub fn open_session_within(&self, session: String, within: String) -> Arc<OpenSession> {
         session::open_within(
             self.device.runtime().handle(),
@@ -620,9 +625,8 @@ impl ThinClientWindow {
     /// Reports the actual Session currently visible in this window
     /// (`"<remote_fingerprint>/<session_id>"`), or `None` when showing only a
     /// listing or unsubmitted Landing (ADR-0123). Counts the actual session
-    /// origin even when viewing a remote Subagent whose origin differs from
-    /// this window's Outlook, and counts settled readers; listings alone are
-    /// idle. Kept strictly separate from the server's Viewed record.
+    /// origin wherever this window's Landing stands, and counts settled readers;
+    /// listings alone are idle. Kept strictly separate from the server's Viewed record.
     pub fn set_visible_session(&self, session: Option<String>) {
         self.window
             .visibility
@@ -637,34 +641,27 @@ impl ThinClientWindow {
 
     /// Narrows this window's listing to the scope `scope` names, as a choice
     /// of the menu its title opens carries it, while the window lives; one
-    /// naming no Remote held narrows it to Everywhere. A Remote or a
-    /// Workspace chosen turns this window's Outlook toward it, so that is
-    /// where the next Session begun in it begins, and Everywhere turns
-    /// nothing.
-    pub async fn narrow_listing(&self, scope: String) -> Result<(), ActError> {
-        let Some(turn) = self.window.view.narrow(&scope) else {
-            return Ok(());
-        };
-        self.turn(turn).await
+    /// naming no Remote held shows every Workspace.
+    pub fn narrow_listing(&self, scope: String) {
+        self.window.view.narrow(&scope);
     }
 
     /// Narrows this window's listing to the scope `scope` names, as Swift
     /// kept it from a listing in scene state and hands it back after a cold
-    /// start, and turns nothing. A scope that is gone narrows it to
-    /// Everywhere: one naming a Remote not held, or a Workspace its Remote no
-    /// longer offers once it has said what it offers; until then it stands
-    /// as handed back.
+    /// start. A scope that is gone shows every Workspace: one naming a Remote not
+    /// held, or a Workspace its Remote no longer offers once it has said what
+    /// it offers; until then it stands as handed back.
     pub fn restore_listing(&self, scope: String) {
         self.window.view.restore(&scope);
     }
 
-    /// What the scene is to keep of where this window's Outlook stands now,
+    /// What the scene is to keep of where this window's Landing stands now,
     /// its Remote and the Workspace it stands in there, as a plain string
     /// Swift keeps beside the listing's scope and hands back by
-    /// [`ThinClient::window`] after a cold start; none while the phone
-    /// holds no Remote. It changes only as the Outlook does.
+    /// [`ThinClient::window`] after a cold start; none while it stands at no
+    /// Remote. It changes only as [`Self::watch_outlook`] tells of.
     pub fn kept_outlook(&self) -> Option<String> {
-        self.device.inner.remotes.kept(&self.window.outlook)
+        self.device.inner.landings.kept(&self.window.landing)
     }
 
     /// Searches this window's listing by Title for `text`, while the window
@@ -674,9 +671,9 @@ impl ThinClientWindow {
     }
 
     /// Pairs with the Server `invite` is from, naming it `remote_name` and
-    /// this phone `device_name`, and turns this window's Outlook toward it;
-    /// where this phone holds that Server already, the new Pairing replaces
-    /// the old, and every window remembers of it what it remembered. Keeps
+    /// this phone `device_name`; where this phone holds that Server already,
+    /// the new Pairing replaces the old. No Landing moves for it, but that one
+    /// standing nowhere stands at the only Remote there is. Keeps
     /// dialling for a few seconds while no way answers, and keeps nothing
     /// where it fails.
     ///
@@ -742,13 +739,11 @@ impl ThinClientWindow {
         reviewed_network_sharing: Option<bool>,
     ) -> PairingOutcome {
         let inner = self.device.inner.clone();
-        let window = self.window.clone();
         let under_way = inner.acts.begin();
         let confirmed = self.device.run(async move {
             let _under_way = under_way;
             pairing::confirm(
                 &inner,
-                &window,
                 &invite,
                 &remote_name,
                 &device_name,
@@ -763,40 +758,25 @@ impl ThinClientWindow {
                 again: TryInstead::TryAgain,
             })
     }
-    /// Turns this window's Outlook as `turn` says, keeping it as the phone's
-    /// latest turn.
-    async fn turn(&self, turn: crate::listing::Turn) -> Result<(), ActError> {
-        let inner = self.device.inner.clone();
-        let (standing, unkept) =
-            inner
-                .remotes
-                .turn(&self.window.outlook, &turn.remote, turn.workspace);
-        let remote = turn.remote;
-        self.device
-            .run(async move {
-                inner
-                    .keep_turn(unkept, move |record| record.turn(&remote, standing))
-                    .await
-            })
-            .await?
-    }
 
-    /// Keeps this window's turn toward the Remote `remote`, standing in
-    /// `workspace`, as the phone's latest, in the background.
-    fn keep_turn(
-        &self,
-        remote: String,
-        workspace: Option<crate::device::RememberedWorkspace>,
-        unkept: crate::remotes::Unkept,
-    ) {
+    /// This window's Landing was moved to the Remote `remote` by choice: what
+    /// is written on it is written for that Remote now, and the phone keeps
+    /// what it remembers of the choice.
+    async fn landing_moved(&self, remote: String) -> Result<(), ActError> {
         let inner = self.device.inner.clone();
-        self.device.runtime().spawn(async move {
-            let turned = inner
-                .keep_turn(unkept, move |record| record.turn(&remote, workspace))
-                .await;
-            if let Err(error) = turned {
-                tracing::warn!("the Outlook was turned and not kept: {error}");
-            }
-        });
+        inner.drafts.written_for(beginning::LANDING_DRAFT, remote);
+        self.device
+            .run(async move { inner.remember_landings().await })
+            .await
+    }
+}
+
+/// Holds that a window's reader is where they choose what its Landing stands
+/// on from: once they leave, nothing they chose there is waited on.
+struct ChosenFrom(Arc<WindowLanding>);
+
+impl Drop for ChosenFrom {
+    fn drop(&mut self) {
+        self.0.stop_asking();
     }
 }

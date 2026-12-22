@@ -24,6 +24,7 @@ use std::{
 };
 
 use shaman_client::SessionCommandTimings;
+use shaman_client_model::remotes::{RemoteChosen, choose_to_begin_on};
 use shaman_pairing::{IdentityMaterial, PairingProtocol, Redeemer, RedeemerTimings};
 use shaman_protocol::AgentSelection;
 use tokio::{
@@ -43,6 +44,7 @@ mod drafts;
 mod frame;
 mod intervention;
 mod lan_discovery;
+mod landing;
 mod listing;
 mod mermaid;
 mod models;
@@ -67,7 +69,7 @@ mod window;
 mod work;
 
 pub use answers::{HalfAnswered, HalfAnsweredPage};
-pub use beginning::{Landing, LandingWorkspace, WorktreeChoice};
+pub use beginning::{Landing, LandingRemote, LandingRemotes, LandingWorkspace, WorktreeChoice};
 pub use blocks::{AgentBlock, AgentBlockKind, agent_blocks};
 pub use conversation::{
     ConversationItem, ItemKind, Tone, TurnCard, TurnOutcome, agent_message_items,
@@ -91,6 +93,8 @@ pub use lan_discovery::{
     LanResolvedService, LanTxtEntry, NetworkInterface, NetworkInterfaceKind, NetworkPathUpdate,
     NetworkUnsatisfiedReason,
 };
+use landing::Landings;
+pub use landing::{BeginsIn, Outlook};
 use listing::Listings;
 pub use listing::{
     ActiveRow, CheckoutLine, FoundRow, Listing, ScopeChoice, ScopeKind, ScopeSection,
@@ -153,7 +157,7 @@ use relays::Relays;
 pub use relays::{DeviceLogin, LoginOffer, RelayRow, RelayRowState};
 pub use remote_topology::ThinRemoteTopologyTimings;
 use remotes::Remotes;
-pub use remotes::{BeginsIn, Outlook, ServerRow, Servers, WayRow, WayState};
+pub use remotes::{ServerRow, Servers, WayRow, WayState};
 pub use session::{
     ConversationChange, ConversationListener, DetailListener, FrameListener, OpenSession,
     TreeListener, WatchAction, WorkListener,
@@ -289,6 +293,8 @@ pub(crate) struct Inner {
     /// (#1292).
     prepared_pairings: Mutex<PreparedPairings>,
     remotes: Remotes,
+    /// Where each window's Landing stands, and where the next begins.
+    landings: Landings,
     /// Every Remote's Sessions, merged into the one listing each window
     /// narrows as it will.
     listing: Listings,
@@ -307,7 +313,7 @@ pub(crate) struct Inner {
     /// How many windows the core has handed out.
     windows_made: std::sync::atomic::AtomicU64,
     /// Each Pairing that ended while no window lived, for a window whose
-    /// scene kept its Outlook there to say.
+    /// scene kept its Landing there to say.
     ended_unclaimed: Mutex<Vec<EndedUnclaimed>>,
     /// Coordinates Swift's single shared foreground Bonjour browser with
     /// Rust's private secret matching, validation, and candidate scheduling.
@@ -364,18 +370,18 @@ impl ThinClient {
         self.inner.identity.custody().clone()
     }
 
-    /// A window of the app, a Client of its own over this core: its Outlook
-    /// begins where the phone was last turned, by any window, at the
-    /// Workspace remembered there, its listing at Everywhere, its Landing
-    /// saying what the Landing's draft kept says, and it says for itself
-    /// every notice there is to say; or, handed `kept`, what its scene kept
-    /// of its Outlook, as Swift hands it back after a cold start, standing
-    /// there, as [`ThinClientWindow::kept_outlook`] says. Handed back, an
-    /// Outlook is not kept as the phone's latest turn, and one whose Remote
-    /// is no longer held turns nothing, so the window stands at the Remote
-    /// the phone was most recently turned toward that is still held; where
-    /// that Remote's Pairing ended as no window lived, the window says so,
-    /// and where it now stands. It lives for as long as Swift holds it.
+    /// A window of the app, a Client of its own over this core: its Landing
+    /// begins where one was last stood by choice, in any window, saying what
+    /// the Landing's draft kept says, its listing ranges over all Workspaces,
+    /// and it says for itself every notice there is to say; or, handed `kept`,
+    /// what its scene kept of its Landing, as Swift hands it back after a cold
+    /// start, its Landing stands there, as
+    /// [`ThinClientWindow::kept_outlook`] says. Handed back, that is no choice
+    /// to remember, and one whose Remote is no longer held moves nothing, so
+    /// the Landing stands at the Remote last chosen that is still held, or at
+    /// none; where that Remote's Pairing ended as no window lived, the window
+    /// says so, and where its Landing now stands. It lives for as long as
+    /// Swift holds it.
     pub fn window(self: Arc<Self>, kept: Option<String>) -> Arc<ThinClientWindow> {
         let inner = &self.inner;
         // A beginning whose answer never came, as the app was last ended or
@@ -388,22 +394,27 @@ impl ThinClient {
             id: inner
                 .windows_made
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            outlook: inner.remotes.window(),
+            landing: inner.landings.window(),
             view: inner.listing.view(),
             notices: inner.listing.notices().window(),
             landing_note: Arc::new(watch::Sender::new(landing_note)),
             workspace_query: watch::Sender::new(String::new()),
             landing_screen: std::sync::Mutex::default(),
-            chosen: watch::Sender::new(None),
             model_query: watch::Sender::new(String::new()),
             handed_back: kept.is_some(),
             visibility: Arc::clone(&inner.visibility),
         });
         // Handed back as it is made, so nothing that ends meanwhile finds it
         // standing elsewhere.
-        if let Some(remote) = kept.and_then(|kept| inner.remotes.restore(&window.outlook, &kept)) {
+        if let Some(remote) = kept.and_then(|kept| inner.landings.restore(&window.landing, &kept)) {
             inner.handed_back(&window, &remote);
         }
+        self.runtime().spawn(landing::finding::follow(
+            inner.landings.clone(),
+            Arc::downgrade(&window.landing),
+            inner.listing.clone(),
+            inner.timings.readers,
+        ));
         {
             let mut windows = inner
                 .windows
@@ -438,7 +449,7 @@ impl ThinClient {
     /// every change, until the subscription is cancelled. Opening or watching
     /// the map is strictly passive: it starts no discovery, permission prompt,
     /// probe, dial, recovery, upgrade, standby, or viewing demand, and leaves
-    /// every window's outlook and sessions unchanged (Spec #1276 Phase 4, #1301).
+    /// every window's Landing and sessions unchanged (Spec #1276 Phase 4, #1301).
     pub fn watch_network_map(&self, listener: Arc<dyn NetworkMapListener>) -> Arc<Subscription> {
         let watcher_guard = self.inner.remote_topology.acquire_watcher();
         let sub = self.watch(self.inner.network_map.subscribe(), move |snapshot| {
@@ -925,9 +936,9 @@ impl ThinClient {
     /// its Pairing: the Remote is asked to withdraw this phone's Peer, and
     /// one that does not answer within a moment is forgotten here all the
     /// same, which is said. Its drafts and what was remembered for it go
-    /// with it, and each window's Outlook that stood there turns to the
-    /// Remote the phone was most recently turned toward that is still held,
-    /// saying so in that window, or to none.
+    /// with it, and each window's Landing that stood there moves to the
+    /// Remote last chosen that is still held, or to none, saying so in that
+    /// window.
     pub async fn remove_remote(&self, remote: String) -> Result<(), ActError> {
         let inner = self.inner.clone();
         self.run(async move { inner.remove_remote(&remote).await })
@@ -1208,12 +1219,8 @@ impl ThinClient {
             timings.draft_written_after,
             runtime.handle(),
         );
-        let remotes = Remotes::new(
-            redeemer.clone(),
-            relays.clone(),
-            &record.turned,
-            &record.workspaces,
-        );
+        let landings = Landings::new(redeemer.clone(), record.landing.clone());
+        let remotes = Remotes::new(redeemer.clone(), relays.clone(), landings.clone());
         let visibility = Arc::new(recovery::DeviceVisibility::new());
         let mut recovery_timings = timings.recovery;
         recovery_timings.check_deadline = timings.check_deadline;
@@ -1248,6 +1255,7 @@ impl ThinClient {
             invited_relays: Mutex::default(),
             prepared_pairings: Mutex::default(),
             remotes,
+            landings,
             listing,
             pairing: AsyncMutex::new(()),
             acts: {
@@ -1907,13 +1915,12 @@ impl Inner {
                 .any(|relay| relay == address)
     }
 
-    /// Whether the phone's own Outlook stands at `stored`, where a new window
-    /// would begin, and every window that lives, each with whether its
-    /// Outlook stands there.
+    /// Whether a window made now would have its Landing stand at `stored`, and
+    /// every window that lives, each with whether its Landing stands there.
     fn windows_at(&self, stored: &shaman_pairing::StoredRemote) -> StoodThere {
-        let at = |outlook: &Outlook| matches!(outlook, Outlook::Remote { name, .. } if *name == stored.remote.name);
+        let fingerprint = &stored.remote.fingerprint;
         StoodThere {
-            phone: at(&self.remotes.phone_outlook()),
+            next: self.landings.begins_at(fingerprint),
             windows: self
                 .windows
                 .lock()
@@ -1921,7 +1928,7 @@ impl Inner {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .map(|window| {
-                    let there = at(&window.outlook.outlook().borrow());
+                    let there = window.landing.stands_at().as_ref() == Some(fingerprint);
                     (window, there)
                 })
                 .collect(),
@@ -1968,8 +1975,6 @@ impl Inner {
                 },
             })?;
         let (from, to) = (was.clone(), name.to_owned());
-        // Each window remembers of it what it remembered, under its new name.
-        self.remotes.rename_turned(&was, name);
         // Renamed, it is renamed wherever it is shown, kept or not: a record
         // that could not be written now is written whole by the next change.
         let shown = self
@@ -2043,13 +2048,12 @@ impl Inner {
 
     /// Forgets everything held of `stored`, whose record is gone, as its
     /// Pairing ended by `ending`: what was remembered for it, its drafts,
-    /// its Sessions and its ways, turning each window's Outlook that stood
-    /// there, as `stood_there` says of each window, to the Remote the phone
-    /// was most recently turned toward that is still held, and saying so in
-    /// that window alone. Where no window's Outlook stood there, why it ended
-    /// is said once, where there is anything to say, by the oldest window
-    /// that stands; and where no window lives, by the first to stand, as the
-    /// phone's own Outlook stood.
+    /// its Sessions and its ways, moving each window's Landing that stood
+    /// there, as `stood_there` says of each window, to the Remote last chosen
+    /// that is still held, or to none, and saying so in that window alone.
+    /// Where no window's stood there, why it ended is said once, where there
+    /// is anything to say, by the oldest window that stands; and where no
+    /// window lives, by the first to stand, as its Landing would have.
     async fn forgotten(
         &self,
         stored: &shaman_pairing::StoredRemote,
@@ -2066,7 +2070,7 @@ impl Inner {
             .collect::<Vec<_>>();
         // No window lives to have stood there: it is kept, before anything is
         // awaited, so a window made meanwhile finds it, for the window whose
-        // scene kept its Outlook there to say, or else the first to stand.
+        // scene kept its Landing there to say, or else the first to stand.
         if stood_there.windows.is_empty() {
             self.ended_unclaimed
                 .lock()
@@ -2075,14 +2079,21 @@ impl Inner {
                     fingerprint: stored.remote.fingerprint.clone(),
                     name: name.clone(),
                     ending,
-                    phone_stood_there: stood_there.phone,
+                    next_stood_there: stood_there.next,
                     told: false,
                     said: None,
                 });
         }
+        // Moved before anything is awaited, so nothing begins where the phone
+        // is no longer paired.
+        self.landings.leave(&stored.remote.fingerprint);
         let forgotten = name.clone();
+        let landings = self.landings.clone();
         let shown = self
-            .change_record_shown(move |record| record.forget(&forgotten))
+            .change_record_shown(move |record| {
+                record.forget(&forgotten);
+                record.landing = landings.remembered();
+            })
             .await;
         if let Err(error) = shown {
             tracing::warn!("{name} was forgotten but this phone's records were not kept: {error}");
@@ -2092,10 +2103,10 @@ impl Inner {
         self.listing.follow(&self.remotes.held());
         self.half_answers.forget_remote(&stored.remote.fingerprint);
         self.remotes.forget_ways(&name);
-        self.remotes.forget_turned(&name);
+        self.remotes.refresh();
         let _ = self.lan_discovery.on_eligibility_changed();
-        // A window whose Outlook stood elsewhere is turned by nothing and says
-        // nothing, and no window says a turn that is not its own. Where no
+        // A window whose Landing stood elsewhere is moved by nothing and says
+        // nothing, and no window says a move that is not its own. Where no
         // window's stood there, what the phone is still to hear, that the
         // Remote removed it or may still list it, is said once, by one window.
         // Where no window lived, it was kept as it was forgotten, above.
@@ -2109,11 +2120,7 @@ impl Inner {
         }
         if stood_there.windows.iter().any(|(_, there)| *there) {
             for (window, _) in stood_there.windows.iter().filter(|(_, there)| *there) {
-                let turned = match &*window.outlook.outlook().borrow() {
-                    Outlook::Remote { begins_in, .. } => Some(begins_in.said.clone()),
-                    Outlook::Nowhere => None,
-                };
-                if let Some(words) = ending.words(&name, turned.as_deref()) {
+                if let Some(words) = ending.words(&name, Self::begins_in(window).as_deref()) {
                     window.notices.say(words);
                 }
             }
@@ -2125,10 +2132,10 @@ impl Inner {
         }
     }
 
-    /// Hears that `window`'s Outlook was handed back where its scene kept it,
+    /// Hears that `window`'s Landing was handed back where its scene kept it,
     /// at the Remote whose key's fingerprint is `remote`: where that Remote's
     /// Pairing ended as no window lived, the window says why, and where its
-    /// Outlook now stands, in place of what the first window to stand said.
+    /// Landing now stands, in place of what the first window to stand said.
     fn handed_back(&self, window: &window::Window, remote: &str) {
         let mut ended = self.ended_unclaimed();
         let Some(ended) = ended.iter_mut().find(|ended| ended.fingerprint == remote) else {
@@ -2142,7 +2149,7 @@ impl Inner {
         }
         if let Some(words) = ended
             .ending
-            .words(&ended.name, Self::turned(window).as_deref())
+            .words(&ended.name, Self::begins_in(window).as_deref())
         {
             window.notices.say(words);
         }
@@ -2150,17 +2157,17 @@ impl Inner {
 
     /// Hears that `window` stands, as it follows its notices: the first to
     /// stand says why each Pairing that ended as no window lived ended, where
-    /// no window handed back an Outlook kept there has; with where it stands
-    /// only where that turn was its own, as it was handed back nothing and
-    /// begins where the phone stood, which was there.
+    /// no window handed back a Landing kept there has; with where its Landing
+    /// stands only where that move was its own, as it was handed back nothing
+    /// and would have begun there.
     fn stands(&self, window: &Arc<window::Window>) {
         let mut ended = self.ended_unclaimed();
         for ended in ended.iter_mut().filter(|ended| !ended.told) {
             ended.told = true;
-            let turned = (!window.handed_back && ended.phone_stood_there)
-                .then(|| Self::turned(window))
+            let begins_in = (!window.handed_back && ended.next_stood_there)
+                .then(|| Self::begins_in(window))
                 .flatten();
-            if let Some(words) = ended.ending.words(&ended.name, turned.as_deref()) {
+            if let Some(words) = ended.ending.words(&ended.name, begins_in.as_deref()) {
                 ended.said = Some((Arc::downgrade(window), window.notices.say(words)));
             }
         }
@@ -2181,36 +2188,76 @@ impl Inner {
         ended
     }
 
-    /// Where `window`'s Outlook stands, as a turn toward it is said.
-    fn turned(window: &window::Window) -> Option<String> {
-        match &*window.outlook.outlook().borrow() {
-            Outlook::Remote { begins_in, .. } => Some(begins_in.said.clone()),
-            Outlook::Nowhere => None,
+    /// Where a Session begun from `window`'s Landing now begins, in words,
+    /// while the phone holds a Remote.
+    fn begins_in(window: &window::Window) -> Option<String> {
+        let outlook = window.landing.outlook();
+        let begins_in = outlook.borrow().begins_in()?.said.clone();
+        Some(begins_in)
+    }
+
+    /// Whether `landing` may move to the Remote whose key's fingerprint is
+    /// `remote`, as every Client judges it: refused where the phone holds it
+    /// no more, or, asked again there and then, where one side is still too
+    /// old for the other; and false where its answer is no longer wanted.
+    async fn may_begin_on(
+        &self,
+        landing: &landing::WindowLanding,
+        remote: &str,
+    ) -> Result<bool, ActError> {
+        let stored = self.held_remote(remote).ok_or_else(remotes::gone)?;
+        match choose_to_begin_on(&stored.remote.name, self.listing.status(remote)) {
+            RemoteChosen::Begin => Ok(true),
+            // Its words are a computer's; that it is held no more is all a
+            // phone has to say, as it forgets it by itself.
+            RemoteChosen::Refused(_) => Err(remotes::gone()),
+            RemoteChosen::AskAgain => {
+                let asking = landing.ask(remote);
+                let answer = self
+                    .listing
+                    .ask_again(remote, self.timings.check_deadline)
+                    .await;
+                if !landing.asked(asking) || self.held_remote(remote).is_none() {
+                    return Ok(false);
+                }
+                answer.map(|()| true)
+            }
         }
     }
 
-    /// The Landing of `window`, where its Outlook stands now.
+    /// Keeps in the phone's file what it remembers of the Landing now. What
+    /// was chosen stands whether or not it could be kept.
+    async fn remember_landings(&self) {
+        let landings = self.landings.clone();
+        let kept = self
+            .change_record_shown(move |record| record.landing = landings.remembered())
+            .await;
+        if let Err(error) = kept {
+            tracing::warn!("where the landing was stood was not kept: {error}");
+        }
+    }
+
+    /// The Landing of `window`, where it stands now.
     fn landing(&self, window: &window::Window) -> Landing {
-        let standing = self.remotes.standing(&window.outlook);
-        let known =
-            standing
-                .as_ref()
-                .map_or_else(beginning::Known::default, |(remote, workspace)| {
-                    self.listing.landing(
-                        remote,
-                        workspace.as_ref().map(|workspace| workspace.path.as_path()),
-                    )
-                });
-        let chosen = self.chosen(window, standing.as_ref().map(|(remote, _)| remote.as_str()));
+        let standing = self.landings.standing(&window.landing);
+        let known = standing
+            .as_ref()
+            .map_or_else(beginning::Known::default, |stands| {
+                self.listing
+                    .landing(&stands.remote, stands.workspace.as_ref())
+            });
         let recents = standing
             .as_ref()
-            .and_then(|(remote, _)| self.agents.borrow().get(remote).cloned())
+            .and_then(|stands| self.agents.borrow().get(&stands.remote).cloned())
             .unwrap_or_default();
         let query = window.model_query.borrow().clone();
+        let chosen = window.landing.agent().borrow().clone();
         beginning::landing(
-            standing
-                .as_ref()
-                .map(|(remote, workspace)| (remote.as_str(), workspace.as_ref())),
+            standing.as_ref(),
+            self.listing.remotes_offered(
+                standing.as_ref().map(|stands| stands.fingerprint.as_str()),
+                window.landing.asking().as_deref(),
+            ),
             &known,
             window.landing_note.borrow().clone(),
             models::Choosing {
@@ -2221,28 +2268,15 @@ impl Inner {
         )
     }
 
-    /// The Agent chosen on `window`'s Landing, where one was chosen while
-    /// its Outlook stood at the Remote `remote`, where it stands now.
-    fn chosen(&self, window: &window::Window, remote: Option<&str>) -> Option<AgentSelection> {
-        let fingerprint = self.listing.fingerprint(remote?)?;
-        window
-            .chosen
-            .borrow()
-            .as_ref()
-            .filter(|chosen| chosen.remote == fingerprint)
-            .map(|chosen| chosen.agent.clone())
-    }
-
     /// What `window`'s model selector chooses among, where its Landing
-    /// stands one: the Remote its Outlook stands at, by name and by its
-    /// key's fingerprint, what that Remote offers, what is chosen, and the
-    /// combinations kept for it.
+    /// stands one: the Remote it stands at, what that Remote offers, what is
+    /// chosen, and the combinations kept for it.
     fn choosing(&self, window: &window::Window) -> Option<window::ModelsChosenAmong> {
-        let (remote, _) = self.remotes.standing(&window.outlook)?;
+        let remote = self.landings.standing(&window.landing)?.remote;
         let offer = self.listing.landing(&remote, None).offer?;
+        let chosen = window.landing.agent().borrow().clone();
         Some(window::ModelsChosenAmong {
-            fingerprint: self.listing.fingerprint(&remote)?,
-            chosen: self.chosen(window, Some(&remote)),
+            chosen,
             recents: self
                 .agents
                 .borrow()
@@ -2255,42 +2289,29 @@ impl Inner {
     }
 
     /// Changes the thin Client's own file by `change`, keeping it before
-    /// "This device" and every window's Outlook are told: where it cannot be
-    /// kept, nothing changes.
+    /// "This device" is told: where it cannot be kept, nothing changes.
     async fn change_record(
         &self,
         change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
     ) -> Result<(), ActError> {
-        self.changing_record(change, false, None).await
+        self.changing_record(change, false).await
     }
 
     /// Changes the thin Client's own file by `change`, telling "This device"
-    /// and every window's Outlook whether or not it could be kept, as what
-    /// the change
-    /// records has been done already: where it could not, it is held, and
+    /// whether or not it could be kept, as what the change records has been
+    /// done already: where it could not, it is held, and
     /// kept by the next change, which writes the file whole.
     async fn change_record_shown(
         &self,
         change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
     ) -> Result<(), ActError> {
-        self.changing_record(change, true, None).await
-    }
-
-    /// [`Self::change_record_shown`] for a window's turn the phone has yet to
-    /// keep, as `unkept` says, which is shown as `change` is kept.
-    async fn keep_turn(
-        &self,
-        unkept: remotes::Unkept,
-        change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
-    ) -> Result<(), ActError> {
-        self.changing_record(change, true, Some(unkept)).await
+        self.changing_record(change, true).await
     }
 
     async fn changing_record(
         &self,
         change: impl FnOnce(&mut DeviceRecord) + Send + 'static,
         shown_unkept: bool,
-        turn: Option<remotes::Unkept>,
     ) -> Result<(), ActError> {
         let mut held = self.record.lock().await;
         let mut changed = held.clone();
@@ -2301,14 +2322,12 @@ impl Inner {
             .await
             .map_err(|error| ActError::failed(anyhow::Error::from(error)))
             .and_then(|kept| kept.map_err(ActError::failed));
-        drop(turn);
         if kept.is_ok() || shown_unkept {
             self.device.send_replace(ThisDevice::of(
                 &changed,
                 self.records.directory(),
                 self.redeemer.protocol(),
             ));
-            self.remotes.show(&changed.turned, &changed.workspaces);
             self.agents.send_if_modified(|agents| {
                 let moved = *agents != changed.agents;
                 if moved {
@@ -2323,23 +2342,23 @@ impl Inner {
 }
 
 /// A Pairing that ended while no window lived: the Remote, by its key's
-/// fingerprint and its name, how it ended, and whether the phone's own
-/// Outlook stood there; whether a window has said it, and the window and
-/// notice the first to stand said it in, until a window whose scene kept its
-/// Outlook there says it in its place.
+/// fingerprint and its name, how it ended, and whether the next window's
+/// Landing would have stood there; whether a window has said it, and the
+/// window and notice the first to stand said it in, until a window whose scene
+/// kept its Landing there says it in its place.
 struct EndedUnclaimed {
     fingerprint: String,
     name: String,
     ending: remotes::Ending,
-    phone_stood_there: bool,
+    next_stood_there: bool,
     told: bool,
     said: Option<(Weak<window::Window>, u64)>,
 }
 
-/// Where the Outlooks stood as a Pairing ended: the phone's own, and each
-/// window's that lives.
+/// Where the Landings stood as a Pairing ended: whether the next window's
+/// would have, and each window's that lives.
 struct StoodThere {
-    phone: bool,
+    next: bool,
     windows: Vec<(Arc<window::Window>, bool)>,
 }
 
@@ -2362,7 +2381,7 @@ pub trait ListingListener: Send + Sync {
     fn changed(&self, listing: Listing);
 }
 
-/// Hears where the Outlook stands, at once and on every change.
+/// Hears where a window's Landing stands, at once and on every change.
 #[uniffi::export(with_foreign)]
 pub trait OutlookListener: Send + Sync {
     fn changed(&self, outlook: Outlook);
@@ -3074,65 +3093,135 @@ mod tests {
         core.inner.remotes.refresh();
     }
 
-    #[test]
-    fn a_turn_shows_only_once_it_is_kept_whatever_else_shows_the_windows_again() {
-        let directory = tempfile::tempdir().unwrap();
-        let hw = TestPhoneHardware::new();
-        let core = opened(directory.path(), &hw);
-        hold(&core, &["desk", "lab"]);
-        let at = |remote: &str| Outlook::Remote {
-            name: remote.to_owned(),
-            begins_in: BeginsIn::remote(remote, None),
-        };
-        let window = core.inner.remotes.window();
-        let mut shown = window.outlook();
-        assert_eq!(*shown.borrow_and_update(), at("desk"));
+    /// Where a Landing stands, as its Remote and Workspace are named.
+    fn stands(core: &ThinClient, landing: &landing::WindowLanding) -> Option<String> {
+        let stands = core.inner.landings.standing(landing)?;
+        Some(match stands.workspace {
+            Some(workspace) => format!("{} · {}", stands.remote, workspace.name),
+            None => stands.remote,
+        })
+    }
 
-        // The turn is held as it is about to be kept.
-        let keeping = act(core.inner.record.lock());
-        let (_, unkept) = core.inner.remotes.turn(&window, "lab", None);
-        let inner = core.inner.clone();
-        let kept = core.runtime().spawn(async move {
-            inner
-                .keep_turn(unkept, |record| record.turn("lab", None))
-                .await
-        });
-        // A Remote's ways have just been asked, say.
-        core.inner.remotes.refresh();
-        assert_eq!(*shown.borrow(), at("desk"), "ended now, it would be lost");
-        assert_eq!(
-            core.inner.remotes.standing(&window).map(|(name, _)| name),
-            Some("lab".to_owned()),
-            "though a Session begun now begins where it was turned"
-        );
-
-        drop(keeping);
-        act(shown.wait_for(|shown| *shown == at("lab"))).expect("shown as it is kept");
-        // Ended as soon as it shows.
-        assert_eq!(
-            core.inner.records.read().unwrap().turned,
-            ["lab"],
-            "what shows is kept"
-        );
-        act(kept).unwrap().expect("kept");
+    fn workspace(name: &str) -> landing::LandingPlace {
+        landing::LandingPlace {
+            id: shaman_protocol::WorkspaceId(name.to_owned()),
+            path: name.into(),
+            name: name.to_owned(),
+        }
     }
 
     #[test]
-    fn a_turn_yet_to_be_kept_leaves_a_window_showing_no_remote_that_is_gone() {
+    fn a_landing_begins_where_one_was_last_chosen_and_is_moved_by_no_other_windows_choice() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        let landings = &core.inner.landings;
+        let first = landings.window();
+        assert_eq!(*first.outlook().borrow(), Outlook::Nowhere);
+
+        // The only Remote there is, and then no other for being paired.
+        hold(&core, &["desk"]);
+        landings.stand_at_the_only_remote();
+        assert_eq!(stands(&core, &first).as_deref(), Some("desk"));
+        hold(&core, &["desk", "lab"]);
+        landings.stand_at_the_only_remote();
+        assert_eq!(stands(&core, &first).as_deref(), Some("desk"));
+
+        landings.choose_workspace(&first, "lab-key", workspace("notes"));
+        landings.choose_workspace(&first, "desk-key", workspace("shaman"));
+        landings.choose_remote(&first, "lab-key", None);
+        assert_eq!(
+            stands(&core, &first).as_deref(),
+            Some("lab"),
+            "finding a workspace there"
+        );
+        let second = landings.window();
+        assert_eq!(stands(&core, &second).as_deref(), Some("lab · notes"));
+        landings.choose_workspace(&second, "desk-key", workspace("dotfiles"));
+        assert_eq!(stands(&core, &first).as_deref(), Some("lab"));
+        assert_eq!(
+            landings
+                .window()
+                .outlook()
+                .borrow()
+                .begins_in()
+                .unwrap()
+                .said,
+            "New sessions begin in desk · dotfiles"
+        );
+    }
+
+    #[test]
+    fn with_several_remotes_and_none_chosen_a_landing_stands_at_none() {
         let directory = tempfile::tempdir().unwrap();
         let hw = TestPhoneHardware::new();
         let core = opened(directory.path(), &hw);
         hold(&core, &["desk", "lab"]);
-        let window = core.inner.remotes.window();
-        let (_, _unkept) = core.inner.remotes.turn(&window, "lab", None);
-        hold(&core, &["lab"]);
+        let landings = &core.inner.landings;
+        let window = landings.window();
+        assert_eq!(stands(&core, &window), None);
         assert_eq!(
-            *window.outlook().borrow(),
-            Outlook::Remote {
-                name: "lab".to_owned(),
-                begins_in: BeginsIn::remote("lab", None),
-            }
+            window.outlook().borrow().begins_in().unwrap().said,
+            "New sessions begin where you choose"
         );
+        landings.choose_remote(&landings.window(), "lab-key", None);
+        assert_eq!(stands(&core, &window), None, "another window's choice");
+    }
+
+    #[test]
+    fn a_remote_left_sends_the_landings_there_to_the_one_chosen_before_it_or_to_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        hold(&core, &["desk", "lab", "attic", "shed"]);
+        let landings = &core.inner.landings;
+        let [there, elsewhere] = [landings.window(), landings.window()];
+        landings.choose_workspace(&elsewhere, "lab-key", workspace("notes"));
+        landings.choose_workspace(&there, "desk-key", workspace("shaman"));
+        assert_eq!(
+            stands(&core, &elsewhere).as_deref(),
+            Some("lab · notes"),
+            "its own"
+        );
+
+        hold(&core, &["lab", "attic", "shed"]);
+        landings.leave("desk-key");
+        assert_eq!(stands(&core, &there).as_deref(), Some("lab · notes"));
+        hold(&core, &["attic", "shed"]);
+        landings.leave("lab-key");
+        assert_eq!(stands(&core, &there), None, "none was chosen before it");
+        hold(&core, &["shed"]);
+        landings.leave("attic-key");
+        assert_eq!(
+            stands(&core, &there).as_deref(),
+            Some("shed"),
+            "the only one left"
+        );
+    }
+
+    #[test]
+    fn an_answer_asked_for_moves_nothing_once_another_is_or_the_reader_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        hold(&core, &["desk", "lab"]);
+        let landings = &core.inner.landings;
+        let window = landings.window();
+
+        let asked = window.ask("lab-key");
+        assert_eq!(window.asking().as_deref(), Some("lab-key"));
+        assert!(window.asked(asked), "still wanted");
+        assert_eq!(window.asking(), None);
+
+        let asked = window.ask("lab-key");
+        window.ask("desk-key");
+        assert!(!window.asked(asked), "another was asked since");
+        let asked = window.ask("lab-key");
+        landings.choose_workspace(&window, "desk-key", workspace("shaman"));
+        assert!(!window.asked(asked), "another was chosen since");
+        let asked = window.ask("lab-key");
+        window.stop_asking();
+        assert!(!window.asked(asked), "the reader left");
     }
 
     #[test]
@@ -3162,7 +3251,7 @@ mod tests {
         assert_eq!(
             core.clone().window(None).draft(landing()),
             Draft::default(),
-            "the Landing's, written where the Outlook stood at a Remote not held"
+            "the Landing's, written where it stood at a Remote not held"
         );
         drop(core);
 

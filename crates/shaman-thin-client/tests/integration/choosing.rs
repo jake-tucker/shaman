@@ -120,17 +120,12 @@ fn names(picker: &WorkspacePicker) -> Vec<(Option<String>, Vec<String>)> {
         .collect()
 }
 
-/// Turns the Outlook toward the Workspace `name`, as choosing its row of the
+/// Stands the Landing in the Workspace `name`, as choosing its row of the
 /// picker does, and waits on the Landing standing there.
 async fn choose(phone: &Phone, remote: Option<&str>, name: &str) -> Landing {
-    let picker = phone
-        .workspaces_until("", |picker| row(picker, remote, name).is_some())
+    phone
+        .choose_workspace(remote.unwrap_or_default(), name)
         .await;
-    let chosen = row(&picker, remote, name)
-        .expect("offered")
-        .workspace
-        .clone();
-    phone.window.choose_workspace(chosen).await.expect("chosen");
     phone
         .landing_until(|landing| {
             landing
@@ -142,7 +137,7 @@ async fn choose(phone: &Phone, remote: Option<&str>, name: &str) -> Landing {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_picker_lists_every_remotes_workspaces_and_choosing_one_turns_the_outlook_alone() {
+async fn the_picker_lists_every_remotes_workspaces_and_choosing_one_moves_the_landing_alone() {
     let desk = ServingServer::start_offering_a_model("thin-choose-desk").await;
     let lab = ServingServer::start("thin-choose-lab").await;
     let phone = Phone::new();
@@ -180,7 +175,7 @@ async fn the_picker_lists_every_remotes_workspaces_and_choosing_one_turns_the_ou
             .iter()
             .flat_map(|section| &section.rows)
             .all(|row| !row.chosen),
-        "the Outlook, at the Remote paired last, stands in no Workspace yet"
+        "the Landing stands in no Workspace yet"
     );
 
     // The listing is narrowed to the lab, and stays so.
@@ -201,17 +196,20 @@ async fn the_picker_lists_every_remotes_workspaces_and_choosing_one_turns_the_ou
         .expect("offered")
         .scope
         .clone();
-    phone
-        .window
-        .narrow_listing(lab_whole)
-        .await
-        .expect("narrowed");
+    phone.window.narrow_listing(lab_whole);
     phone.listing_until(|listing| listing.title == "lab").await;
+
+    phone.choose_remote("lab").await.expect("chosen");
     let landing = phone.landing_until(|landing| landing.agent.is_some()).await;
     assert_eq!(landing.agent.as_deref(), Some("Agent unavailable"));
 
     let landing = choose(&phone, Some("desk"), "shaman").await;
-    assert_eq!(landing.place, "desk · shaman");
+    assert_eq!(landing.place, "shaman");
+    assert_eq!(
+        landing.remotes.map(|remotes| remotes.words).as_deref(),
+        Some("On desk"),
+        "which names the Origin beside it"
+    );
     assert_eq!(landing.elsewhere.as_deref(), Some("Begin somewhere else"));
     // Where its Server names an Agent, the selector says it, in the Agent
     // line's place.
@@ -648,8 +646,7 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
         ]
     );
 
-    // Another new-session screen starts on the Server's own, the choice not
-    // kept: no Session was begun with it.
+    // Another new-session screen starts on what was chosen.
     let (sender, mut heard) = tokio::sync::watch::channel(None);
     let another = phone
         .window
@@ -664,21 +661,17 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
         .expect("heard")
         .clone()
         .expect("a Landing");
-    assert_eq!(tiles(&landing), [(own.0.clone(), own.1.clone(), true)]);
+    assert!(
+        tiles(&landing).contains(&(chosen.0.clone(), chosen.1.clone(), true)),
+        "{:?}",
+        tiles(&landing)
+    );
     drop(another);
 
     // Begun with it, the Session runs on it, in a Worktree prepared for it.
-    let landing = phone
+    phone
         .landing_until(|landing| landing.models.is_some())
         .await;
-    let thorough = landing.models.expect("a selector").sheet.providers[0].models[1]
-        .id
-        .clone();
-    phone.window.choose_model(thorough).expect("chosen");
-    phone
-        .window
-        .choose_model_option("effort".to_owned(), "high".to_owned())
-        .expect("set");
     let reading = phone.begin_in_new_worktree("Tidy the build");
     reading
         .frame_until(|frame| frame.bar.as_ref().is_some_and(|bar| bar.since.is_some()))
@@ -706,8 +699,8 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
         assert_eq!(
             tiles(&landing),
             [
-                (own.0.clone(), own.1.clone(), true),
-                (chosen.0.clone(), chosen.1.clone(), false),
+                (own.0.clone(), own.1.clone(), false),
+                (chosen.0.clone(), chosen.1.clone(), true),
             ]
         );
     } else {
@@ -761,14 +754,15 @@ async fn an_agent_is_kept_among_the_tiles_only_once_a_session_is_begun_with_it()
         .await;
 
     // Its Workspace's directory gone, the beginning is refused: nothing
-    // began, so what it was to run on is not kept, and the Landing stands
-    // on the Server's own alone.
+    // began, so what it was to run on is not kept: another chosen, it stands
+    // among the tiles no more.
     std::fs::remove_dir_all(&working).expect("take the Workspace's directory away");
     let reading = phone.begin("Tidy the build");
     reading
         .conversation_until(|items| refused(items).is_some())
         .await;
     phone.acts_until(false).await;
+    choose_model(&phone, "Scripted").await;
     let landing = phone
         .landing_until(|landing| landing.models.is_some())
         .await;
@@ -800,7 +794,7 @@ async fn an_agent_is_kept_among_the_tiles_only_once_a_session_is_begun_with_it()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn turning_to_another_remote_and_back_starts_on_the_servers_own_again() {
+async fn the_agent_chosen_on_one_remote_stands_on_another_and_back() {
     let desk = ServingServer::start_offering_a_model("thin-choose-turn-desk").await;
     let lab = ServingServer::start_offering_a_model("thin-choose-turn-lab").await;
     let phone = Phone::new();
@@ -825,19 +819,17 @@ async fn turning_to_another_remote_and_back_starts_on_the_servers_own_again() {
         .await;
     assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
 
-    // Turned to the lab, nothing is chosen there; and turned back, what was
-    // chosen on the desk is chosen no more.
+    // It is the Landing's, wherever that moves.
     choose(&phone, Some("lab"), "assistant").await;
     let landing = phone
         .landing_until(|landing| landing.models.is_some())
         .await;
-    let own = [("Scripted".to_owned(), "none · default".to_owned(), true)];
-    assert_eq!(tiles(&landing), own);
+    assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
     choose(&phone, Some("desk"), "shaman").await;
     let landing = phone
         .landing_until(|landing| landing.models.is_some())
         .await;
-    assert_eq!(tiles(&landing), own);
+    assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
 
     desk.shutdown().await;
     lab.shutdown().await;
@@ -1176,7 +1168,9 @@ async fn a_mode_chosen_before_the_limit_fell_is_left_out_as_the_beginning_is_tri
     );
     assert_eq!(linked_worktrees(&main), 1);
 
-    // Kept as it ran, so nothing of the mode is there once it is allowed.
+    // Kept as it ran, so nothing of the mode is there once it is allowed and
+    // what was chosen with it is no longer.
+    choose_model(&phone, "Scripted").await;
     phone
         .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == "Thorough"))
         .await;
@@ -1259,6 +1253,7 @@ async fn an_agent_chosen_for_a_beginning_its_server_does_not_allow_is_not_kept()
     assert!(words.starts_with("Could not create session: "), "{words}");
     assert!(!try_again, "asking again would change nothing");
     let own = [("Scripted".to_owned(), "none · default".to_owned(), true)];
+    choose_model(&phone, "Scripted").await;
     let landing = phone.landing_until(|_| true).await;
     assert_eq!(tiles(&landing), own);
 
@@ -1290,6 +1285,7 @@ async fn a_worktree_no_longer_allowed_for_the_agent_chosen_is_refused_in_the_wor
 
     // Nothing was begun with it, so it is none of those kept.
     desk.hold(&PeerCapability::ALL).await;
+    choose_model(&phone, "Scripted").await;
     let landing = phone
         .landing_until(|landing| landing.models.is_some())
         .await;

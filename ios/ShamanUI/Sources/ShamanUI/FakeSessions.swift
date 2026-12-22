@@ -144,7 +144,7 @@
       }
       let everywhere = ScopeSection(
         header: nil,
-        choices: [choice(.everywhere, .everywhere, nil, FakeScope.everywhere.title(originNamed: originNamed))])
+        choices: [choice(.everywhere, .allWorkspaces, nil, FakeScope.everywhere.title(originNamed: originNamed))])
       return [everywhere]
         + remotes.map { remote in
           let whole = originNamed ? [choice(.remote(remote), .remote, nil, "All of \(remote)")] : []

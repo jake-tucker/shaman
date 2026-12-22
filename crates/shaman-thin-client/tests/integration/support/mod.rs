@@ -37,13 +37,14 @@ use shaman::{
 use shaman_client::SessionCommandTimings;
 use shaman_pairing::{Keepalive, PairingProtocol, RedeemerTimings};
 use shaman_thin_client::{
-    ActivityDetail, ActsListener, ConversationChange, ConversationItem, ConversationListener,
-    CoreTimings, DetailListener, DeviceListener, DeviceLogin, DeviceLoginListener, FrameListener,
-    Landing, LandingListener, Listing, ListingListener, Notice, NoticeListener, OpenSession,
-    Outlook, OutlookListener, PhoneBlobStore, PhoneCreatedKey, PhoneEnclaveBridge,
-    PhoneEnclaveError, PhoneEnclaveKey, PhoneKeyAlgorithm, PhoneStoreError, Servers,
-    ServersListener, SessionFrame, SubagentTree, Subscription, ThinClient, ThinClientWindow,
-    ThisDevice, TreeListener, TurnWork, WorkListener, WorkspacePicker, WorkspacesListener,
+    ActError, ActivityDetail, ActsListener, ConversationChange, ConversationItem,
+    ConversationListener, CoreTimings, DetailListener, DeviceListener, DeviceLogin,
+    DeviceLoginListener, FrameListener, Landing, LandingListener, Listing, ListingListener, Notice,
+    NoticeListener, OpenSession, Outlook, OutlookListener, PhoneBlobStore, PhoneCreatedKey,
+    PhoneEnclaveBridge, PhoneEnclaveError, PhoneEnclaveKey, PhoneKeyAlgorithm, PhoneStoreError,
+    Servers, ServersListener, SessionFrame, SubagentTree, Subscription, ThinClient,
+    ThinClientWindow, ThisDevice, TreeListener, TurnWork, WorkListener, WorkspacePicker,
+    WorkspacesListener,
 };
 use tokio::{
     net::TcpListener,
@@ -1454,7 +1455,7 @@ impl Phone {
     }
 
     /// A window of the app handed back `kept`, what its scene kept of its
-    /// Outlook, as a window is after a cold start.
+    /// Landing, as a window is after a cold start.
     pub fn window_kept(&self, kept: &str) -> Window {
         Window {
             window: self.core.clone().window(Some(kept.to_owned())),
@@ -1636,18 +1637,22 @@ impl Window {
         heard_at_once(&mut heard).await
     }
 
-    /// Where the Outlook stands once it stands where `shown` looks for.
+    /// Where the Landing stands once it stands where `shown` looks for.
     pub async fn outlook_until(&self, shown: impl Fn(&Outlook) -> bool) -> Outlook {
         let (sender, mut heard) = watch::channel(None);
         let _subscription = self.window.watch_outlook(Arc::new(Heard(sender)));
-        let heard = timeout(
+        let found = timeout(
             PROGRESS_DEADLINE,
             heard.wait_for(|outlook| outlook.as_ref().is_some_and(&shown)),
         )
-        .await;
-        match heard {
-            Ok(Ok(outlook)) => outlook.clone().expect("heard"),
-            _ => panic!("the Outlook never stood where it was looked for"),
+        .await
+        .map(|found| found.map(|outlook| outlook.clone()));
+        match found {
+            Ok(Ok(outlook)) => outlook.expect("heard"),
+            _ => panic!(
+                "the Landing never stood where it was looked for: {:?}",
+                *heard.borrow()
+            ),
         }
     }
 
@@ -1686,6 +1691,16 @@ impl Window {
             Ok(Ok(landing)) => landing.clone().expect("heard"),
             _ => panic!("the Landing never showed what was looked for"),
         }
+    }
+
+    /// The Landing followed for as long as the subscription is held, with what
+    /// it shows now and on every change.
+    pub fn hear_landing(&self) -> (Arc<Subscription>, watch::Receiver<Option<Landing>>) {
+        let (sender, heard) = watch::channel(None);
+        let subscription = self
+            .window
+            .watch_landing("screen".to_owned(), Arc::new(Heard(sender)));
+        (subscription, heard)
     }
 
     /// What the Workspace Picker shows once it shows what `shown` looks for,
@@ -1739,7 +1754,35 @@ impl Window {
         .and_then(|found| found.ok().and_then(|picker| picker.clone()))
     }
 
-    /// Begins a Session with the Prompt `text` where the Outlook stands, as
+    /// Chooses the Remote called `remote` on the Landing, as its control
+    /// offers it.
+    pub async fn choose_remote(&self, remote: &str) -> Result<(), ActError> {
+        let offered = |landing: &Landing| {
+            landing
+                .remotes
+                .iter()
+                .flat_map(|offered| &offered.remotes)
+                .find(|offered| offered.name == remote)
+                .map(|offered| offered.remote.clone())
+        };
+        let landing = self
+            .landing_until(|landing| offered(landing).is_some())
+            .await;
+        let chosen = offered(&landing).expect("offered");
+        self.window.choose_remote(chosen).await
+    }
+
+    /// Chooses the Workspace `name` of the Remote called `remote` in the
+    /// Workspace Picker.
+    pub async fn choose_workspace(&self, remote: &str, name: &str) {
+        let picker = self
+            .workspaces_until("", |picker| workspace_row(picker, remote, name).is_some())
+            .await;
+        let chosen = workspace_row(&picker, remote, name).expect("offered");
+        self.window.choose_workspace(chosen).await.expect("chosen");
+    }
+
+    /// Begins a Session with the Prompt `text` where the Landing stands, as
     /// the Landing's send does, and reads it as its screen turns into it.
     pub fn begin(&self, text: &str) -> Reading {
         let session = self
@@ -1749,7 +1792,7 @@ impl Window {
         Self::reading(session)
     }
 
-    /// Begins a Session with the Prompt `text` where the Outlook stands, in
+    /// Begins a Session with the Prompt `text` where the Landing stands, in
     /// a new Worktree, as the Landing's send does with that chosen.
     pub fn begin_in_new_worktree(&self, text: &str) -> Reading {
         let session = self
@@ -2526,4 +2569,21 @@ impl Broker {
         );
         result["structuredContent"].clone()
     }
+}
+
+/// The reference of the picker's row for the Workspace `name` on `remote`,
+/// whose section is headed by its name beside another Remote's.
+pub fn workspace_row(picker: &WorkspacePicker, remote: &str, name: &str) -> Option<String> {
+    picker
+        .sections
+        .iter()
+        .filter(|section| {
+            section
+                .header
+                .as_deref()
+                .is_none_or(|header| header == remote)
+        })
+        .flat_map(|section| &section.rows)
+        .find(|row| row.name == name)
+        .map(|row| row.workspace.clone())
 }

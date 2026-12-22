@@ -13,6 +13,7 @@ use shaman_identity::{FORMAT_V1, Fingerprint};
 use shaman_protocol::AgentSelection;
 
 use crate::{
+    landing::RememberedLandings,
     pq_identity::{
         PHONE_IDENTITY_FILE, PHONE_LINGERING_AUTHORITY_WARNING, PhoneIdentityRecord,
         PhoneKeyAlgorithm, UNKNOWN_PHONE_IDENTITY_MESSAGE,
@@ -195,15 +196,10 @@ pub(crate) struct DeviceRecord {
     /// Whether the phone is yet to be told it must pair again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pair_again: bool,
-    /// The Remotes, by name, in the order they were last turned toward by any
-    /// window, the latest first: a new window's Outlook stands at the first
-    /// still held.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub turned: Vec<String>,
-    /// The Workspace last turned toward on each Remote by any window, by the
-    /// Remote's name: where a Session begun there in a new window begins.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub workspaces: BTreeMap<String, RememberedWorkspace>,
+    /// Where a Landing was last stood by choice, in any window, and the Agent
+    /// last chosen on one: where a new window's begins.
+    #[serde(default)]
+    pub landing: RememberedLandings,
     /// The Agents Sessions were most recently begun with from the Landing on
     /// each Remote, by the Remote's name, the latest first: the combinations
     /// its model selector stands as tiles.
@@ -216,62 +212,28 @@ pub(crate) struct DeviceRecord {
     pub visual_display: VisualDisplay,
 }
 
-/// A Workspace of a Remote, as the Outlook remembers it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct RememberedWorkspace {
-    /// Its path on the Remote, as the Remote spells it.
-    pub path: PathBuf,
-    /// Its name, as the Remote names it.
-    pub name: String,
-}
-
 impl DeviceRecord {
     /// The record of a phone called `name`, and nothing else.
     pub fn named(name: String) -> Self {
         Self {
             name,
             pair_again: false,
-            turned: Vec::new(),
-            workspaces: BTreeMap::new(),
+            landing: RememberedLandings::default(),
             agents: BTreeMap::new(),
             visual_display: VisualDisplay::default(),
         }
     }
 
-    /// Turns the Outlook toward the Remote `remote`, first among those
-    /// turned toward, and toward its Workspace `workspace` where one is
-    /// given, which is remembered for it; given none, the one remembered
-    /// stays.
-    pub fn turn(&mut self, remote: &str, workspace: Option<RememberedWorkspace>) {
-        self.turned.retain(|held| held != remote);
-        self.turned.insert(0, remote.to_owned());
-        if let Some(workspace) = workspace {
-            self.workspaces.insert(remote.to_owned(), workspace);
-        }
-    }
-}
-
-impl DeviceRecord {
-    /// Remembers whatever was remembered of the Remote `from` of the Remote
-    /// `to`, which is what it is called now.
+    /// Keeps the Agents begun with on the Remote `from` for the Remote `to`,
+    /// which is what it is called now.
     pub fn rename(&mut self, from: &str, to: &str) {
-        for turned in &mut self.turned {
-            if turned == from {
-                to.clone_into(turned);
-            }
-        }
-        if let Some(workspace) = self.workspaces.remove(from) {
-            self.workspaces.insert(to.to_owned(), workspace);
-        }
         if let Some(agents) = self.agents.remove(from) {
             self.agents.insert(to.to_owned(), agents);
         }
     }
 
-    /// Forgets whatever was remembered of the Remote `remote`.
+    /// Forgets the Agents begun with on the Remote `remote`.
     pub fn forget(&mut self, remote: &str) {
-        self.turned.retain(|turned| turned != remote);
-        self.workspaces.remove(remote);
         self.agents.remove(remote);
     }
 
@@ -358,13 +320,6 @@ impl Records {
 mod tests {
     use super::*;
 
-    fn remembered(name: &str) -> RememberedWorkspace {
-        RememberedWorkspace {
-            path: PathBuf::from(name),
-            name: name.to_owned(),
-        }
-    }
-
     #[test]
     fn a_replacement_a_write_left_behind_is_removed_as_the_records_open() {
         let directory = tempfile::tempdir().unwrap();
@@ -382,24 +337,6 @@ mod tests {
             .collect::<Vec<_>>();
         held.sort();
         assert_eq!(held, [RECORD_FILE]);
-    }
-
-    #[test]
-    fn a_workspace_turned_toward_replaces_the_one_remembered_and_none_keeps_it() {
-        let mut record = DeviceRecord::default();
-        record.turn("desk", Some(remembered("dotfiles")));
-        record.turn("lab", None);
-        record.turn("desk", Some(remembered("shaman")));
-        assert_eq!(record.turned, ["desk", "lab"]);
-        assert_eq!(record.workspaces.get("desk"), Some(&remembered("shaman")));
-
-        record.turn("desk", None);
-        assert_eq!(
-            record.workspaces.get("desk"),
-            Some(&remembered("shaman")),
-            "turning toward the Remote alone keeps its Workspace"
-        );
-        assert_eq!(record.workspaces.get("lab"), None);
     }
 
     fn agent(model: &str) -> AgentSelection {
@@ -433,23 +370,6 @@ mod tests {
         record.forget("study");
         assert!(!record.agents.contains_key("study"));
         assert_eq!(record.agents["lab"], [agent("haiku")]);
-    }
-
-    #[test]
-    fn what_was_remembered_of_a_remote_goes_with_its_name_and_is_forgotten_with_it() {
-        let mut record = DeviceRecord::default();
-        record.turn("lab", Some(remembered("notes")));
-        record.turn("desk", Some(remembered("shaman")));
-
-        record.rename("desk", "study");
-        assert_eq!(record.turned, ["study", "lab"], "in its place");
-        assert_eq!(record.workspaces.get("study"), Some(&remembered("shaman")));
-        assert_eq!(record.workspaces.get("desk"), None);
-
-        record.forget("study");
-        assert_eq!(record.turned, ["lab"]);
-        assert_eq!(record.workspaces.get("study"), None);
-        assert_eq!(record.workspaces.get("lab"), Some(&remembered("notes")));
     }
 
     #[test]

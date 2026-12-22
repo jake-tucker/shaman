@@ -613,11 +613,13 @@
       return Landing(
         title: "New session",
         place: ((named ? [remote] : []) + [workspace].compactMap { $0 }).joined(separator: " · "),
+        remotes: nil,
         workspace: workspace.map {
           LandingWorkspace(
-            id: FakeWorkspace.reference(remote, $0), glyph: listed?.glyph, name: $0, origin: remote,
+            id: FakeWorkspace.reference(remote, $0), glyph: listed?.glyph, name: $0,
             description: listed?.description)
         },
+        finding: nil,
         asks: workspace == nil ? "Choose a workspace\(named ? " on \(remote)" : "") to begin in." : nil,
         elsewhere: "Begin somewhere else",
         worktree: workspace == nil ? nil : listed?.worktree,

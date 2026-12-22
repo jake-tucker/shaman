@@ -15,7 +15,6 @@ use shaman_protocol::{
 };
 
 use super::*;
-use crate::device::RememberedWorkspace;
 
 const DAY: u64 = 24 * 60 * 60 * 1_000;
 
@@ -115,7 +114,7 @@ fn every_remotes_sessions_merge_into_one_list_most_recently_begun_first() {
     assert_eq!(listing.active[0].place, "desk · shaman");
     assert_eq!(listing.active[1].place, "lab · shaman");
     assert_eq!(listing.empty, None);
-    assert_eq!(listing.title, "Everywhere");
+    assert_eq!(listing.title, "All workspaces");
 }
 
 #[test]
@@ -1021,13 +1020,13 @@ fn desk_and_lab() -> [Answered; 2] {
 }
 
 #[test]
-fn the_menu_offers_everywhere_then_each_remote_with_all_of_it_and_its_workspaces() {
+fn the_menu_offers_all_workspaces_then_each_remote_with_all_of_it_and_its_workspaces() {
     let listing = read(&desk_and_lab());
-    assert_eq!(listing.title, "Everywhere");
+    assert_eq!(listing.title, "All workspaces");
     assert_eq!(
         menu(&listing),
         [
-            (None, vec!["[Everywhere]".to_owned()]),
+            (None, vec!["[All workspaces]".to_owned()]),
             (
                 Some("desk"),
                 vec![
@@ -1043,7 +1042,10 @@ fn the_menu_offers_everywhere_then_each_remote_with_all_of_it_and_its_workspaces
             ),
         ]
     );
-    assert_eq!(choice(&listing, "Everywhere").kind, ScopeKind::Everywhere);
+    assert_eq!(
+        choice(&listing, "All workspaces").kind,
+        ScopeKind::AllWorkspaces
+    );
     assert_eq!(choice(&listing, "All of desk").kind, ScopeKind::Remote);
     assert_eq!(choice(&listing, "homelab").kind, ScopeKind::Workspace);
     assert_eq!(listing.search_prompt, "Search by title");
@@ -1114,7 +1116,7 @@ fn narrowing_to_a_remote_lists_its_sessions_alone_and_is_titled_by_it() {
         listing.active[0].place, "desk · dotfiles",
         "a row names its Origin whatever the scope"
     );
-    assert_eq!(menu(&listing)[0].1, ["Everywhere"]);
+    assert_eq!(menu(&listing)[0].1, ["All workspaces"]);
     assert_eq!(menu(&listing)[1].1[0], "[All of desk]");
 }
 
@@ -1147,7 +1149,7 @@ fn narrowing_to_a_workspace_lists_its_sessions_alone_and_is_titled_by_where_it_i
 }
 
 #[test]
-fn a_scope_of_a_remote_not_held_or_the_only_one_held_is_everywhere() {
+fn a_scope_of_a_remote_not_held_or_the_only_one_held_is_all_workspaces() {
     let remotes = desk_and_lab();
     for scope in [
         Scope::Remote {
@@ -1159,7 +1161,7 @@ fn a_scope_of_a_remote_not_held_or_the_only_one_held_is_everywhere() {
         },
     ] {
         let listing = narrowed(&remotes, &scoped(scope));
-        assert_eq!(listing.title, "Everywhere");
+        assert_eq!(listing.title, "All workspaces");
         assert_eq!(listing.active.len(), 3);
     }
     let [desk, _] = desk_and_lab();
@@ -1174,9 +1176,9 @@ fn a_scope_of_a_remote_not_held_or_the_only_one_held_is_everywhere() {
 }
 
 #[test]
-fn a_scope_crosses_as_a_plain_string_and_one_that_names_nothing_is_everywhere() {
+fn a_scope_crosses_as_a_plain_string_and_one_that_names_nothing_is_all_workspaces() {
     for scope in [
-        Scope::Everywhere,
+        Scope::AllWorkspaces,
         Scope::Remote {
             fingerprint: "desk-key".to_owned(),
         },
@@ -1194,7 +1196,7 @@ fn a_scope_crosses_as_a_plain_string_and_one_that_names_nothing_is_everywhere() 
         "workspace/desk-key",
         "workspace//x",
     ] {
-        assert_eq!(Scope::of(nothing), Scope::Everywhere, "{nothing}");
+        assert_eq!(Scope::of(nothing), Scope::AllWorkspaces, "{nothing}");
     }
 }
 
@@ -1322,7 +1324,7 @@ fn only_a_remote_in_scope_yet_to_answer_is_said_to_be_reached() {
 }
 
 #[test]
-fn narrowing_says_what_the_outlook_turns_toward_and_everywhere_turns_nothing() {
+fn a_windows_view_is_narrowed_and_searched_as_it_is_told() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (listings, _directory) = listings(&runtime);
     let view = listings.view();
@@ -1331,38 +1333,114 @@ fn narrowing_says_what_the_outlook_turns_toward_and_everywhere_turns_nothing() {
     }
     let listing = view.listing().borrow().clone();
 
-    assert_eq!(
-        view.narrow(&choice(&listing, "dotfiles").scope),
-        Some(Turn {
-            remote: "desk".to_owned(),
-            workspace: Some(RememberedWorkspace {
-                path: root().join("work").join("dotfiles"),
-                name: "dotfiles".to_owned(),
-            }),
-        })
-    );
-    assert_eq!(view.listing().borrow().title, "desk · dotfiles");
-    assert_eq!(
-        view.narrow(&choice(&listing, "All of lab").scope),
-        Some(Turn {
-            remote: "lab".to_owned(),
-            workspace: None,
-        })
-    );
-    assert_eq!(view.listing().borrow().title, "lab");
-    assert_eq!(view.narrow("everywhere"), None);
-    assert_eq!(view.listing().borrow().title, "Everywhere");
-    assert_eq!(
-        view.narrow("remote/gone-key"),
-        None,
-        "nothing to turn toward"
-    );
+    for (scope, title) in [
+        (
+            choice(&listing, "dotfiles").scope.as_str(),
+            "desk · dotfiles",
+        ),
+        (choice(&listing, "All of lab").scope.as_str(), "lab"),
+        (
+            choice(&listing, "All workspaces").scope.as_str(),
+            "All workspaces",
+        ),
+        ("remote/gone-key", "All workspaces"),
+    ] {
+        view.narrow(scope);
+        assert_eq!(view.listing().borrow().title, title);
+    }
 
     view.search("upgrade");
     let found = view.listing().borrow().found.clone().expect("found");
     assert_eq!(found.len(), 1);
     view.search("");
     assert_eq!(view.listing().borrow().found, None);
+}
+
+/// `answered` as a Remote held that has yet to answer.
+fn unanswered(answered: &Answered) -> Answered {
+    Answered {
+        sessions: None,
+        workspaces: None,
+        ..answered.clone()
+    }
+}
+
+/// Has the Remote `name` the listings hold answer as `answered` says.
+fn answer(listings: &Listings, answered: Answered) {
+    let generation = listings
+        .shared
+        .lock()
+        .remotes
+        .iter()
+        .find(|followed| followed.answered.name == answered.name)
+        .map(|followed| followed.generation)
+        .expect("held");
+    let name = answered.name.clone();
+    listings
+        .shared
+        .change(&name, generation, |held| *held = answered);
+}
+
+/// The Remotes a Landing standing at `standing` is offered, as its control
+/// reads and each with its tag, the one stood at marked.
+fn offered(listings: &Listings, standing: Option<&str>) -> Option<(String, Vec<String>)> {
+    let offered = listings.remotes_offered(standing, None)?;
+    let rows = offered
+        .remotes
+        .into_iter()
+        .map(|remote| {
+            let tag = remote.tag.map(|tag| format!(" ({tag})"));
+            let name = remote.name + tag.as_deref().unwrap_or_default();
+            if remote.chosen {
+                format!("[{name}]")
+            } else {
+                name
+            }
+        })
+        .collect();
+    Some((offered.words, rows))
+}
+
+#[test]
+fn a_landing_is_offered_the_remotes_only_where_there_is_one_to_choose() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (listings, _directory) = listings(&runtime);
+    let [desk, lab] = desk_and_lab();
+    listings.hold(desk);
+    assert_eq!(offered(&listings, Some("desk-key")), None, "one alone");
+    listings.answer("desk", |desk| desk.behind = Some(Behind::Server));
+    assert_eq!(offered(&listings, Some("desk-key")), None, "one alone");
+    listings.answer("desk", |desk| desk.behind = None);
+
+    listings.hold(lab);
+    listings.answer("lab", |lab| lab.unreached = Some(Unreached::NoWay));
+    assert_eq!(
+        offered(&listings, Some("desk-key")),
+        Some((
+            "On desk".to_owned(),
+            vec!["[desk]".to_owned(), "lab (Unreachable)".to_owned()]
+        )),
+        "one out of reach may still be begun on"
+    );
+    assert_eq!(
+        offered(&listings, None).expect("offered").0,
+        "Choose a server"
+    );
+
+    // One it cannot speak with is nothing to choose between, but it is said
+    // where the Landing stands on it.
+    listings.answer("lab", |lab| {
+        lab.unreached = None;
+        lab.behind = Some(Behind::Server);
+    });
+    assert_eq!(offered(&listings, Some("desk-key")), None);
+    assert_eq!(
+        offered(&listings, Some("lab-key")),
+        Some((
+            "On lab".to_owned(),
+            vec!["desk".to_owned(), "[lab (Update Shaman there)]".to_owned()]
+        ))
+    );
 }
 
 #[test]
@@ -1402,56 +1480,9 @@ fn a_workspace_no_longer_offered_widens_the_scope_to_its_remote() {
     let alone = narrowed(&[desk], &scoped(gone));
     assert_eq!(
         alone.title, "All workspaces",
-        "with one Remote it widens to everywhere, naming no Origin"
+        "with one Remote it widens to all its Workspaces, naming no Origin"
     );
     assert_eq!(menu(&alone)[0].1, ["[All workspaces]"]);
-}
-
-#[test]
-fn narrowing_to_a_workspace_no_longer_offered_turns_the_outlook_toward_its_remote_alone() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (listings, _directory) = listings(&runtime);
-    let view = listings.view();
-    for remote in desk_and_lab() {
-        listings.hold(remote);
-    }
-    let gone = Scope::Workspace {
-        fingerprint: "desk-key".to_owned(),
-        workspace: workspace_id("gone"),
-    };
-    assert_eq!(
-        view.narrow(&gone.reference()),
-        Some(Turn {
-            remote: "desk".to_owned(),
-            workspace: None,
-        })
-    );
-    assert_eq!(view.listing().borrow().title, "desk");
-}
-
-/// `answered` as a Remote held that has yet to answer.
-fn unanswered(answered: &Answered) -> Answered {
-    Answered {
-        sessions: None,
-        workspaces: None,
-        ..answered.clone()
-    }
-}
-
-/// Has the Remote `name` the listings hold answer as `answered` says.
-fn answer(listings: &Listings, answered: Answered) {
-    let generation = listings
-        .shared
-        .lock()
-        .remotes
-        .iter()
-        .find(|followed| followed.answered.name == answered.name)
-        .map(|followed| followed.generation)
-        .expect("held");
-    let name = answered.name.clone();
-    listings
-        .shared
-        .change(&name, generation, |held| *held = answered);
 }
 
 #[test]
@@ -1501,7 +1532,7 @@ fn a_workspace_narrowed_to_while_its_remote_has_yet_to_answer_is_not_held() {
 }
 
 #[test]
-fn a_scope_handed_back_that_is_gone_is_everywhere_and_turns_nothing() {
+fn a_scope_handed_back_that_is_gone_is_all_workspaces() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (listings, _directory) = listings(&runtime);
     let view = listings.view();
@@ -1512,11 +1543,11 @@ fn a_scope_handed_back_that_is_gone_is_everywhere_and_turns_nothing() {
     // A Remote not held is gone at once.
     for gone in ["remote/gone-key", "workspace/gone-key/shaman", "nowhere"] {
         view.restore(gone);
-        assert_eq!(view.listing().borrow().scope, "everywhere", "{gone}");
+        assert_eq!(view.listing().borrow().scope, "all-workspaces", "{gone}");
     }
 
     // A Workspace no longer offered is gone once its Remote answers, and
-    // the listing then stands everywhere, not at the whole of its Remote,
+    // the listing then ranges over all, not the whole of its Remote,
     // as a scope narrowed to while the core runs does.
     let gone = Scope::Workspace {
         fingerprint: "desk-key".to_owned(),
@@ -1526,14 +1557,14 @@ fn a_scope_handed_back_that_is_gone_is_everywhere_and_turns_nothing() {
     assert_eq!(view.listing().borrow().scope, gone.reference());
     answer(&listings, desk.clone());
     let fallen = view.listing().borrow().clone();
-    assert_eq!(fallen.scope, "everywhere");
-    assert_eq!(fallen.title, "Everywhere");
+    assert_eq!(fallen.scope, "all-workspaces");
+    assert_eq!(fallen.title, "All workspaces");
     assert_eq!(fallen.active.len(), 3);
 
     // Judged once: the Workspace offered again later finds the listing
-    // everywhere still.
+    // over all of them still.
     answer(&listings, with_workspaces(desk, &["shaman", "gone"]));
-    assert_eq!(view.listing().borrow().scope, "everywhere");
+    assert_eq!(view.listing().borrow().scope, "all-workspaces");
 }
 
 /// The Remote `name` reading Unreachable as `why` says, its last answer

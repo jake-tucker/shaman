@@ -764,8 +764,7 @@ mod tests {
             !cleaned.pair_again,
             "automatic cutover shows no migration notice"
         );
-        assert!(cleaned.turned.is_empty());
-        assert!(cleaned.workspaces.is_empty());
+        assert_eq!(cleaned.landing, Default::default());
         assert!(cleaned.agents.is_empty());
 
         // Subsequent run is a no-op.

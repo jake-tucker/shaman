@@ -83,7 +83,7 @@ pub struct OfferedWay {
 /// What came of confirming a pairing.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum PairingOutcome {
-    /// The Remote is paired under `name`, and the Outlook turned toward it.
+    /// The Remote is paired under `name`.
     Paired { name: String },
     /// Nothing was paired, in the Server's words where it said them, with
     /// what the phone offers next.
@@ -434,11 +434,9 @@ pub(crate) async fn prepare(inner: &Arc<Inner>, text: &str) -> PreparePairingOut
 
 /// Confirms the pairing `text` invites to, naming the Remote `remote_name`
 /// and this phone `device_name`: redeems it, replacing any Remote of the
-/// same Server, keeps the phone's name and turns the Outlook of `window`,
-/// which asked, toward the Remote. Nothing is kept where it fails.
+/// same Server, and keeps the phone's name. Nothing is kept where it fails.
 pub(crate) async fn confirm(
     inner: &Arc<Inner>,
-    window: &crate::window::Window,
     text: &str,
     remote_name: &str,
     device_name: &str,
@@ -516,7 +514,6 @@ pub(crate) async fn confirm(
             (Some(false), _) => (false, Some(false), None),
             _ => (false, None, None),
         };
-    let replaced = held_as(inner, &invite);
     let ways = invite.ways.clone();
     let remote = match keep_dialling(
         inner,
@@ -564,26 +561,15 @@ pub(crate) async fn confirm(
         }
     };
     let name = remote.name.clone();
-    let turned = name.clone();
-    // The Server is the one it was, so whatever each window remembered of it
-    // under its old name it remembers under its new; and the window that
-    // paired turns toward it.
-    if let Some(replaced) = &replaced {
-        inner.remotes.rename_turned(replaced, &name);
-    }
-    let (standing, unkept) = inner.remotes.turn(&window.outlook, &name, None);
+    // The first Remote held is where every Landing stands; no other moves one.
+    inner.landings.stand_at_the_only_remote();
+    let landings = inner.landings.clone();
     // The Pairing is made, so it is shown as made, kept or not: a record
     // that could not be written now is written whole by the next change.
     let shown = inner
-        .keep_turn(unkept, move |record| {
+        .change_record_shown(move |record| {
             record.name = device_name;
-            // Where the Workspace last turned toward on it is remembered
-            // under its old name, it is remembered under its new.
-            let remembered = replaced
-                .as_ref()
-                .and_then(|replaced| record.workspaces.remove(replaced));
-            record.turned.retain(|held| Some(held) != replaced.as_ref());
-            record.turn(&turned, standing.or(remembered));
+            record.landing = landings.remembered();
         })
         .await;
     if let Err(error) = shown {

@@ -300,7 +300,7 @@ fn outlook(name: &str, workspace: Option<&str>) -> Outlook {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn narrowing_turns_the_outlook_which_is_kept_and_the_scope_is_not() {
+async fn narrowing_moves_no_landing_and_no_scope_is_kept() {
     let desk = ServingServer::start("thin-list-narrow-desk").await;
     let lab = ServingServer::start("thin-list-narrow-lab").await;
     let phone = Phone::new();
@@ -322,21 +322,17 @@ async fn narrowing_turns_the_outlook_which_is_kept_and_the_scope_is_not() {
                 && choice(listing, WORKING).is_some()
         })
         .await;
-    assert_eq!(listing.title, "Everywhere");
-    assert_eq!(phone.outlook().await, outlook("lab", None), "paired last");
+    assert_eq!(listing.title, "All workspaces");
+    phone.choose_workspace("lab", WORKING).await;
+    let stands = outlook("lab", Some(WORKING));
+    assert_eq!(phone.outlook().await, stands);
 
-    // A Workspace chosen narrows the listing and turns the Outlook there.
     let dotfiles = choice(&listing, "dotfiles").expect("offered");
-    phone
-        .window
-        .narrow_listing(dotfiles.scope)
-        .await
-        .expect("narrowed");
+    phone.window.narrow_listing(dotfiles.scope);
     let narrowed = phone
         .listing_until(|listing| listing.title == "desk · dotfiles")
         .await;
     assert_eq!(titles(&narrowed), ["Tidy zsh"]);
-    assert_eq!(phone.outlook().await, outlook("desk", Some("dotfiles")));
 
     // A search answers within it.
     phone.window.search_listing("ZSH".to_owned());
@@ -348,58 +344,39 @@ async fn narrowing_turns_the_outlook_which_is_kept_and_the_scope_is_not() {
     );
     phone.window.search_listing(String::new());
 
-    // Another Workspace of the same Remote takes the place of the one
-    // remembered for it.
     let shaman = choice(&listing, "shaman").expect("offered");
-    phone
-        .window
-        .narrow_listing(shaman.scope)
-        .await
-        .expect("narrowed");
+    phone.window.narrow_listing(shaman.scope);
     let narrowed = phone
         .listing_until(|listing| listing.title == "desk · shaman" && listing.found.is_none())
         .await;
     assert_eq!(titles(&narrowed), ["Map the workspace"]);
-    assert_eq!(phone.outlook().await, outlook("desk", Some("shaman")));
 
-    // A Remote chosen turns the Outlook toward it, its Workspace as it was.
+    // A Remote chosen lists the whole of it.
     let lab_whole = choice(&listing, "All of lab").expect("offered");
-    phone
-        .window
-        .narrow_listing(lab_whole.scope)
-        .await
-        .expect("narrowed");
+    phone.window.narrow_listing(lab_whole.scope);
     let narrowed = phone
         .listing_until(|listing| listing.title == "lab" && listing.found.is_none())
         .await;
     assert_eq!(titles(&narrowed), ["Upgrade the lab"]);
-    assert_eq!(phone.outlook().await, outlook("lab", None));
 
-    // Everywhere turns nothing.
-    let everywhere = choice(&listing, "Everywhere").expect("offered");
+    let all = choice(&listing, "All workspaces").expect("offered");
+    phone.window.narrow_listing(all.scope);
     phone
-        .window
-        .narrow_listing(everywhere.scope)
-        .await
-        .expect("widened");
-    phone
-        .listing_until(|listing| listing.title == "Everywhere" && listing.active.len() == 3)
+        .listing_until(|listing| listing.title == "All workspaces" && listing.active.len() == 3)
         .await;
-    assert_eq!(phone.outlook().await, outlook("lab", None));
 
-    // The Outlook and each Remote's Workspace are kept; the scope is not.
+    // The scope is not kept, and nothing narrowed to moved the Landing.
     phone
         .window
-        .narrow_listing(choice(&listing, "All of desk").expect("offered").scope)
-        .await
-        .expect("narrowed");
+        .narrow_listing(choice(&listing, "All of desk").expect("offered").scope);
     phone.listing_until(|listing| listing.title == "desk").await;
+    assert_eq!(phone.outlook().await, stands);
     let phone = phone.relaunched();
-    assert_eq!(phone.outlook().await, outlook("desk", Some("shaman")));
+    assert_eq!(phone.outlook().await, stands);
     let listing = phone
         .listing_until(|listing| listing.active.len() == 3)
         .await;
-    assert_eq!(listing.title, "Everywhere");
+    assert_eq!(listing.title, "All workspaces");
 
     phone.shutdown();
     desk.shutdown().await;
@@ -407,7 +384,7 @@ async fn narrowing_turns_the_outlook_which_is_kept_and_the_scope_is_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_turns_nothing() {
+async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_moves_no_landing() {
     let desk = ServingServer::start("thin-list-restore-desk").await;
     let lab = ServingServer::start("thin-list-restore-lab").await;
     let phone = Phone::new();
@@ -423,26 +400,17 @@ async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_tu
     let listing = phone
         .listing_until(|listing| choice(listing, "dotfiles").is_some())
         .await;
-    assert_eq!(listing.scope, "everywhere", "the listing begins everywhere");
+    assert_eq!(listing.scope, "all-workspaces", "as the listing begins");
 
     // What the listing says it is narrowed to is what Swift keeps.
     let dotfiles = choice(&listing, "dotfiles").expect("offered");
-    phone
-        .window
-        .narrow_listing(dotfiles.scope.clone())
-        .await
-        .expect("narrowed");
+    phone.window.narrow_listing(dotfiles.scope.clone());
     let kept = phone
         .listing_until(|listing| listing.title == "desk · dotfiles")
         .await
         .scope;
     assert_eq!(kept, dotfiles.scope);
-    phone
-        .window
-        .narrow_listing(choice(&listing, "All of lab").expect("offered").scope)
-        .await
-        .expect("narrowed");
-    assert_eq!(phone.outlook().await, outlook("lab", None));
+    phone.choose_workspace("lab", WORKING).await;
 
     // Handed back at once, before desk has answered the phone launched
     // again, the scope stands as it was kept until desk says what it offers.
@@ -461,8 +429,8 @@ async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_tu
     );
     assert_eq!(
         phone.outlook().await,
-        outlook("lab", None),
-        "restoring a scope turns nothing"
+        outlook("lab", Some(WORKING)),
+        "restoring a scope moves nothing"
     );
 
     // A Remote's whole is handed back as it was kept.
@@ -478,7 +446,7 @@ async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_tu
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_scope_handed_back_that_is_gone_narrows_the_listing_to_everywhere() {
+async fn a_scope_handed_back_that_is_gone_lists_all_workspaces() {
     let desk = ServingServer::start("thin-list-restore-gone-desk").await;
     let lab = ServingServer::start("thin-list-restore-gone-lab").await;
     let phone = Phone::new();
@@ -499,16 +467,16 @@ async fn a_scope_handed_back_that_is_gone_narrows_the_listing_to_everywhere() {
     phone
         .window
         .restore_listing("remote/a-server-never-paired".to_owned());
-    let everywhere = phone.listing_until(|_| true).await;
-    assert_eq!(everywhere.scope, "everywhere");
-    assert_eq!(everywhere.title, "Everywhere");
+    let all = phone.listing_until(|_| true).await;
+    assert_eq!(all.scope, "all-workspaces");
+    assert_eq!(all.title, "All workspaces");
     phone
         .window
         .restore_listing("workspace/a-server-never-paired/1".to_owned());
-    assert_eq!(phone.listing_until(|_| true).await.scope, "everywhere");
+    assert_eq!(phone.listing_until(|_| true).await.scope, "all-workspaces");
 
     // A Workspace its Remote no longer offers is gone once the Remote has
-    // said what it offers, and then the listing stands everywhere, not at
+    // said what it offers, and then the listing is of every Workspace, not of
     // the whole of that Remote.
     let elsewhere = shaman.replace(
         shaman.rsplit('/').next().expect("a Workspace named"),
@@ -516,21 +484,21 @@ async fn a_scope_handed_back_that_is_gone_narrows_the_listing_to_everywhere() {
     );
     phone.window.restore_listing(elsewhere);
     let fallen = phone
-        .listing_until(|listing| listing.scope == "everywhere" && listing.active.len() == 2)
+        .listing_until(|listing| listing.scope == "all-workspaces" && listing.active.len() == 2)
         .await;
-    assert_eq!(fallen.title, "Everywhere");
+    assert_eq!(fallen.title, "All workspaces");
     assert!(
         phone
             .listing_until(|listing| listing.active.len() == 2)
             .await
             .scope
-            == "everywhere",
-        "it stays everywhere"
+            == "all-workspaces",
+        "it stays so"
     );
 
-    // Anything that is no scope at all is Everywhere too.
+    // Anything that is no scope at all lists every Workspace too.
     phone.window.restore_listing("not a scope".to_owned());
-    assert_eq!(phone.listing_until(|_| true).await.scope, "everywhere");
+    assert_eq!(phone.listing_until(|_| true).await.scope, "all-workspaces");
 
     phone.shutdown();
     desk.shutdown().await;
@@ -545,14 +513,7 @@ async fn a_remote_paired_again_under_a_new_name_keeps_the_workspace_remembered_f
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     desk.begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
-    let listing = phone
-        .listing_until(|listing| choice(listing, "shaman").is_some())
-        .await;
-    phone
-        .window
-        .narrow_listing(choice(&listing, "shaman").expect("offered").scope)
-        .await
-        .expect("narrowed");
+    phone.choose_workspace("desk", "shaman").await;
     assert_eq!(phone.outlook().await, outlook("desk", Some("shaman")));
 
     pair(&phone, &desk, "studio").await;

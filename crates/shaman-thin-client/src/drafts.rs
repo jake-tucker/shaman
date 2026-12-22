@@ -622,6 +622,19 @@ impl Drafts {
         self.changed();
     }
 
+    /// The draft of the composer `key` names, which names no Remote, is written
+    /// for the one whose key's fingerprint is `remote` now, and goes with that
+    /// one: the Landing moved there with what was written on it.
+    pub fn written_for(&self, key: &str, remote: String) {
+        self.of(key).send_if_modified(|held| {
+            if held.remote.is_some() {
+                held.remote = Some(remote);
+            }
+            false
+        });
+        self.changed();
+    }
+
     /// Gives `text`, which a send took from the composer `key` names, back
     /// to it, ahead of anything written there since, and tells Swift.
     pub fn give_back(&self, key: &str, text: &str) {

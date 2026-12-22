@@ -613,10 +613,7 @@ async fn a_beginning_its_server_does_not_allow_stands_refused_with_nothing_to_tr
     server
         .begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
-    let listing = phone
-        .listing_until(|listing| listing.active.len() == 1)
-        .await;
-    phone.open(&listing.active[0].session);
+    phone.choose_workspace("desk", "shaman").await;
     phone
         .landing_until(|landing| landing.can_send && landing.workspace.is_some())
         .await;

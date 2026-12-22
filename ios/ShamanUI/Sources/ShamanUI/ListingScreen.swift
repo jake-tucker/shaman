@@ -615,7 +615,7 @@ extension ScopeKind {
   /// The symbol a choice of the scope menu is drawn with.
   var symbol: String {
     switch self {
-    case .everywhere: "globe"
+    case .allWorkspaces: "square.stack.3d.up"
     case .remote: "server.rack"
     case .workspace: "folder"
     }

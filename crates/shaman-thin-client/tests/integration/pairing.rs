@@ -144,7 +144,7 @@ fn the_scanner_says_what_it_looks_for_and_why_it_cannot_scan() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pairing_names_both_sides_turns_the_outlook_and_survives_a_relaunch() {
+async fn pairing_names_both_sides_stands_the_landing_there_and_survives_a_relaunch() {
     let server = ServingServer::start("thin-pair").await;
     let invite = server
         .invite(vec![Way::Direct(server.serving_address())])
@@ -742,9 +742,9 @@ async fn a_way_that_does_not_answer_reads_as_not_answering() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_way_answering_late_leaves_the_outlook_at_the_remote_paired_since() {
-    let first = ServingServer::start("thin-outlook-first").await;
-    let second = ServingServer::start("thin-outlook-second").await;
+async fn a_slow_way_answering_late_leaves_the_landing_at_the_remote_chosen_since() {
+    let first = ServingServer::start("thin-landing-first").await;
+    let second = ServingServer::start("thin-landing-second").await;
     // Asking the way that holds its connection takes this phone a second.
     let mut timings = support::timings();
     timings.redeemer.handshake_timeout = Duration::from_secs(1);
@@ -763,8 +763,8 @@ async fn a_slow_way_answering_late_leaves_the_outlook_at_the_remote_paired_since
             .await,
         PairingOutcome::Paired { .. }
     ));
-    // Start a slow Check connectivity on `first` before pairing `second`; when
-    // the slow way settles, the Outlook stays on `second`.
+    // Start a slow Check connectivity on `first` before choosing `second`;
+    // when the slow way settles, the Landing stays on `second`.
     let first_key = phone.servers().await.remotes[0].remote.clone();
     let check_core = phone.core.clone();
     let check_first = tokio::spawn(async move { check_core.check_connectivity(first_key).await });
@@ -779,7 +779,9 @@ async fn a_slow_way_answering_late_leaves_the_outlook_at_the_remote_paired_since
         PairingOutcome::Paired { .. }
     ));
 
-    // The first Remote's slow way is heard from after the second is paired.
+    phone.choose_remote("second").await.expect("chosen");
+
+    // The first Remote's slow way is heard from after the second is chosen.
     check_first
         .await
         .expect("check task completed")
@@ -797,7 +799,7 @@ async fn a_slow_way_answering_late_leaves_the_outlook_at_the_remote_paired_since
             name: "second".to_owned(),
             begins_in: BeginsIn::remote("second", None),
         },
-        "the Outlook stays where it was last turned"
+        "the Landing stays where it was last chosen"
     );
     let phone = phone.relaunched();
     assert!(matches!(phone.outlook().await, Outlook::Remote { name, .. } if name == "second"));
@@ -1000,7 +1002,7 @@ async fn a_pairing_under_way_is_not_shown_and_one_whose_commit_fails_leaves_what
             phone.outlook().await,
             Outlook::Remote { name, .. } if name == DESK
         ),
-        "the Outlook stays"
+        "the Landing stays"
     );
 
     let failed = pairing.await.unwrap();

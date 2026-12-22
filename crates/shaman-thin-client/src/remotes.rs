@@ -1,21 +1,16 @@
 //! The Remotes this phone is paired with, as the sheet of Servers, Relays and
-//! This device lists them, and where the Outlook stands among them.
+//! This device lists them.
 //!
-//! The Remotes' records are the redeemer's, in `remotes.json`; the order they
-//! were last turned toward is the thin Client's own, in its file. Each
-//! Remote's ways are asked, each alone, whether they answer when the core
+//! The Remotes' records are the redeemer's, in `remotes.json`. Each Remote's
+//! ways are asked, each alone, whether they answer when the core
 //! opens and when the Remote is paired, and one that did not is asked again
 //! for as long as the sheet is up.
-//!
-//! Each window has an Outlook of its own, a [`WindowOutlook`]: it begins as
-//! the phone was last turned, by any window, and goes its own way from there,
-//! while the phone keeps the latest turn of any window in its file.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -36,7 +31,7 @@ use shaman_protocol::{
 use tokio::sync::watch;
 
 use crate::{
-    device::RememberedWorkspace,
+    landing::Landings,
     network_sharing::NetworkSharingInfo,
     relays::{self, LoginOffer, RelayRow, Relays, Standing},
 };
@@ -254,153 +249,6 @@ impl From<WayStanding> for WayState {
     }
 }
 
-/// Where the Outlook stands: always at a Remote, the one last turned toward,
-/// and nowhere while the phone holds none, when the app offers pairing alone.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum Outlook {
-    Nowhere,
-    Remote {
-        /// The name this phone knows the Remote by.
-        name: String,
-        /// Where a Session begun now would begin, or that none may there.
-        begins_in: BeginsIn,
-    },
-}
-
-/// Where a Session begun now would begin, as the bottom bar says it: what
-/// leads, over where, which is kept to one line however long, and the two as
-/// one sentence, as it is spoken.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct BeginsIn {
-    pub lead: String,
-    pub place: String,
-    pub said: String,
-    /// Whether any Remote held lets this phone begin a Session, so the
-    /// new-session screen is worth opening: where the Outlook's does not, it
-    /// says why, and offers the others' Workspaces.
-    pub can_begin: bool,
-}
-
-impl BeginsIn {
-    /// New Sessions beginning in the Remote `remote`, in its Workspace
-    /// `workspace` where one is remembered for it.
-    pub fn remote(remote: &str, workspace: Option<&str>) -> Self {
-        let lead = "New sessions begin in";
-        let place = match workspace {
-            Some(workspace) => format!("{remote} · {workspace}"),
-            None => remote.to_owned(),
-        };
-        Self {
-            lead: lead.to_owned(),
-            said: format!("{lead} {place}"),
-            place,
-            can_begin: true,
-        }
-    }
-
-    /// No Session beginning on the Remote `remote`, which `tag` says why of,
-    /// as its Grant last said, though one may elsewhere where `can_begin`.
-    fn nowhere_on(remote: &str, tag: Option<&str>, can_begin: bool) -> Self {
-        let lead = "No new sessions on";
-        let place = std::iter::once(remote)
-            .chain(tag)
-            .collect::<Vec<_>>()
-            .join(" · ");
-        Self {
-            lead: lead.to_owned(),
-            said: format!("{lead} {place}"),
-            place,
-            can_begin,
-        }
-    }
-}
-
-/// Where the Outlook has been turned: the Remotes in the order last turned
-/// toward, and the Workspace last turned toward on each.
-#[derive(Clone, Default)]
-struct Turned {
-    order: Vec<String>,
-    workspaces: BTreeMap<String, RememberedWorkspace>,
-}
-
-impl Turned {
-    /// The Remote `remote` first among those turned toward, and `workspace`
-    /// remembered for it where one is given.
-    fn turn(&mut self, remote: &str, workspace: Option<RememberedWorkspace>) {
-        self.order.retain(|held| held != remote);
-        self.order.insert(0, remote.to_owned());
-        if let Some(workspace) = workspace {
-            self.workspaces.insert(remote.to_owned(), workspace);
-        }
-    }
-
-    /// What was remembered of the Remote `from` remembered of `to`.
-    fn rename(&mut self, from: &str, to: &str) {
-        for turned in &mut self.order {
-            if turned == from {
-                to.clone_into(turned);
-            }
-        }
-        if let Some(workspace) = self.workspaces.remove(from) {
-            self.workspaces.insert(to.to_owned(), workspace);
-        }
-    }
-
-    fn forget(&mut self, remote: &str) {
-        self.order.retain(|turned| turned != remote);
-        self.workspaces.remove(remote);
-    }
-}
-
-/// Where one window's Outlook stands, while the window lives.
-pub(crate) struct WindowOutlook {
-    /// Where this window has been turned, begun as the phone was.
-    turned: Mutex<Turned>,
-    /// How many of its turns the phone has yet to keep; see [`Unkept`].
-    unkept: AtomicUsize,
-    shown: watch::Sender<Outlook>,
-}
-
-/// A window's turn the phone has yet to keep. While one stands, whatever else
-/// shows the windows again leaves this one showing where it stood, so that
-/// what shows is there the next run; let go of as the turn is kept.
-pub(crate) struct Unkept(Arc<WindowOutlook>);
-
-impl Unkept {
-    fn of(window: &Arc<WindowOutlook>) -> Self {
-        window.unkept.fetch_add(1, Ordering::SeqCst);
-        Self(window.clone())
-    }
-}
-
-impl Drop for Unkept {
-    fn drop(&mut self) {
-        self.0.unkept.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-impl WindowOutlook {
-    /// Where this window's Outlook stands, now and on every change.
-    pub fn outlook(&self) -> watch::Receiver<Outlook> {
-        self.shown.subscribe()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Turned> {
-        self.turned
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-}
-
-/// What the scene keeps of where a window's Outlook stands: its Remote by
-/// the fingerprint of its key, which outlasts a rename, and the Workspace it
-/// stands in there, where it stands in one.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct KeptOutlook {
-    remote: String,
-    workspace: Option<RememberedWorkspace>,
-}
-
 /// How each way of one Remote stood when last asked.
 type Standings = Vec<(Way, WayStanding)>;
 
@@ -471,24 +319,16 @@ pub(crate) struct Remotes {
     in_flight: InFlightChecks,
     /// Passive LAN discovery state rendered in `Servers`.
     discovery: Arc<Mutex<BrowsingDiscoveryState>>,
-    /// The Remotes, by name, in the order last turned toward by any window,
-    /// as last shown: where a new window's Outlook begins, and where one
-    /// stands that no Remote it was turned toward is held for.
-    turned: Arc<Mutex<Turned>>,
-    /// Every window's Outlook, shown again whenever the Remotes are.
-    windows: Arc<Mutex<Vec<Weak<WindowOutlook>>>>,
+    /// Every window's Landing, shown again whenever the Remotes are.
+    landings: Landings,
+    /// Held as they are shown, so nothing lands over a later showing.
+    showing: Arc<Mutex<()>>,
 }
 
 impl Remotes {
-    /// The Remotes `redeemer` holds, a new window's Outlook standing at the
-    /// first of `turned` it holds, in the Workspace `workspaces` remembers for
-    /// it.
-    pub fn new(
-        redeemer: Redeemer,
-        relays: Relays,
-        turned: &[String],
-        workspaces: &BTreeMap<String, RememberedWorkspace>,
-    ) -> Self {
+    /// The Remotes `redeemer` holds, which each of `landings` stands at one
+    /// of.
+    pub fn new(redeemer: Redeemer, relays: Relays, landings: Landings) -> Self {
         let initial_discovery = BrowsingDiscoveryState::Idle;
         let remotes = Self {
             redeemer,
@@ -503,10 +343,10 @@ impl Remotes {
             askings: Arc::default(),
             in_flight: Arc::default(),
             discovery: Arc::new(Mutex::new(initial_discovery)),
-            turned: Arc::default(),
-            windows: Arc::default(),
+            landings,
+            showing: Arc::default(),
         };
-        remotes.show(turned, workspaces);
+        remotes.refresh();
         remotes
     }
 
@@ -526,42 +366,6 @@ impl Remotes {
         self.servers.subscribe()
     }
 
-    /// The Outlook of a window made now, standing where the phone was last
-    /// turned by any window, and turned by that window alone from then on.
-    pub fn window(&self) -> Arc<WindowOutlook> {
-        let phone = self.lock_turned();
-        let window = Arc::new(WindowOutlook {
-            turned: Mutex::new(phone.clone()),
-            unkept: AtomicUsize::new(0),
-            shown: watch::Sender::new(Outlook::Nowhere),
-        });
-        Self::show_window(&self.held(), &phone, &window);
-        let mut windows = self.lock_windows();
-        windows.retain(|window| window.strong_count() > 0);
-        windows.push(Arc::downgrade(&window));
-        window
-    }
-
-    fn lock_turned(&self) -> std::sync::MutexGuard<'_, Turned> {
-        self.turned
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    fn lock_windows(&self) -> std::sync::MutexGuard<'_, Vec<Weak<WindowOutlook>>> {
-        self.windows
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// Every window's Outlook that lives.
-    fn windows(&self) -> Vec<Arc<WindowOutlook>> {
-        self.lock_windows()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
-    }
-
     /// The names of the Remotes held, in the order paired.
     pub fn names(&self) -> Vec<String> {
         self.held()
@@ -573,261 +377,18 @@ impl Remotes {
     /// The Remotes held, in the order paired: those whose Pairing is made,
     /// and not one a pairing under way has yet to see committed.
     pub fn held(&self) -> Vec<StoredRemote> {
-        self.redeemer
-            .records()
-            .into_iter()
-            .filter(|stored| !stored.uncommitted)
-            .collect()
+        held(&self.redeemer)
     }
 
-    /// Shows the Remotes as they are held now, the phone's order turned
-    /// toward as `turned` says, in the Workspaces `workspaces` remembers;
-    /// whatever shows them again shows them by these until they are shown by
-    /// others. Each window's Outlook is shown again, by its own turns first.
-    pub fn show(&self, turned: &[String], workspaces: &BTreeMap<String, RememberedWorkspace>) {
-        let mut shown = self.lock_turned();
-        turned.clone_into(&mut shown.order);
-        workspaces.clone_into(&mut shown.workspaces);
-        self.render(&shown);
-    }
-
-    /// Shows the Remotes as they are held now, and each window's Outlook by
-    /// the orders last shown.
+    /// Shows the Remotes as they are held now, and where each window's Landing
+    /// stands among them.
     pub fn refresh(&self) {
-        let shown = self.lock_turned();
-        self.render(&shown);
-    }
-
-    /// Where `window`'s Outlook stands: the Remote, by name, and the
-    /// Workspace remembered for it, where one is; none while the phone holds
-    /// no Remote.
-    pub fn standing(
-        &self,
-        window: &WindowOutlook,
-    ) -> Option<(String, Option<RememberedWorkspace>)> {
-        let phone = self.lock_turned();
-        Self::stands(&self.held(), &window.lock(), &phone)
-    }
-
-    /// Where the phone was last turned, by any window, among the Remotes held:
-    /// where a new window's Outlook would stand.
-    pub fn phone_outlook(&self) -> Outlook {
-        let phone = self.lock_turned();
+        let _showing = self
+            .showing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.landings.show();
         let held = self.held();
-        Self::outlook_of(&held, Self::stands(&held, &phone, &phone))
-    }
-
-    /// The Outlook standing at `standing` among the Remotes `held`, or
-    /// nowhere.
-    fn outlook_of(
-        held: &[StoredRemote],
-        standing: Option<(String, Option<RememberedWorkspace>)>,
-    ) -> Outlook {
-        let begins = |stored: &StoredRemote| RemoteAccess::of(&stored.remote).operates();
-        standing.map_or(Outlook::Nowhere, |(name, workspace)| {
-            let withholding = held
-                .iter()
-                .find(|stored| stored.remote.name == name && !begins(stored));
-            Outlook::Remote {
-                begins_in: match withholding {
-                    Some(stored) => BeginsIn::nowhere_on(
-                        &name,
-                        RemoteAccess::of(&stored.remote).tag().as_deref(),
-                        held.iter().any(begins),
-                    ),
-                    None => BeginsIn::remote(
-                        &name,
-                        workspace.as_ref().map(|workspace| workspace.name.as_str()),
-                    ),
-                },
-                name,
-            }
-        })
-    }
-
-    /// Where a window's Outlook stands among the Remotes `held`: at the first
-    /// of its own turns held, or else of the phone's, or else at the first
-    /// Remote paired; in the Workspace it remembers there, which is its own,
-    /// begun as the phone's when the window was made.
-    fn stands(
-        held: &[StoredRemote],
-        own: &Turned,
-        phone: &Turned,
-    ) -> Option<(String, Option<RememberedWorkspace>)> {
-        let name = own
-            .order
-            .iter()
-            .chain(&phone.order)
-            .find(|name| held.iter().any(|stored| &stored.remote.name == *name))
-            .or_else(|| held.first().map(|stored| &stored.remote.name))?;
-        Some((name.clone(), own.workspaces.get(name).cloned()))
-    }
-
-    /// Turns `window`'s Outlook toward the Remote `remote`, and toward its
-    /// Workspace `workspace` where one is given, which this window remembers
-    /// for it; given none, the one it remembers stays. Answers the Workspace
-    /// it now stands in there, which the phone is to keep as its latest
-    /// turn, and what says it has yet to: the turn is shown once that is let
-    /// go of, as it is kept, so what shows is kept.
-    pub fn turn(
-        &self,
-        window: &Arc<WindowOutlook>,
-        remote: &str,
-        workspace: Option<RememberedWorkspace>,
-    ) -> (Option<RememberedWorkspace>, Unkept) {
-        let mut own = window.lock();
-        let unkept = Unkept::of(window);
-        own.turn(remote, workspace);
-        (own.workspaces.get(remote).cloned(), unkept)
-    }
-
-    /// What the scene keeps of where `window`'s Outlook stands now, the
-    /// Remote by its key and the Workspace by its path and name, as a plain
-    /// string Swift hands back unread after a cold start; none while the
-    /// phone holds no Remote.
-    pub fn kept(&self, window: &WindowOutlook) -> Option<String> {
-        let held = self.held();
-        let (name, workspace) = {
-            let phone = self.lock_turned();
-            Self::stands(&held, &window.lock(), &phone)?
-        };
-        let remote = held
-            .into_iter()
-            .find(|stored| stored.remote.name == name)?
-            .remote
-            .fingerprint;
-        serde_json::to_string(&KeptOutlook { remote, workspace }).ok()
-    }
-
-    /// Turns `window`'s Outlook back to where `kept`, what the scene kept of
-    /// it, says it stood: toward its Remote, in its Workspace or in none,
-    /// keeping nothing as the phone's latest turn. One whose Remote is no
-    /// longer held, or that this build cannot read, turns nothing, so the
-    /// window stands where a new one begins, at the Remote the phone was
-    /// most recently turned toward that is still held. Answers the
-    /// fingerprint of the Remote's key `kept` names, held or not, where it
-    /// can be read.
-    pub fn restore(&self, window: &WindowOutlook, kept: &str) -> Option<String> {
-        let kept = serde_json::from_str::<KeptOutlook>(kept).ok()?;
-        let Some(stored) = self
-            .held()
-            .into_iter()
-            .find(|stored| stored.remote.fingerprint == kept.remote)
-        else {
-            return Some(kept.remote);
-        };
-        {
-            let name = stored.remote.name;
-            let mut own = window.lock();
-            own.turn(&name, None);
-            match kept.workspace {
-                Some(workspace) => own.workspaces.insert(name, workspace),
-                None => own.workspaces.remove(&name),
-            };
-        }
-        self.refresh();
-        Some(kept.remote)
-    }
-
-    /// Turns `window`'s Outlook toward the Remote of the Session `listed`
-    /// speaks of. Its Workspace becomes the one remembered for that Remote,
-    /// or, only where none is, the Session's own. Answers the Remote and what
-    /// [`Self::turn`] does.
-    pub fn turn_toward(
-        &self,
-        window: &Arc<WindowOutlook>,
-        listed: &crate::listing::Listed,
-    ) -> (String, Option<RememberedWorkspace>, Unkept) {
-        let remembered = window.lock().workspaces.contains_key(&listed.remote);
-        let workspace = listed
-            .workspace
-            .as_ref()
-            .filter(|_| !remembered)
-            .map(|(path, name)| RememberedWorkspace {
-                path: path.clone(),
-                name: name.clone(),
-            });
-        let (standing, unkept) = self.turn(window, &listed.remote, workspace);
-        (listed.remote.clone(), standing, unkept)
-    }
-
-    /// Remembers whatever each window remembered of the Remote `from` of
-    /// the Remote `to`, which is what it is called now.
-    pub fn rename_turned(&self, from: &str, to: &str) {
-        for window in self.windows() {
-            window.lock().rename(from, to);
-        }
-    }
-
-    /// Has every window forget whatever it remembered of the Remote `name`,
-    /// whose Pairing has ended: a window whose Outlook stood there turns to
-    /// the Remote the phone was most recently turned toward that is still
-    /// held, which the phone's order, forgotten there already, stands at.
-    pub fn forget_turned(&self, name: &str) {
-        let phone = self.lock_turned();
-        let held = self.held();
-        let is_held = |turned: &&String| held.iter().any(|stored| stored.remote.name == **turned);
-        let latest = phone.order.iter().find(is_held).cloned();
-        for window in self.windows() {
-            let mut own = window.lock();
-            let stood = own
-                .order
-                .iter()
-                .find(|turned| *turned == name || is_held(turned))
-                .is_some_and(|turned| turned == name);
-            own.forget(name);
-            if stood && let Some(latest) = &latest {
-                own.order.retain(|turned| turned != latest);
-                own.order.insert(0, latest.clone());
-            }
-        }
-        self.render(&phone);
-    }
-
-    /// Shows `window`'s Outlook as the Remotes `held` and the phone's order
-    /// `phone` stand. A window that stands at no Remote of its own turns
-    /// comes to stand at one as a new window would, and stands there from
-    /// then on, whatever another window turns toward after. One turned where
-    /// the phone has yet to keep goes on showing where it stood, unless that
-    /// Remote is no longer held.
-    fn show_window(held: &[StoredRemote], phone: &Turned, window: &WindowOutlook) {
-        let standing = {
-            let mut own = window.lock();
-            let standing = Self::stands(held, &own, phone);
-            if let Some((name, _)) = &standing
-                && !own.order.contains(name)
-            {
-                let workspace = phone.workspaces.get(name).cloned();
-                own.order.insert(0, name.clone());
-                if let Some(workspace) = workspace {
-                    own.workspaces.entry(name.clone()).or_insert(workspace);
-                }
-            }
-            Self::stands(held, &own, phone)
-        };
-        let outlook = Self::outlook_of(held, standing);
-        window.shown.send_if_modified(|shown| {
-            let stands = matches!(
-                shown,
-                Outlook::Remote { name, .. } if held.iter().any(|stored| stored.remote.name == *name)
-            );
-            if stands && window.unkept.load(Ordering::SeqCst) > 0 {
-                return false;
-            }
-            let changed = *shown != outlook;
-            *shown = outlook;
-            changed
-        });
-    }
-
-    /// Shows the Remotes as they are held now, and each window's Outlook by
-    /// `turned`, the phone's: done holding the order shown, so no showing by
-    /// an older order lands after one by a newer.
-    fn render(&self, turned: &Turned) {
-        let held = self.held();
-        for window in self.windows() {
-            Self::show_window(&held, turned, &window);
-        }
         let standings = self
             .standings
             .lock()
@@ -1061,6 +622,16 @@ impl Remotes {
     }
 }
 
+/// The Remotes `redeemer` holds, in the order paired: those whose Pairing is
+/// made, and not one a pairing under way has yet to see committed.
+pub(crate) fn held(redeemer: &Redeemer) -> Vec<StoredRemote> {
+    redeemer
+        .records()
+        .into_iter()
+        .filter(|stored| !stored.uncommitted)
+        .collect()
+}
+
 /// What an act on a Remote this phone no longer holds fails as.
 pub(crate) fn gone() -> crate::ActError {
     crate::ActError::Gone {
@@ -1081,11 +652,13 @@ pub(crate) enum Ending {
 impl Ending {
     /// What is said of the Remote `name`'s Pairing ending so, where anything
     /// is: why, where it was not this phone's own doing or did not reach the
-    /// Remote, and where the Outlook turned, as `turned` says it, where it
-    /// stood there and another Remote stays.
-    pub fn words(self, name: &str, turned: Option<&str>) -> Option<String> {
+    /// Remote, and where new Sessions begin now, as `begins_in` says it, where
+    /// the Landing stood there and another Remote stays.
+    pub fn words(self, name: &str, begins_in: Option<&str>) -> Option<String> {
         let why = match self {
-            Self::Removed { acknowledged: true } => turned.map(|_| format!("{name} was removed")),
+            Self::Removed { acknowledged: true } => {
+                begins_in.map(|_| format!("{name} was removed"))
+            }
             Self::Removed {
                 acknowledged: false,
             } => Some(format!(
@@ -1095,8 +668,8 @@ impl Ending {
                 "{name} removed this phone; pair with it again to reach it"
             )),
         }?;
-        Some(match turned {
-            Some(turned) => format!("{why}. {turned}"),
+        Some(match begins_in {
+            Some(begins_in) => format!("{why}. {begins_in}"),
             None => why,
         })
     }

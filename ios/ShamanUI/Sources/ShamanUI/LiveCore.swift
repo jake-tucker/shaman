@@ -314,7 +314,7 @@ final class LiveWindow: WindowCore {
   }
 
   public func narrowListing(_ scope: String) async throws(ActError) {
-    try await acted { try await window.narrowListing(scope: scope) }
+    window.narrowListing(scope: scope)
   }
 
   public func restoreListing(_ scope: String) {

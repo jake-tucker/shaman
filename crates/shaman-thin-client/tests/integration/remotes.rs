@@ -40,11 +40,11 @@ fn workspace(holder: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
     path
 }
 
-/// The Remote the Outlook stands at, by name, and where a Session begun now
+/// The Remote the Landing stands at, by name, and where a Session begun now
 /// would begin.
 fn standing(outlook: &Outlook) -> Option<(&str, &str)> {
     match outlook {
-        Outlook::Nowhere => None,
+        Outlook::Nowhere | Outlook::Unchosen { .. } => None,
         Outlook::Remote {
             name, begins_in, ..
         } => Some((name.as_str(), begins_in.place.as_str())),
@@ -110,11 +110,7 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
     phone
         .window
         .set_draft(session.clone(), "half a thought".to_owned(), 0);
-    // Opening it turns the Outlook toward desk and its Workspace.
-    drop(phone.open(&session));
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some(("desk", "desk · shaman")))
-        .await;
+    phone.choose_workspace("desk", "shaman").await;
     let peers = desk.peers().await;
     let desk_key = reference(&phone, "desk").await;
     let lab_key = reference(&phone, "lab").await;
@@ -158,7 +154,7 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
     assert_eq!(
         standing(&outlook),
         Some(("study", "study · shaman")),
-        "the Outlook and its Workspace go with the name"
+        "where the Landing stands goes with the name"
     );
     let listing = phone
         .listing_until(|listing| places(listing).contains(&("Map the workspace", "study · shaman")))
@@ -447,18 +443,11 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
     phone
         .window
         .set_draft(on_lab.clone(), "another".to_owned(), 0);
-    // lab, then desk, were turned toward: desk is where the Outlook stands.
-    drop(phone.open(&on_lab));
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some(("lab", "lab · notes")))
-        .await;
-    drop(phone.open(&on_desk));
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some(("desk", "desk · shaman")))
-        .await;
+    // lab, then desk, were chosen: desk is where the Landing stands.
+    phone.choose_workspace("lab", "notes").await;
+    phone.choose_workspace("desk", "shaman").await;
     assert_eq!(desk.peers().await.len(), 1);
-    // The new-session screen's draft is written for desk, where the Outlook
-    // stands.
+    // The new-session screen's draft is written for desk, where it stands.
     let landing = phone.landing_until(|_| true).await.draft;
     phone
         .window
@@ -488,7 +477,7 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
     assert_eq!(
         standing(&outlook),
         Some(("lab", "lab · notes")),
-        "turned to the Remote turned toward before"
+        "at the Remote chosen before"
     );
     let notice = phone.notice_until(Option::is_some).await.expect("said");
     assert_eq!(
@@ -525,8 +514,8 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
     pair(&phone, &desk, "desk").await;
     assert_eq!(
         standing(&phone.outlook().await),
-        Some(("desk", "desk")),
-        "no Workspace remembered for it"
+        Some(("lab", "lab · notes")),
+        "pairing again is no choice of where to begin"
     );
     assert_eq!(phone.window.draft(on_desk).text, "");
 
@@ -572,7 +561,7 @@ async fn a_remote_that_does_not_answer_is_forgotten_all_the_same_saying_so() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_last_remote_removed_leaves_the_outlook_nowhere() {
+async fn the_last_remote_removed_leaves_the_landing_nowhere() {
     let desk = ServingServer::start("thin-remove-last").await;
     let phone = Phone::new();
     pair(&phone, &desk, "desk").await;
@@ -595,7 +584,7 @@ async fn the_last_remote_removed_leaves_the_outlook_nowhere() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pairing_its_server_ends_turns_the_outlook_to_the_remote_turned_toward_before() {
+async fn a_pairing_its_server_ends_sends_the_landing_to_the_remote_chosen_before() {
     let desk = ServingServer::start("thin-ended-desk").await;
     let lab = ServingServer::start("thin-ended-lab").await;
     let phone = Phone::new();
@@ -608,9 +597,7 @@ async fn a_pairing_its_server_ends_turns_the_outlook_to_the_remote_turned_toward
     phone
         .window
         .set_draft(on_desk.clone(), "half a thought".to_owned(), 0);
-    phone
-        .outlook_until(|outlook| standing(outlook) == Some(("desk", "desk")))
-        .await;
+    phone.choose_remote("desk").await.expect("chosen");
 
     desk.remove_peer(&phone.fingerprint()).await;
 

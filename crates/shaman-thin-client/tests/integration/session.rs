@@ -552,74 +552,50 @@ async fn a_working_session_reads_live_and_closing_it_cancels_nothing_on_the_serv
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn opening_a_session_turns_the_outlook_toward_its_origin_and_workspace_and_keeps_it() {
+async fn a_session_opened_elsewhere_is_read_from_its_own_origin_and_moves_no_landing() {
     let desk = ServingServer::start("thin-open-desk").await;
     let lab = ServingServer::start("thin-open-lab").await;
-    let phone = Phone::new();
-    pair(&phone, &desk, "desk").await;
-    pair(&phone, &lab, "lab").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     desk.begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
-    let Outlook::Remote {
-        name, begins_in, ..
-    } = phone.outlook().await
-    else {
-        panic!("turned toward a Remote");
-    };
-    assert_eq!(name, "lab", "the Remote last paired");
-    assert_eq!(begins_in.place, "lab");
-
+    lab.begin(&workspace(&holder, "tidy"), "Tidy the build")
+        .await;
+    let phone = Phone::new();
+    pair(&phone, &desk, "desk").await;
+    pair(&phone, &lab, "lab").await;
     let mapped = row(&phone, "Map the workspace").await;
-    let reading = phone.open(&mapped.session);
-    assert_eq!(
-        reading.frame().await.place,
-        "desk · shaman",
-        "the Origin is named where the phone holds more than one Remote"
-    );
-    let turned = |outlook: &Outlook| matches!(outlook, Outlook::Remote { begins_in, .. } if begins_in.place == "desk · shaman");
-    let outlook = phone.outlook_until(turned).await;
-    let Outlook::Remote {
-        name, begins_in, ..
-    } = outlook
-    else {
-        unreachable!()
-    };
-    assert_eq!(name, "desk");
-    assert_eq!(begins_in.said, "New sessions begin in desk · shaman");
-    drop(reading);
+    let tidy = row(&phone, "Tidy the build").await;
+
+    // Either way about.
+    for (stands, chosen, opened, place) in [
+        ("desk", "shaman", &tidy, "lab · tidy"),
+        ("lab", "tidy", &mapped, "desk · shaman"),
+    ] {
+        phone.choose_workspace(stands, chosen).await;
+        let begins = phone.outlook().await;
+        assert!(
+            matches!(&begins, Outlook::Remote { name, begins_in }
+                if name == stands
+                    && begins_in.said == format!("New sessions begin in {stands} · {chosen}")),
+            "{begins:?}"
+        );
+        let reading = phone.open(&opened.session);
+        let frame = reading.frame_until(|frame| frame.composer.is_some()).await;
+        assert_eq!(
+            frame.place, place,
+            "the Origin is named where the phone holds more than one Remote"
+        );
+        reading.conversation_until(failed_turn).await;
+        assert_eq!(phone.outlook().await, begins, "it stays while it is open");
+        drop(reading);
+        assert_eq!(phone.outlook().await, begins, "and once it is left");
+    }
 
     let phone = phone.relaunched();
     assert!(
-        turned(&phone.outlook().await),
-        "kept from one run to the next"
-    );
-
-    // Where no Workspace is remembered for a Remote, its Session's own is.
-    lab.begin(&workspace(&holder, "tidy"), "Tidy the build")
-        .await;
-    let tidy = row(&phone, "Tidy the build").await;
-    let reading = phone.open(&tidy.session);
-    phone
-        .outlook_until(|outlook| {
-            matches!(outlook, Outlook::Remote { begins_in, .. } if begins_in.place == "lab · tidy")
-        })
-        .await;
-    drop(reading);
-
-    // Where one is, it stays: opening another of that Remote's Sessions
-    // turns only the Remote.
-    desk.begin(&workspace(&holder, "dotfiles"), "Trim the shell")
-        .await;
-    let trim = row(&phone, "Trim the shell").await;
-    let reading = phone.open(&trim.session);
-    assert_eq!(reading.frame().await.place, "desk · dotfiles");
-    let outlook = phone
-        .outlook_until(|outlook| matches!(outlook, Outlook::Remote { name, .. } if name == "desk"))
-        .await;
-    assert!(
-        turned(&outlook),
-        "the Workspace remembered for desk stays: {outlook:?}"
+        matches!(&phone.outlook().await, Outlook::Remote { begins_in, .. }
+            if begins_in.place == "lab · tidy"),
+        "the last choice is kept from one run to the next"
     );
 
     phone.shutdown();

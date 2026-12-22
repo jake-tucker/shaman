@@ -153,15 +153,6 @@ private struct LandingMiddle: View {
         Text(verbatim: workspace.name)
           .font(.title2.weight(.semibold))
           .accessibilityIdentifier("landing.workspace")
-        Label {
-          Text(verbatim: workspace.origin)
-        } icon: {
-          Image(systemName: "server.rack")
-        }
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("landing.origin")
         if let description = workspace.description {
           Text(verbatim: description)
             .font(.footnote)

@@ -5,14 +5,12 @@
 //! A row is a Workspace's Icon, name and Description, ticked where the
 //! Outlook stands in it. One its Server cannot read is dimmed with the
 //! wire's reason and cannot be chosen; an Unreachable Remote's header says
-//! so, its Workspaces still choosable, since choosing only turns the Outlook.
+//! so, its Workspaces still choosable, since the Landing may stand there.
 //! A Server's Sidekick Workspace is never offered, and there is no Browse
 //! row. Choosing a Workspace turns the Outlook toward it, and leaves the
 //! listing's scope where it was.
 
-use std::path::Path;
-
-use shaman_protocol::PeerCapability;
+use shaman_protocol::{PeerCapability, WorkspaceId};
 
 use crate::listing::{Answered, Scope, icon_glyph};
 
@@ -72,18 +70,19 @@ pub struct WorkspaceRow {
     pub name: String,
     /// Its Description, where it has one.
     pub description: Option<String>,
-    /// Whether the Outlook stands in it.
+    /// Whether the Landing stands in it.
     pub chosen: bool,
     /// Why it cannot be chosen, where its Server cannot read it: the row is
     /// dimmed and takes no tap.
     pub unavailable: Option<String>,
 }
 
-/// The picker over `remotes`, the Outlook standing at the Remote and in the
-/// Workspace `standing` names, searched for `query`.
+/// The picker over `remotes`, the Landing standing in the Workspace `standing`
+/// names, by its Remote's key's fingerprint and its identity there, searched
+/// for `query`.
 pub(crate) fn present(
     remotes: &[Answered],
-    standing: Option<(&str, &Path)>,
+    standing: Option<(&str, &WorkspaceId)>,
     query: &str,
 ) -> WorkspacePicker {
     let origin_named = remotes.len() > 1;
@@ -116,8 +115,9 @@ pub(crate) fn present(
                         .as_ref()
                         .map(|description| description.text.trim().to_owned())
                         .filter(|text| !text.is_empty()),
-                    chosen: standing
-                        .is_some_and(|(name, path)| name == remote.name && workspace.path == path),
+                    chosen: standing.is_some_and(|(fingerprint, id)| {
+                        fingerprint == remote.fingerprint && workspace.id == *id
+                    }),
                     unavailable: workspace
                         .unavailable
                         .map(|why| format!("Unavailable: {}", why.reason())),
@@ -166,7 +166,7 @@ pub(crate) fn present(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use shaman_protocol::{Workspace, WorkspaceDescription, WorkspaceUnavailability};
 
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn every_remotes_workspaces_stand_under_its_header_the_outlooks_ticked() {
+    fn every_remotes_workspaces_stand_under_its_header_the_landings_ticked() {
         let desk = listing(
             "desk",
             vec![
@@ -210,8 +210,8 @@ mod tests {
             ],
         );
         let lab = listing("lab", vec![listed("home-assistant")]);
-        let shaman = root().join("work").join("shaman");
-        let picker = present(&[desk, lab], Some(("desk", &shaman)), "");
+        let shaman = listed("shaman").id;
+        let picker = present(&[desk, lab], Some(("desk-key", &shaman)), "");
         assert_eq!(picker.title, "Begin in");
         assert_eq!(picker.search_prompt, "Search workspaces");
         assert_eq!(picker.empty, None);
@@ -224,7 +224,7 @@ mod tests {
             desk.rows[0].description.as_deref(),
             Some("A terminal client for coding agents")
         );
-        assert!(desk.rows[0].chosen, "the Outlook's Workspace is ticked");
+        assert!(desk.rows[0].chosen, "the Landing's Workspace is ticked");
         assert!(!desk.rows[1].chosen);
         assert_eq!(lab.header.as_deref(), Some("lab"));
         assert!(!lab.rows[0].chosen, "the same name elsewhere is not ticked");

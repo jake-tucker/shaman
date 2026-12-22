@@ -2343,7 +2343,8 @@ mod tests {
 
             let records = Records::open(dir.path().to_path_buf()).unwrap();
             let mut device = DeviceRecord::named("Pocket iPhone".to_owned());
-            device.turn("desk", None);
+            device.landing =
+                serde_json::from_value(serde_json::json!({ "remotes": ["desk"] })).unwrap();
             records.write(&device).unwrap();
             fs::write(
                 dir.path().join(shaman_pairing::REMOTES_FILE),
@@ -2397,7 +2398,7 @@ mod tests {
             assert!(!dir.path().join("drafts.json").exists());
             let final_rec = records.read().unwrap();
             assert_eq!(final_rec.name, "Pocket iPhone");
-            assert!(final_rec.turned.is_empty());
+            assert_eq!(final_rec.landing, Default::default());
             assert!(final_rec.pair_again);
         }
     }
