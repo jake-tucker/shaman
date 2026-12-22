@@ -1589,10 +1589,11 @@ async fn a_decision_delivered_whose_answer_is_lost_is_not_sent_again() {
         outcome(&desk, session, &asked).await,
         ApprovalOutcome::Decided
     );
-    assert!(
-        reading.frame().await.intervention.is_none(),
-        "it does not spring back to be answered twice"
-    );
+    // The frame is drawn again just after the act answers. It does not spring
+    // back to be answered twice.
+    reading
+        .frame_until(|frame| frame.intervention.is_none())
+        .await;
 
     phone.shutdown();
     desk.shutdown().await;
@@ -2016,10 +2017,11 @@ async fn answers_delivered_whose_answer_is_lost_are_not_sent_again() {
         questionnaire_outcome(&desk, session, &asked).await.0,
         QuestionnaireOutcome::Answered
     );
-    assert!(
-        reading.frame().await.intervention.is_none(),
-        "it does not spring back to be answered twice"
-    );
+    // The frame is drawn again just after the act answers. It does not spring
+    // back to be answered twice.
+    reading
+        .frame_until(|frame| frame.intervention.is_none())
+        .await;
 
     phone.shutdown();
     desk.shutdown().await;

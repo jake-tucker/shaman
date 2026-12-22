@@ -1325,6 +1325,7 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
     assert_eq!(
         serde_json::to_value(&peer).expect("encode a Peer"),
         json!({
+            "grant_revision": 0,
             "id": "ab12",
             "fingerprint": "ab12",
             "name": "laptop",

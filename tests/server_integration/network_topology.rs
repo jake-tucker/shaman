@@ -2316,13 +2316,24 @@ async fn hidden_connections_never_leak_or_create_gaps_in_disclosed_opaque_ids() 
         .expect("open Mac -> Studio standing connection");
     assert_eq!(_mac_studio.status(), reqwest::StatusCode::OK);
 
-    // Fetch filtered topology snapshot via Mac -> Studio.
-    let snap = mac
-        .client
-        .administration()
-        .local_remote_topology_snapshot()
-        .await
-        .expect("read remote topology snapshot");
+    // Fetch filtered topology snapshot via Mac -> Studio, once Mac has heard
+    // that it may read it.
+    let snap = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let snap = mac
+                .client
+                .administration()
+                .local_remote_topology_snapshot()
+                .await
+                .expect("read remote topology snapshot");
+            if !snap.reports.is_empty() {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Mac hears the grant");
     let report = snap.reports.first().expect("Studio report present");
     assert_eq!(report.relationships.len(), 1);
     let rel = &report.relationships[0];

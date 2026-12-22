@@ -953,13 +953,13 @@ async fn a_relay_turned_on_after_pairing_reads_login_needed_and_one_turned_off_s
     // Reached directly again, the desk stops Serving through the Relay.
     gate.mend();
     desk.stop_serving_through(&relay).await;
-    let servers = phone
-        .servers_until(|servers| ways(servers).len() == 1)
+    // What the check found of the way left is forgotten just after the Relay
+    // goes from the list.
+    phone
+        .servers_until(|servers| {
+            ways(servers) == [(gate.address().to_string(), WayState::NotChecked)]
+        })
         .await;
-    assert_eq!(
-        ways(&servers),
-        [(gate.address().to_string(), WayState::NotChecked)]
-    );
     phone
         .core
         .check_connectivity(remote_key)

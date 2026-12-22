@@ -4200,21 +4200,17 @@ async fn removing_a_peer_paired_again_closes_what_it_opened_while_it_was_removed
         )]))
         .await
         .unwrap();
-    pair.connecting_client
-        .redeem_invite(RedeemInviteRequest {
-            invite: invite.invite,
-            name: Some("workstation-again".to_owned()),
-            ways: Vec::new(),
-            pair_back: false,
-            network_sharing: None,
-            network_sharing_reviewed: false,
-            acked_serving_share: None,
-            pair_back_grant: None,
-            pair_back_network_sharing: None,
-            pair_back_reviewed: false,
-        })
-        .await
-        .expect("pair the removed key again");
+    confirm_replacement(
+        &pair.connecting_client,
+        RedeemInviteRequest::unreviewed(
+            invite.invite,
+            Some("workstation-again".to_owned()),
+            Vec::new(),
+            false,
+        ),
+    )
+    .await
+    .expect("pair the removed key again");
     let status = paired_health(&mut opened).await;
     assert!(
         status.contains("200"),
@@ -4248,21 +4244,12 @@ async fn pair_again(pair: &PairedServers, name: &str) {
         )]))
         .await
         .unwrap();
-    pair.connecting_client
-        .redeem_invite(RedeemInviteRequest {
-            invite: invite.invite,
-            name: Some(name.to_owned()),
-            ways: Vec::new(),
-            pair_back: false,
-            network_sharing: None,
-            network_sharing_reviewed: false,
-            acked_serving_share: None,
-            pair_back_grant: None,
-            pair_back_network_sharing: None,
-            pair_back_reviewed: false,
-        })
-        .await
-        .expect("pair the removed key again");
+    confirm_replacement(
+        &pair.connecting_client,
+        RedeemInviteRequest::unreviewed(invite.invite, Some(name.to_owned()), Vec::new(), false),
+    )
+    .await
+    .expect("pair the removed key again");
 }
 
 /// A connection a removed key opened, told it is revoked and then left idle,

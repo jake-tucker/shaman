@@ -2369,30 +2369,35 @@ async fn a_server_stopping_tells_its_quic_peers_their_connections_closed() {
             .await
             .unwrap();
         assert!(redeemed.status().is_success());
-        // Asking it something leaves the connection standing.
-        let listed = peer
-            .http
-            .get(format!(
-                "{}/v1/remotes/stopping/v1/sessions",
-                peer.server.descriptor().base_url
-            ))
-            .bearer_auth(&peer.server.descriptor().token)
-            .send()
-            .await
-            .unwrap();
-        assert!(listed.status().is_success());
-
+        // Asking it something leaves a connection standing, though one may be
+        // replaced as the pairing settles.
         let redeemer = peer.server.serving_transport_seam().redeemer();
-        let stored = redeemer
-            .records()
-            .into_iter()
-            .find(|stored| stored.remote.name == "stopping")
-            .expect("stored remote present");
-        let client = redeemer
-            .staged_pairing_client(&stored)
-            .await
-            .unwrap_or_else(|failure| panic!("hold a direct client: {}", failure.message));
-        let carrier = client.any_standing_carrier().expect("a standing carrier");
+        let carrier = loop {
+            let listed = peer
+                .http
+                .get(format!(
+                    "{}/v1/remotes/stopping/v1/sessions",
+                    peer.server.descriptor().base_url
+                ))
+                .bearer_auth(&peer.server.descriptor().token)
+                .send()
+                .await
+                .unwrap();
+            assert!(listed.status().is_success());
+            let stored = redeemer
+                .records()
+                .into_iter()
+                .find(|stored| stored.remote.name == "stopping")
+                .expect("stored remote present");
+            let client = redeemer
+                .staged_pairing_client(&stored)
+                .await
+                .unwrap_or_else(|failure| panic!("hold a direct client: {}", failure.message));
+            if let Some(carrier) = client.any_standing_carrier() {
+                break carrier;
+            }
+            sleep(Duration::from_millis(5)).await;
+        };
         assert_eq!(carrier.kind(), CarrierKind::Http3DirectQuic);
         assert!(!carrier.is_closed());
 

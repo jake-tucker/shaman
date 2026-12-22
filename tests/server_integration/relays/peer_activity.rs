@@ -5,8 +5,8 @@
 use http_body_util::Full;
 use hyper::{Request, StatusCode};
 use shaman::protocol::{
-    InviteState, PROTOCOL_FLOOR, Peer, PeerCapability, PeersRemoved, SessionTimestamp,
-    UpdatePeerRequest,
+    InviteState, PROTOCOL_FLOOR, Peer, PeerCapability, PeersRemoved, RedeemInviteRequest,
+    SessionTimestamp, UpdatePeerRequest,
 };
 
 use super::{pair_back::hostile, pairing::REMOTE, *};
@@ -80,6 +80,9 @@ async fn peer_at_rest(workstation: &TestServer, channel: &str) -> TestServer {
     let mut peer = TestServer::start(channel).await;
     let invite = workstation.invite(vec![workstation.way()]).await;
     peer.redeem_as(invite, REMOTE).await.expect("pair");
+    // The first thing it asks says what it supports, which is stored and
+    // told of once.
+    peer.client.probe_remote(REMOTE).await.expect("ask it once");
     peer.stop().await;
     let fingerprint = peer.fingerprint();
     timeout(PROGRESS_DEADLINE, async {
@@ -160,7 +163,15 @@ async fn a_peer_is_listed_by_when_it_last_paired_and_one_paired_before_that_was_
         tokio::time::sleep(Duration::from_millis(2)).await;
         let before = SessionTimestamp::now();
         let invite = workstation.invite(vec![workstation.way()]).await;
-        laptop.redeem_as(invite, name).await.expect("pair");
+        let request = RedeemInviteRequest::unreviewed(
+            invite.into(),
+            Some(name.to_owned()),
+            Vec::new(),
+            false,
+        );
+        super::super::confirm_replacement(&laptop.client, request)
+            .await
+            .expect("pair");
         let peer = workstation.its_peer().await;
         let paired_at = peer.paired_at.expect("it says when it paired");
         assert!(before <= paired_at && paired_at <= SessionTimestamp::now());

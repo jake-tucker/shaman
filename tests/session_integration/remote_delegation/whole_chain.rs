@@ -137,18 +137,42 @@ impl KeyHolder {
 
 /// The laptop's Grant as the workstation tells it over a Pairing's connection,
 /// for as long as that stands.
-struct Telling(hyper::body::Incoming);
+struct Telling {
+    stream: hyper::body::Incoming,
+    /// The Capabilities and ceiling last told.
+    told: Option<(Value, Value)>,
+}
 
 impl Telling {
     async fn over(connection: &mut Multiplexed) -> Self {
         let offered = stated(Method::GET, "/v1/pairing/updates");
-        Self(connection.open(offered).await)
+        Self {
+            stream: connection.open(offered).await,
+            told: None,
+        }
     }
 
+    /// Waits for `grant` to be told. A line may move something else, such as
+    /// whether the laptop has said it shares its network, and tells the Grant
+    /// told before again.
     async fn says(&mut self, grant: &PeerGrant) {
+        let expected = (json!(grant.capabilities()), json!(grant.posture_ceiling()));
+        loop {
+            let told = self.next().await;
+            let again = self.told.as_ref() == Some(&told);
+            self.told = Some(told.clone());
+            if told == expected {
+                return;
+            }
+            assert!(again, "told {told:?}, not {expected:?}");
+        }
+    }
+
+    /// The Grant the next line tells.
+    async fn next(&mut self) -> (Value, Value) {
         let mut line = Vec::new();
         while !line.ends_with(b"\n") {
-            let frame = timeout(PROGRESS_DEADLINE, self.0.frame())
+            let frame = timeout(PROGRESS_DEADLINE, self.stream.frame())
                 .await
                 .expect("the laptop is told in time")
                 .expect("the telling goes on")
@@ -156,8 +180,10 @@ impl Telling {
             line.extend_from_slice(&frame.into_data().expect("a line it is told"));
         }
         let said: Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(said["capabilities"], json!(grant.capabilities()));
-        assert_eq!(said["posture_ceiling"], json!(grant.posture_ceiling()));
+        (
+            said["capabilities"].clone(),
+            said["posture_ceiling"].clone(),
+        )
     }
 }
 
@@ -702,7 +728,7 @@ impl Chain {
         assert!(serving.peers().await.is_empty());
         // What its key still holds open reads and is told nothing more.
         ends(opened).await;
-        ends(self.telling.0).await;
+        ends(self.telling.stream).await;
         assert_eq!(
             self.connection.health().await.unwrap(),
             StatusCode::UNAUTHORIZED

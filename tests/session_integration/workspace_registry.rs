@@ -17,8 +17,9 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
         CreateSessionRequest, ExecutionDirectory, InitialPrompt, Outlook, PromptId,
-        ResolveWorkspaceRequest, SessionId, SessionListItem, WORKSPACE_LISTING_EVENT, Workspace,
-        WorkspaceDescription, WorkspaceId, WorkspaceListing, WorkspaceUnavailability,
+        ResolveWorkspaceRequest, SessionId, SessionListItem, SessionStatus,
+        WORKSPACE_LISTING_EVENT, Workspace, WorkspaceDescription, WorkspaceId, WorkspaceListing,
+        WorkspaceUnavailability,
     },
     server::{self, RunningServer, ServerConfig, ServerTimings},
 };
@@ -251,6 +252,21 @@ async fn a_workspace_is_listed_after_its_sessions_are_deleted_and_the_server_res
         .expect("create a Session in the notes Workspace");
     let workspace = created.session.workspace.clone();
     assert_eq!(workspace.path, canonical(notes.path()));
+    // Its Provider fails it in the background, and none Working is deleted.
+    tokio::time::timeout(crate::support::PROGRESS_DEADLINE, async {
+        while client
+            .read_session(created.session.id)
+            .await
+            .expect("read the Session")
+            .session
+            .status
+            == SessionStatus::Active
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the Session settles");
     client
         .delete_session(created.session.id)
         .await

@@ -181,7 +181,10 @@ fn snapshot(
             grant: grant.into(),
             discovery_secret,
             transport_support,
-            network_sharing: Some(network_sharing),
+            // A build that states it predates sharing says nothing of it.
+            network_sharing: (controller.protocol.version
+                >= shaman_protocol::NETWORK_SHARING_SINCE)
+                .then_some(network_sharing),
         },
         grant_edits,
     ))
