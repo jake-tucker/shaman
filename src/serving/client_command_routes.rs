@@ -10,9 +10,9 @@ use tokio::sync::watch;
 use crate::{
     managed_client::Administration,
     protocol::{
-        AnswerOfferRequest, InviteRelays, InviteText, IssueInviteRequest, OfferInviteRequest,
-        PROTOCOL_VERSION, RecentWorkspaceRequest, RedeemInviteRequest, RuntimeDescriptor,
-        ServerIdentity, SettingMutation, UpdatePeerRequest,
+        AnswerOfferRequest, InviteRelays, InviteText, IssueInviteRequest, LandingChoice,
+        LandingMachine, OfferInviteRequest, PROTOCOL_VERSION, RecentWorkspaceRequest,
+        RedeemInviteRequest, RuntimeDescriptor, ServerIdentity, SettingMutation, UpdatePeerRequest,
     },
 };
 
@@ -94,6 +94,9 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             SettingMutation::ComposerCollapsePastes { value: None },
         ).await,
         "mark_onboarded" => administration.mark_onboarded().await,
+        "remember_landing_choice" => administration.remember_landing_choice(
+            &LandingChoice::Machine(LandingMachine::ThisMachine),
+        ).await,
         "recent_workspace" => administration.recent_workspace(RecentWorkspaceRequest {
             fallback: std::path::PathBuf::from("home"),
         }).await,

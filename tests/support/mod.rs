@@ -253,8 +253,8 @@ pub async fn receive_initial_state_and_relays(
 
 /// The next event `client` hears, past the Workspace listings its Server
 /// pushes — as the client connects, and again whenever what it lists moves
-/// (ADR 0052) — and past the listings of its Remotes and Peers and how its
-/// identity key stands, each pushed the same way, which a strict reading of everything
+/// (ADR 0052) — and past the listings of its Remotes and Peers, what it
+/// remembers of the Landing and how its identity key stands, each pushed the same way, which a strict reading of everything
 /// else a Server says has no stake in.
 pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
     loop {
@@ -265,6 +265,7 @@ pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
                 | ManagedEvent::InteractiveBusy(_)
                 | ManagedEvent::InviteStanding(_)
                 | ManagedEvent::Remotes(_)
+                | ManagedEvent::LandingMemory(_)
                 | ManagedEvent::Peers(_)
                 | ManagedEvent::OwnFingerprint(_)
                 | ManagedEvent::IdentityStanding(_),
@@ -420,7 +421,8 @@ pub async fn receive_identity_standing(
         loop {
             match client.next().await.expect("managed client remains open") {
                 ManagedEvent::IdentityStanding(standing) => return standing,
-                ManagedEvent::Peers(_)
+                ManagedEvent::LandingMemory(_)
+                | ManagedEvent::Peers(_)
                 | ManagedEvent::ServingDirectAddresses(_)
                 | ManagedEvent::InteractiveBusy(_)
                 | ManagedEvent::InviteStanding(_)

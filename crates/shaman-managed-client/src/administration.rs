@@ -82,6 +82,18 @@ impl Administration {
         decode_empty_api_response(response, "Onboarding mark").await
     }
 
+    /// Hands over a choice made on the Landing for this machine to remember.
+    pub async fn remember_landing_choice(
+        &self,
+        choice: &crate::protocol::LandingChoice,
+    ) -> Result<()> {
+        let response = self
+            .send(reqwest::Method::PUT, &["landing-memory"], Some(choice))
+            .await
+            .context("send a landing choice")?;
+        decode_empty_api_response(response, "Landing choice").await
+    }
+
     /// The Workspace most recently worked in on this Server, or `request`'s
     /// fallback where none can be opened: where a Client with no directory of
     /// its own to begin in opens. Only a Client's own Server is asked, since

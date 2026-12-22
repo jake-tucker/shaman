@@ -42,6 +42,8 @@ mod checkout_observation;
 mod directory_listing;
 #[path = "server_integration/file_change_diffs.rs"]
 mod file_change_diffs;
+#[path = "server_integration/landing_memory.rs"]
+mod landing_memory;
 #[path = "server_integration/live_connections.rs"]
 mod live_connections;
 #[path = "server_integration/network_topology.rs"]
@@ -3237,6 +3239,13 @@ async fn refuses_server_administration_to_peers(
         (reqwest::Method::GET, "/v1/events", None),
         // Only a Client's own Server is onboarded, never a Remote.
         (reqwest::Method::PUT, "/v1/onboarded", None),
+        // What was last chosen on a machine's Landing is its own Clients'.
+        (
+            reqwest::Method::PUT,
+            "/v1/landing-memory",
+            Some(serde_json::json!({ "machine": "this_machine" })),
+        ),
+        (reqwest::Method::GET, "/v1/landing-memory", None),
         // Which Providers a Server hosts is set up there alone; a Peer uses
         // what it hosts.
         (reqwest::Method::GET, "/v1/providers", None),
@@ -6660,7 +6669,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
     // events, in their order, and — anywhere among them — the one Workspace
     // listing the Session catalog's snapshot carries.
     let mut told = Vec::new();
-    for _ in 0..13 {
+    for _ in 0..14 {
         told.push(
             timeout(PROGRESS_DEADLINE, client.next())
                 .await
@@ -6690,12 +6699,13 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::InteractiveBusy(false),
                 ManagedEvent::Onboarded(true),
                 ManagedEvent::Remotes(remotes),
+                ManagedEvent::LandingMemory(landing_memory),
                 ManagedEvent::Peers(peers),
                 ManagedEvent::IdentityStanding(IdentityStanding {
                     backing: IdentityBacking::None,
                     ..
                 }),
-            ] if invite.serial == 0 && offers.held.is_empty() && offers.made.is_empty() && direct_addresses.addresses.is_empty() && remotes.is_empty() && peers.is_empty()
+            ] if invite.serial == 0 && offers.held.is_empty() && offers.made.is_empty() && direct_addresses.addresses.is_empty() && remotes.is_empty() && peers.is_empty() && **landing_memory == Default::default()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
          Serving listener stands, its current direct addresses, whether it has been onboarded, \

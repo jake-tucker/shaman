@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 186;
+pub const PROTOCOL_VERSION: u32 = 187;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -207,6 +207,7 @@ mod forge_withheld;
 mod git_actions;
 mod grant;
 mod issues;
+mod landing_memory;
 mod pair_back;
 mod pictures;
 mod posture_level;
@@ -239,6 +240,7 @@ pub use grant::{
 };
 pub use identity::*;
 pub use issues::*;
+pub use landing_memory::*;
 pub use pair_back::*;
 pub use pictures::*;
 pub use posture_level::{PostureColumn, PostureLevel};

@@ -35,15 +35,15 @@ use crate::model_catalog::{CatalogMemory, ModelCatalogService};
 use crate::protocol::{
     AUTHOR_HEADER, Activity, AdmitPromptRequest, AgentSelection, Author, CloneWorkspaceRequest,
     ClonedWorkspace, CompactSessionRequest, CreateSessionRequest, FILE_CHANGE_DIFFS_PATH,
-    InsightsQuery, InterruptOutcome, IssueInviteRequest, LifecycleState, ListDirectoryRequest,
-    ListenerState, MAX_USAGE_METRICS_BUCKETS, MAX_USAGE_METRICS_TOP_SESSIONS, MODEL_CATALOG_EVENT,
-    Message, MessageId, MessageRole, MessageStatus, ModelCatalog, MoveSessionRequest,
-    ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, ProbeRemoteQuery,
-    RELAYS_EVENT, RedeemInviteRequest, RelayListing, Remote, RemoteHealth, RemoteStatus,
-    ResolveWorkspaceRequest, RuntimeDescriptor, SERVER_SHUTDOWN_EVENT,
-    SERVING_DIRECT_ADDRESSES_EVENT, SERVING_LISTENER_EVENT, SESSION_CATALOG_SNAPSHOT_EVENT,
-    SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
-    SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT,
+    InsightsQuery, InterruptOutcome, IssueInviteRequest, LANDING_MEMORY_EVENT, LANDING_MEMORY_PATH,
+    LandingMemory, LifecycleState, ListDirectoryRequest, ListenerState, MAX_USAGE_METRICS_BUCKETS,
+    MAX_USAGE_METRICS_TOP_SESSIONS, MODEL_CATALOG_EVENT, Message, MessageId, MessageRole,
+    MessageStatus, ModelCatalog, MoveSessionRequest, ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER,
+    PROTOCOL_VERSION, Peer, ProbeRemoteQuery, RELAYS_EVENT, RedeemInviteRequest, RelayListing,
+    Remote, RemoteHealth, RemoteStatus, ResolveWorkspaceRequest, RuntimeDescriptor,
+    SERVER_SHUTDOWN_EVENT, SERVING_DIRECT_ADDRESSES_EVENT, SERVING_LISTENER_EVENT,
+    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
+    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SETTINGS_SNAPSHOT_EVENT,
     SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
     ServerIdentity, ServerShutdown, SessionCatalogRevision, SessionChange, SessionError,
     SessionErrorCode, SessionId, SessionReadingQuery, SessionRevision, SessionTitleProposal,
@@ -87,6 +87,7 @@ mod git_actions;
 mod identity;
 mod interactive_pairing;
 mod issues;
+mod landing_memory;
 mod network_topology;
 mod older_peers;
 pub(crate) mod operations;
@@ -2205,7 +2206,10 @@ struct ServerParts {
     operations: SessionOperations,
     model_catalog: ModelCatalogService,
     skill_catalog: SkillCatalogService,
+    /// What a Peer last chose for a Session it begins here, and what one
+    /// begun naming no Agent Selection starts under.
     landing_agent_selection: LandingAgentSelectionStore,
+    landing_memory: landing_memory::LandingMemoryStore,
     onboarded: OnboardedStore,
     /// The loaded effective-settings view. A watch channel so every attached
     /// lifecycle stream re-pushes the snapshot when anything replaces it, which
@@ -2856,6 +2860,10 @@ async fn started(
     );
     let landing_agent_selection =
         LandingAgentSelectionStore::new(persisted_landing_agent_selection, storage.clone());
+    let landing_memory =
+        landing_memory::LandingMemoryStore::load(repository.clone(), serving.redeemer().clone())
+            .await
+            .context("load what the Landing remembers")?;
     let onboarded =
         OnboardedStore::new(persisted_onboarded, storage.clone(), timings.clock.clone());
     let errand_ledger = Arc::new(storage.clone());
@@ -3353,6 +3361,7 @@ async fn started(
         model_catalog,
         skill_catalog,
         landing_agent_selection,
+        landing_memory: landing_memory.clone(),
         onboarded,
         tailscale: Arc::new(crate::tailscale::TailscaleObserver::with_ttl_and_clock(
             initial_tailscale_enabled,
@@ -3396,6 +3405,7 @@ async fn started(
         pull_requests,
         git_actions: git_actions.clone(),
     }));
+    tokio::spawn(landing_memory.follow_remotes());
     let invite_requests = state.invite_requests.clone();
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -3860,6 +3870,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 peers: state.serving.peer_listing(),
                 identity: state.identity.standing(),
             },
+            state.landing_memory.current().await,
             OnboardingAndUpdates {
                 onboarded: state.onboarded.subscribe(),
                 updates: state.updates.subscribe(),
@@ -4061,6 +4072,13 @@ fn remotes_event(remotes: &[crate::protocol::Remote]) -> Event {
         .expect("Remote listings always serialize")
 }
 
+fn landing_memory_event(memory: &LandingMemory) -> Event {
+    Event::default()
+        .event(LANDING_MEMORY_EVENT)
+        .json_data(memory)
+        .expect("what the Landing remembers was stored as JSON")
+}
+
 fn peers_event(peers: &[Peer]) -> Event {
     Event::default()
         .event(crate::protocol::PEERS_EVENT)
@@ -4133,6 +4151,7 @@ fn event_stream(
         peers,
         mut identity,
     }: ServingEvents,
+    landing_memory: LandingMemory,
     OnboardingAndUpdates {
         mut onboarded,
         mut updates,
@@ -4189,6 +4208,10 @@ fn event_stream(
     remote_changes.mark_unchanged();
     let pushed_remotes = remotes.committed_remotes();
     let remote_listing = remotes_event(&pushed_remotes);
+    // What was last chosen on the Landing follows the Remotes it may name, and
+    // is never told again: a choice made in one Client moves no other's
+    // Landing.
+    let landing_memory = landing_memory_event(&landing_memory);
     // The Peers it has enrolled follow, and then each change of them, read the
     // same way: so one enrolled, removed, edited, or come or gone by whatever
     // did it shows in every Client at once.
@@ -4226,6 +4249,9 @@ fn event_stream(
     .chain(stream::iter(own_key.map(Ok::<_, std::convert::Infallible>)))
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(remote_listing)
+    }))
+    .chain(stream::once(async move {
+        Ok::<_, std::convert::Infallible>(landing_memory)
     }))
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(peer_listing)
@@ -5547,6 +5573,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
             "/v1/landing-agent-selection",
             confirm_landing_agent_selection,
         )
+        .put(LANDING_MEMORY_PATH, landing_memory::remember_landing_choice)
         .put("/v1/onboarded", mark_onboarded)
         .get("/v1/workspaces", list_workspaces)
         .post("/v1/workspaces/resolve", resolve_workspace)
@@ -8585,6 +8612,7 @@ mod tests {
                 peers: crate::serving::PeerListing::empty(),
                 identity: standing.subscribe(),
             },
+            LandingMemory::default(),
             OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
@@ -8602,9 +8630,9 @@ mod tests {
 
         // Connected, Settings, Model Catalog, Relays, listener, direct
         // addresses, onboarded: with no key made, the Remotes follow at once,
-        // and then the Peers and how the identity key stands.
+        // and then what the Landing remembers, the Peers and how the identity key stands.
         let mut connect = Vec::new();
-        for _ in 0..13 {
+        for _ in 0..14 {
             connect.push(next().await);
         }
         assert!(
@@ -8621,12 +8649,13 @@ mod tests {
             names(&connect[10], crate::protocol::REMOTES_EVENT),
             "{connect:?}"
         );
+        assert!(names(&connect[11], LANDING_MEMORY_EVENT), "{connect:?}");
         assert!(
-            names(&connect[11], crate::protocol::PEERS_EVENT),
+            names(&connect[12], crate::protocol::PEERS_EVENT),
             "{connect:?}"
         );
         assert!(
-            names(&connect[12], crate::protocol::IDENTITY_STANDING_EVENT),
+            names(&connect[13], crate::protocol::IDENTITY_STANDING_EVENT),
             "{connect:?}"
         );
 
@@ -8762,6 +8791,7 @@ mod tests {
                 peers: crate::serving::PeerListing::empty(),
                 identity: identity.subscribe(),
             },
+            LandingMemory::default(),
             OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
@@ -8790,6 +8820,7 @@ mod tests {
                 peers: crate::serving::PeerListing::empty(),
                 identity: identity.subscribe(),
             },
+            LandingMemory::default(),
             OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
@@ -8826,6 +8857,10 @@ mod tests {
             "the first is told the Server's own key"
         );
         assert!(first.next().await.is_some(), "first Remotes arrive");
+        assert!(
+            first.next().await.is_some(),
+            "what the Landing remembers arrives first"
+        );
         assert!(first.next().await.is_some(), "first Peers arrive");
         assert!(
             first.next().await.is_some(),
@@ -8864,6 +8899,10 @@ mod tests {
             "the second is told the Server's own key"
         );
         assert!(second.next().await.is_some(), "second Remotes arrive");
+        assert!(
+            second.next().await.is_some(),
+            "what the Landing remembers arrives second"
+        );
         assert!(second.next().await.is_some(), "second Peers arrive");
         assert!(
             second.next().await.is_some(),

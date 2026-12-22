@@ -328,6 +328,9 @@ fn is_administration(method: &Method, path: &str) -> bool {
         // Only a Client's own Server is onboarded; a Remote's is its own
         // affair.
         || path == "/v1/onboarded"
+        // What was chosen on this machine's Landing opens its own Clients
+        // alone (ADR-0129).
+        || path == crate::protocol::LANDING_MEMORY_PATH
         // An update replaces this machine's Shaman alone: a Remote is never
         // updated over a Pairing (ADR-0099).
         || beneath("/v1/update")

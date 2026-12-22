@@ -120,6 +120,11 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
                 serde_json::from_str(&event.data).context("decode Remotes")?;
             Ok(ManagedEvent::Remotes(remotes))
         }
+        crate::protocol::LANDING_MEMORY_EVENT => {
+            let memory: crate::protocol::LandingMemory =
+                serde_json::from_str(&event.data).context("decode what the landing remembers")?;
+            Ok(ManagedEvent::LandingMemory(Box::new(memory)))
+        }
         crate::protocol::PEERS_EVENT => {
             let peers: Vec<crate::protocol::Peer> =
                 serde_json::from_str(&event.data).context("decode Peers")?;

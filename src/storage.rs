@@ -35,6 +35,7 @@ pub(crate) use errand_table::ErrandReading;
 mod forge_pin_table;
 mod issue_tables;
 pub(crate) use issue_tables::SavedViews;
+mod landing_memory_table;
 mod memory_table;
 mod pull_request_link_table;
 mod pull_request_watch_table;
@@ -64,7 +65,7 @@ use rows::{
 };
 
 pub(crate) const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261217000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261222000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -521,6 +522,7 @@ pub(crate) enum StorageError {
         message: String,
     },
     WriteLandingAgentSelection(String),
+    WriteLandingMemory(String),
     WriteOnboarded(String),
     WriteModelCatalog(String),
     WriteWorkspaceIcon(String),
@@ -572,6 +574,9 @@ impl fmt::Display for StorageError {
             } => write!(formatter, "save Session {session_id}: {message}"),
             Self::WriteLandingAgentSelection(message) => {
                 write!(formatter, "save landing Agent Selection: {message}")
+            }
+            Self::WriteLandingMemory(message) => {
+                write!(formatter, "save what the Landing remembers: {message}")
             }
             Self::WriteOnboarded(message) => {
                 write!(

@@ -58,6 +58,7 @@ async fn next_snapshot(client: &mut ManagedClient) -> SettingsSnapshot {
             | ManagedEvent::InteractiveBusy(_)
             | ManagedEvent::InviteStanding(_)
             | ManagedEvent::Onboarded(_)
+            | ManagedEvent::LandingMemory(_)
             | ManagedEvent::Remotes(_)
             | ManagedEvent::Peers(_)
             | ManagedEvent::OwnFingerprint(_)

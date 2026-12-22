@@ -2725,7 +2725,8 @@ impl TuiState {
             ManagedEvent::SessionCatalogReconciled(_) => {}
             ManagedEvent::Fatal(_)
             | ManagedEvent::AnotherRelease(_)
-            | ManagedEvent::RecoveryAttemptFailed(_) => {}
+            | ManagedEvent::RecoveryAttemptFailed(_)
+            | ManagedEvent::LandingMemory(_) => {}
         }
     }
 

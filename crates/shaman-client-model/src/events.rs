@@ -161,6 +161,10 @@ pub enum ManagedEvent {
     /// its health too, but that is read before the stream opens; this is the
     /// word that holds from then on.
     Onboarded(bool),
+    /// What this machine remembers was chosen on the Landing: pushed once,
+    /// after the Remotes, on every connect. A Client opens by the first it
+    /// hears and takes nothing from any later one.
+    LandingMemory(Box<shaman_protocol::LandingMemory>),
     /// The Remotes the Server is paired with: pushed after whether it has
     /// been onboarded on every connect, and again whenever one is gained,
     /// renamed, removed or otherwise changes, by whichever Client or command.

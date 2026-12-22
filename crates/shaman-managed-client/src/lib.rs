@@ -734,6 +734,14 @@ impl ManagedClient {
         self.administration().mutate_setting(mutation).await
     }
 
+    /// Hands over a choice made on the Landing for this machine to remember.
+    pub async fn remember_landing_choice(
+        &self,
+        choice: &crate::protocol::LandingChoice,
+    ) -> Result<()> {
+        self.administration().remember_landing_choice(choice).await
+    }
+
     /// Marks the Client's own Server onboarded, wherever the Landing stands.
     /// Every attached Client — this one included — hears
     /// [`ManagedEvent::Onboarded`] the first time it is.
