@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::protocol::{ForgeHostConfig, forge_host_name};
+use crate::protocol::{ForgeHostConfig, RemoteUrl, forge_host_name};
 
 /// The name of a Forge Host: a bare host name, lower-cased, and perhaps a
 /// port, as [`forge_host_name`] admits it. Nothing else is ever made into
@@ -82,9 +82,9 @@ pub fn remote_forge_host<'a>(
     remote: &str,
     configured: impl IntoIterator<Item = (&'a str, &'a ForgeHostConfig)> + Clone,
 ) -> Option<ForgeHost> {
-    let (host, ssh) = remote_host(remote.trim())?;
-    if ssh {
-        let alias = host.to_ascii_lowercase();
+    let remote = RemoteUrl::parse(remote)?;
+    if remote.ssh {
+        let alias = remote.host.to_ascii_lowercase();
         for (forge_host, config) in configured.clone() {
             if config
                 .ssh_aliases
@@ -103,23 +103,17 @@ pub fn remote_forge_host<'a>(
             return Some(ForgeHost::github());
         }
     }
-    ForgeHost::parse(host)
+    match remote.port {
+        // An SSH remote's port is SSH's, never the API's.
+        Some(port) if !remote.ssh => ForgeHost::parse(&format!("{}:{port}", remote.host)),
+        _ => ForgeHost::parse(remote.host),
+    }
 }
 
 /// The repository, `owner/name` lower-cased, a remote's `url` names: an
 /// HTTPS or SSH URL, or scp-like `[user@]host:owner/name`, `.git` or not.
 pub fn repository_path(url: &str) -> Option<String> {
-    let url = url.trim();
-    let path = if let Some((_, rest)) = url.split_once("://") {
-        rest.split_once('/')?.1
-    } else {
-        let (host, path) = url.split_once(':')?;
-        if host.contains('/') || host.contains('\\') || host.len() == 1 {
-            return None;
-        }
-        path
-    };
-    let path = path.split(['?', '#']).next()?.trim_matches('/');
+    let path = RemoteUrl::parse(url)?.path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.split_once('/')?;
     (is_repository_word(owner) && is_repository_word(name))
@@ -135,38 +129,6 @@ pub(crate) fn is_repository_word(word: &str) -> bool {
         && word
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
-/// The host a remote URL names, and whether it is reached over SSH: an
-/// `ssh://` URL, or scp-like `[user@]host:path`.
-fn remote_host(remote: &str) -> Option<(&str, bool)> {
-    if let Some((scheme, rest)) = remote.split_once("://") {
-        let ssh = match scheme.to_ascii_lowercase().as_str() {
-            "ssh" | "git+ssh" | "ssh+git" => true,
-            "https" | "http" | "git" => false,
-            _ => return None,
-        };
-        let authority = rest.split(['/', '?', '#']).next()?;
-        let host_port = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        // An SSH remote's port is SSH's, never the API's.
-        let host = if ssh {
-            host_port.split(':').next()?
-        } else {
-            host_port
-        };
-        return (!host.is_empty()).then_some((host, ssh));
-    }
-    // scp-like: `[user@]host:path`, where the host holds no slash.
-    let (before, _) = remote.split_once(':')?;
-    // A Windows drive, `C:\…`, is a path, as Git reads it.
-    let drive = before.len() == 1 && before.bytes().all(|byte| byte.is_ascii_alphabetic());
-    if drive || before.contains('/') || before.contains('\\') {
-        return None;
-    }
-    let host = before.rsplit_once('@').map_or(before, |(_, host)| host);
-    (!host.is_empty()).then_some((host, true))
 }
 
 #[cfg(test)]
