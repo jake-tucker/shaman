@@ -172,9 +172,7 @@ impl Window {
 
     /// Whether the main view shows the Landing's reading of its machine.
     fn landing_shows_its_machine(&self) -> bool {
-        self.landing_in_view()
-            && self.model.why_no_composer().is_none()
-            && self.model.landing_says_its_machine()
+        self.landing_in_view() && self.model.landing_says_its_machine()
     }
 
     /// Opens the machines to begin on, at the Landing's reading where it is in view and in the Sidebar's head where it

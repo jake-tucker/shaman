@@ -398,14 +398,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .children(pull_request_pill(window, kit))
                 .children(issue_pill(window, kit))
                 .child(composer::composer(window, kit))
-                // With no Session to begin, where one would begin says nothing.
-                .children(
-                    window
-                        .model
-                        .why_no_composer()
-                        .is_none()
-                        .then(|| readings_line(window, kit, layer)),
-                ),
+                .children(readings_line(window, kit, layer)),
         )
 }
 
@@ -538,8 +531,18 @@ fn pull_request_pill(window: &Window, kit: &Kit) -> Option<El> {
 }
 
 /// The readings, one line beneath the composer, each led by its glyph and parted from the next by a dot.
-fn readings_line(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
+///
+/// With no Session to begin, only the machine is said, which is the way to choose another; where one would begin there
+/// says nothing.
+fn readings_line(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let c = &kit.c;
+    let mut readings = readings(window);
+    if window.model.why_no_composer().is_some() {
+        readings.retain(|reading| reading.key == MACHINE_KEY);
+    }
+    if readings.is_empty() {
+        return None;
+    }
     let mut line = row()
         .key("landing-readings")
         .w_full()
@@ -547,7 +550,7 @@ fn readings_line(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .gap(6.0)
         .px(4.0)
         .center_y();
-    for (at, reading) in readings(window).into_iter().enumerate() {
+    for (at, reading) in readings.into_iter().enumerate() {
         if at > 0 {
             let separator = if reading.key == "reading-workspace" {
                 MACHINE_SEPARATOR
@@ -612,7 +615,7 @@ fn readings_line(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             item
         });
     }
-    line
+    Some(line)
 }
 
 /// The machine's reading, the control its list opens at.
