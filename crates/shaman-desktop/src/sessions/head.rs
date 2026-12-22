@@ -1,13 +1,14 @@
 //! The Sidebar's head: the search box by Title, and under it the selector naming what the Sidebar answers for —
-//! Everywhere, all workspaces, or one Workspace — and turning the Outlook ("Look into" this machine and every paired
-//! Remote), with the new-Session affordance beside it.
+//! all workspaces, one machine, or one Workspace — with the new-Session affordance beside it. `/connect` opens the same
+//! menu on the machines to look into instead, which turns the Outlook.
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::keys::KeySurface;
+use shaman_client_model::remotes::machine_label;
 use shaman_client_model::sidebar::SidebarListingScope;
-use shaman_protocol::{Origin, Remote, RemoteStatus};
+use shaman_protocol::{Origin, RemoteStatus};
 
 use super::{SidebarItem, is_origin_unreachable, remote_icon, scope_label};
 use crate::chords::{command_label, list_step, tooltip_with_chord};
@@ -69,30 +70,32 @@ const SEARCH_LABEL: &str = "Search sessions by title";
 /// What the new-Session affordance is called.
 pub(crate) const NEW_SESSION: &str = "New session";
 
-/// What heads the Outlook group at the end of the selector's menu.
+/// What heads the machines `/connect` offers to look into.
 pub(crate) const LOOK_INTO: &str = "Look into";
 
-/// What the Outlook group calls this machine's own Server.
-pub(crate) const THIS_MACHINE: &str = "This machine";
-
-/// The badge marking an Unreachable Remote in the "Look into" group.
+/// The badge marking an Unreachable Remote in the selector's menu.
 pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
 
-/// The pairing action at the end of the "Look into" group.
+/// The pairing action at the end of the selector's menu.
 pub(crate) const PAIR_HINT: &str = "Pair with a machine…";
 
-/// Element key of the Windows-only WSL item in the "Look into" group.
+/// Element key of the Windows-only WSL item in the selector's menu.
 pub(crate) const OUTLOOK_WSL_KEY: &str = "outlook-wsl";
-
-/// What stands between the Remote the Outlook is turned toward and the scope in the selector trigger.
-const REMOTE_SEPARATOR: &str = "›";
 
 /// The key of the selector's entry for `scope`.
 pub(crate) fn scope_key(scope: &SidebarListingScope) -> String {
     match scope {
-        SidebarListingScope::Everywhere => "scope-everywhere".to_owned(),
         SidebarListingScope::AllWorkspaces => "scope-all-workspaces".to_owned(),
-        SidebarListingScope::Workspace(workspace) => format!("scope-{}", workspace.id.0),
+        SidebarListingScope::Origin(Origin::Local) => "scope-this-machine".to_owned(),
+        SidebarListingScope::Origin(Origin::Remote(name)) => format!("scope-remote-{name}"),
+        SidebarListingScope::Workspace {
+            origin: Origin::Local,
+            workspace,
+        } => format!("scope-{}", workspace.id.0),
+        SidebarListingScope::Workspace {
+            origin: Origin::Remote(name),
+            workspace,
+        } => format!("scope-on-{name}-{}", workspace.id.0),
     }
 }
 
@@ -104,29 +107,47 @@ pub(crate) fn outlook_key(outlook: &Origin) -> String {
     }
 }
 
-/// What the selector trigger reads: the scope alone on this machine or under Everywhere, and
-/// `"<remote> › <scope>"` when turned toward a Remote.
-pub(crate) fn trigger_label(window: &Window) -> String {
-    let chosen = window.model.sidebar().scope();
-    let scope = scope_label(window, chosen);
-    if *chosen == SidebarListingScope::Everywhere {
-        return scope;
-    }
-    match window.model.outlook().remote_name() {
-        Some(remote) => format!("{remote} {REMOTE_SEPARATOR} {scope}"),
-        None => scope,
-    }
+/// Whether the Remote `origin` should be marked unreachable in the selector's menu, as its own Server last said or its
+/// catalog stream says since.
+fn remote_unreachable_in_menu(window: &Window, origin: &Origin) -> bool {
+    let unavailable = origin
+        .remote_name()
+        .and_then(|name| window.model.remotes().named(name))
+        .is_some_and(|remote| remote.status == RemoteStatus::Unavailable);
+    unavailable || is_origin_unreachable(window, origin)
 }
 
-/// Whether `remote` should be marked unreachable in the "Look into" menu: the Server's remembered `Unavailable` status,
-/// plus live recovery state while its catalog stream is followed.
-fn remote_unreachable_in_menu(window: &Window, remote: &Remote) -> bool {
-    let origin = Origin::Remote(remote.name.clone());
-    if window.catalog_origins().contains(&origin) {
-        is_origin_unreachable(window, &origin) || remote.status == RemoteStatus::Unavailable
+/// The menu item standing for the machine `origin`: a Remote by its Icon, with what it lets this side do and whether it
+/// is out of reach.
+fn machine_item(window: &Window, origin: &Origin, kit: &Kit) -> MenuItem {
+    let label = machine_label(origin).to_owned();
+    let item = MenuItem::new(label.clone());
+    let Some(remote) = origin.remote_name() else {
+        return item;
+    };
+    let c = &kit.c;
+    let unreachable = remote_unreachable_in_menu(window, origin);
+    let icon_color = if unreachable {
+        c.icon_faint
     } else {
-        remote.status == RemoteStatus::Unavailable
+        c.icon_muted
+    };
+    let mut item = item.lead(icons::glyph(remote_icon(window, remote), 13.0, icon_color));
+    // What it lets this side do stands beneath its name whether it answers or not; one too old to say says nothing.
+    let summary = window.model.access_on(origin).summary();
+    if let Some(summary) = &summary {
+        item = item.description(summary.clone());
     }
+    if unreachable {
+        item = item.badge(UNREACHABLE_BADGE);
+    }
+    if unreachable || summary.is_some() {
+        let spoken = std::iter::once(label)
+            .chain(unreachable.then(|| UNREACHABLE_BADGE.to_owned()))
+            .chain(summary);
+        item = item.a11y_label(spoken.collect::<Vec<_>>().join(", "));
+    }
+    item
 }
 
 /// The head: the search box, then the selector and the affordance beside it.
@@ -240,30 +261,24 @@ fn sidebar_search_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// The selector: what the Sidebar answers for and which Server the Outlook is turned toward, opening a menu of every
-/// scope followed by the "Look into" group.
+/// The selector: what the Sidebar answers for, opening a menu of every scope, or, where `/connect` opened it, of the
+/// machines to look into.
 fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let c = &kit.c;
     let listed = window.model.sidebar();
     let chosen = listed.scope();
-    let outlook = window.model.outlook();
-    let glyph = if *chosen != SidebarListingScope::Everywhere
-        && let Some(remote) = outlook.remote_name()
-    {
-        remote_icon(window, remote)
-    } else {
-        match chosen {
-            SidebarListingScope::Workspace(workspace) => workspace
-                .icon
-                .as_deref()
-                .and_then(shaman_icons::glyph)
-                .unwrap_or(shaman_icons::FOLDER),
-            SidebarListingScope::Everywhere | SidebarListingScope::AllWorkspaces => {
-                shaman_icons::FOLDER
-            }
+    let glyph = match chosen {
+        SidebarListingScope::Workspace { workspace, .. } => workspace
+            .icon
+            .as_deref()
+            .and_then(shaman_icons::glyph)
+            .unwrap_or(shaman_icons::FOLDER),
+        SidebarListingScope::Origin(Origin::Remote(remote)) => remote_icon(window, remote),
+        SidebarListingScope::Origin(Origin::Local) | SidebarListingScope::AllWorkspaces => {
+            shaman_icons::FOLDER
         }
     };
-    let label = trigger_label(window);
+    let label = scope_label(window, chosen);
     let trigger = kit
         .interactive(
             row()
@@ -311,70 +326,45 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .min_width(220.0)
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
         .on_close_tx(Window::dismiss_look_into);
-    for scope in listed.scopes() {
-        let is_chosen = scope == *chosen;
-        let label = scope_label(window, &scope);
-        let key = scope_key(&scope);
-        menu = menu.item(
-            MenuItem::new(label)
-                .key(key)
-                .checked(is_chosen)
-                .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
-                    window.dismiss_look_into(tx);
-                    window.choose_scope(scope.clone());
-                }),
-        );
+    if window.sidebar.look_into.is_some() {
+        let outlook = window.model.outlook();
+        let remotes = window
+            .model
+            .remotes()
+            .listed()
+            .iter()
+            .filter(|remote| remote.status != RemoteStatus::Revoked)
+            .map(|remote| Origin::Remote(remote.name.clone()));
+        menu = menu.group_label(LOOK_INTO);
+        for origin in std::iter::once(Origin::Local).chain(remotes) {
+            menu = menu.item(
+                machine_item(window, &origin, kit)
+                    .key(outlook_key(&origin))
+                    .checked(*outlook == origin)
+                    .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
+                        window.choose_machine(origin.clone(), tx)
+                    }),
+            );
+        }
+    } else {
+        for scope in listed.scopes() {
+            let item = match &scope {
+                SidebarListingScope::Origin(origin) => machine_item(window, origin, kit),
+                SidebarListingScope::AllWorkspaces | SidebarListingScope::Workspace { .. } => {
+                    MenuItem::new(scope_label(window, &scope))
+                }
+            };
+            menu = menu.item(
+                item.key(scope_key(&scope))
+                    .checked(scope == *chosen)
+                    .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
+                        window.dismiss_look_into(tx);
+                        window.choose_scope(scope.clone());
+                    }),
+            );
+        }
     }
-    menu = menu.separator().group_label(LOOK_INTO).item(
-        MenuItem::new(THIS_MACHINE)
-            .key(outlook_key(&Origin::Local))
-            .checked(*outlook == Origin::Local)
-            .on_select_tx(|window: &mut Window, tx: &mut Tx| {
-                window.choose_machine(Origin::Local, tx)
-            }),
-    );
-    for remote in window
-        .model
-        .remotes()
-        .listed()
-        .iter()
-        .filter(|remote| remote.status != RemoteStatus::Revoked)
-    {
-        let origin = Origin::Remote(remote.name.clone());
-        let unreachable = remote_unreachable_in_menu(window, remote);
-        let looks_into = origin.clone();
-        let icon_color = if unreachable {
-            c.icon_faint
-        } else {
-            c.icon_muted
-        };
-        let mut item = MenuItem::new(remote.name.clone())
-            .key(outlook_key(&origin))
-            .lead(icons::glyph(
-                remote_icon(window, &remote.name),
-                13.0,
-                icon_color,
-            ))
-            .checked(*outlook == origin)
-            .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
-                window.choose_machine(origin.clone(), tx)
-            });
-        // What it lets this side do stands beneath its name whether it answers or not; one too old to say says nothing.
-        let summary = window.model.access_on(&looks_into).summary();
-        if let Some(summary) = &summary {
-            item = item.description(summary.clone());
-        }
-        if unreachable {
-            item = item.badge(UNREACHABLE_BADGE);
-        }
-        if unreachable || summary.is_some() {
-            let spoken = std::iter::once(remote.name.clone())
-                .chain(unreachable.then(|| UNREACHABLE_BADGE.to_owned()))
-                .chain(summary);
-            item = item.a11y_label(spoken.collect::<Vec<_>>().join(", "));
-        }
-        menu = menu.item(item);
-    }
+    menu = menu.separator();
     for machine in window.model.machines() {
         let Some(offer) = machine.held_offer() else {
             continue;

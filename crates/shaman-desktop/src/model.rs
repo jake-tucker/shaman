@@ -44,7 +44,6 @@ use shaman_client_model::{
     listing::{SessionListSurface, listed_context},
     notifications::{NotificationCall, NotificationChange},
     remotes::{OutlookLeftRemote, RemoteRenames, RemotesChanged},
-    sidebar::SidebarListingScope,
 };
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
@@ -58,18 +57,6 @@ use crate::os::NotificationPress;
 use crate::run::{Ask, Desktop, Handed, Replier};
 use crate::theme::{self, Form};
 use crate::window::Window;
-
-/// How the Sidebar's scope and listing follow an Outlook turn.
-enum OutlookScopeUpdate {
-    /// Deliberate turn via "Look into": show the new Outlook under "All workspaces".
-    ResetToAllWorkspaces,
-    /// Opening a Session from Everywhere (or another surface): preserve Everywhere via `turn_listing`, otherwise
-    /// reset to "All workspaces" and revisit the new Outlook.
-    PreserveEverywhereFromRow,
-    /// The current Outlook's Remote was removed: keep Everywhere or All workspaces, reset a Workspace scope from the
-    /// removed Remote to All workspaces, and revisit Local.
-    RemovedRemoteToLocal,
-}
 
 impl Window {
     /// The form the window is pinned to paint in, or none, where it paints in the OS's: the one `appearance.mode`
@@ -869,15 +856,15 @@ impl Window {
             ManagedEvent::RemoteRemoved | ManagedEvent::RemoteForbidden(_) => {
                 sidebar.end_origin_recovery(origin);
             }
-            ManagedEvent::RemoteRecovered => sidebar.mark_origin_answering(origin, true),
+            ManagedEvent::RemoteRecovered => sidebar.mark_origin_answering(origin),
             ManagedEvent::SessionCatalogReconciled(_) => {
                 sidebar.mark_origin_catalog_current(origin);
-                sidebar.mark_origin_answering(origin, true);
-                sidebar.take_catalog_event(origin, event, true);
+                sidebar.mark_origin_answering(origin);
+                sidebar.take_catalog_event(origin, event);
             }
             ManagedEvent::RemoteFailed { .. } => sidebar.end_origin(origin),
             _ => {
-                sidebar.take_catalog_event(origin, event, true);
+                sidebar.take_catalog_event(origin, event);
             }
         }
     }
@@ -894,7 +881,7 @@ impl Window {
 
     /// Lands one event of the Server's lifecycle in the model, answering what it owes: the native frame forced into the
     /// form the Settings now pin, where that moved, the Session catalog it carries taken into the Sidebar's listing,
-    /// and any change to paired Remotes carried across the Sidebar, Everywhere, and open Session.
+    /// and any change to paired Remotes carried across the Sidebar and open Session.
     fn take_lifecycle(&mut self, tx: &mut Tx, event: ManagedEvent) -> Vec<Ask> {
         let was = self.pinned();
         let had_settings = self.model.settings_received();
@@ -966,7 +953,7 @@ impl Window {
         }
         self.model
             .sidebar_mut()
-            .take_catalog_event(&Origin::Local, &event, true);
+            .take_catalog_event(&Origin::Local, &event);
         let settings_landed = matches!(event, ManagedEvent::SettingsSnapshot(_));
         let mut applied = match taking::model_event(RuntimeEvent::Lifecycle(event), Instant::now())
         {
@@ -1153,7 +1140,6 @@ impl Window {
                 Some(PathBuf::from(".")),
             ),
             None,
-            OutlookScopeUpdate::RemovedRemoteToLocal,
         );
         self.composing = None;
         self.hand_draft_over(crate::composer::Caret::End);
@@ -1179,7 +1165,7 @@ impl Window {
     /// Carries a pushed `ManagedEvent::Remotes` update across desktop-only state and queues the catalog and listing
     /// reconciliation it owes: purges removed Remotes first, finishes returning to this machine's Landing if the
     /// current Outlook was removed, re-keys renamed Remotes atomically, re-subscribes an open Session on a renamed
-    /// Remote, and joins newly gained Remotes into Everywhere.
+    /// Remote, and joins newly gained Remotes into the Sidebar's listing.
     fn finish_remotes_changed(
         &mut self,
         tx: &mut Tx,
@@ -1282,14 +1268,13 @@ impl Window {
         self.pickers.workspace_menu = None;
     }
 
-    /// Completes turning desktop surfaces (Landing, pickers, Sidebar, pending resolutions) toward `outlook` after
+    /// Completes turning desktop surfaces (Landing, pickers, pending resolutions) toward `outlook` after
     /// the model's Outlook has moved there.
     fn finish_turning_outlook_surfaces(
         &mut self,
         outlook: Origin,
         fallback: (Workspace, Option<PathBuf>),
         remember_checkout: Option<ResolvedCheckout>,
-        scope_update: OutlookScopeUpdate,
     ) {
         self.model.landing_mut().take_new_worktree();
         self.close_pickers_for_outlook_turn();
@@ -1305,68 +1290,17 @@ impl Window {
         self.model
             .workspace_picker_mut()
             .adopt_workspace(workspace.clone());
-        self.model.sidebar_mut().adopt_workspace(workspace);
-        match scope_update {
-            OutlookScopeUpdate::ResetToAllWorkspaces => {
-                self.model
-                    .sidebar_mut()
-                    .choose_scope(SidebarListingScope::AllWorkspaces);
-                self.sidebar.shelf.reset_depth();
-                self.model.sidebar_mut().adopt_outlook(outlook, true);
-            }
-            OutlookScopeUpdate::PreserveEverywhereFromRow => {
-                if *self.model.sidebar().scope() == SidebarListingScope::Everywhere {
-                    self.model.sidebar_mut().turn_listing(outlook);
-                } else {
-                    self.model
-                        .sidebar_mut()
-                        .choose_scope(SidebarListingScope::AllWorkspaces);
-                    self.sidebar.shelf.reset_depth();
-                    self.model.sidebar_mut().adopt_outlook(outlook, true);
-                }
-            }
-            OutlookScopeUpdate::RemovedRemoteToLocal => {
-                if matches!(
-                    self.model.sidebar().scope(),
-                    SidebarListingScope::Workspace(_)
-                ) {
-                    self.model
-                        .sidebar_mut()
-                        .choose_scope(SidebarListingScope::AllWorkspaces);
-                }
-                self.sidebar.shelf.reset_depth();
-                self.model.sidebar_mut().adopt_outlook(outlook, true);
-            }
-        }
+        self.model.sidebar_mut().adopt_workspace(outlook, workspace);
     }
 
-    /// The listings the Sidebar's listing waits on, handed over once. Under Everywhere, feeds the paired Remotes this
-    /// machine's Server has pushed so every participating Origin is listed and its catalog stream reconciled.
+    /// The listings the Sidebar and the notification tracker wait on, handed over once.
     pub(crate) fn listing_asks(&mut self) -> Vec<Ask> {
-        let known = self.model.remotes().listed().to_vec();
-        let sidebar = self.model.sidebar_mut();
-        let mut loaded_everywhere = false;
-        let mut requests = sidebar
-            .take_everywhere_remote_request()
-            .and_then(|request| {
-                loaded_everywhere = true;
-                sidebar.load_everywhere_remotes(request, known)
-            })
-            .unwrap_or_default();
-        requests.extend(sidebar.take_listing_requests());
+        let mut requests = self.model.sidebar_mut().take_listing_requests();
         requests.extend(self.model.take_notification_listing_requests());
-        let catalog_origins = self.catalog_origins();
-        if loaded_everywhere && !catalog_origins.is_empty() {
-            vec![Ask::Runtime(RuntimeRequest::ReconcileCatalogOrigins {
-                catalog_origins,
-                requests,
-            })]
-        } else {
-            requests
-                .into_iter()
-                .map(|request| Ask::Runtime(RuntimeRequest::ListSessions(request)))
-                .collect()
-        }
+        requests
+            .into_iter()
+            .map(|request| Ask::Runtime(RuntimeRequest::ListSessions(request)))
+            .collect()
     }
 
     /// Applies `event` to the model. What it cannot take, a stream's change landing on a Session it no longer holds
@@ -1455,8 +1389,8 @@ impl Window {
     }
 
     /// Turns the Outlook deliberately toward `outlook`, as the Sidebar's "Look into" menu asks: leaves the open
-    /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory),
-    /// shows `outlook`'s listing under "All workspaces", reconciles Remote catalog streams, and lists its Sessions.
+    /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory), and
+    /// reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
     pub(crate) fn turn_outlook(&mut self, outlook: Origin) {
         self.leave_look_into();
         if *self.model.outlook() == outlook {
@@ -1483,7 +1417,6 @@ impl Window {
             // Its Server says where this is, or, not letting this side ask, nowhere.
             (Workspace::directory(PathBuf::from(".")), directory),
             None,
-            OutlookScopeUpdate::ResetToAllWorkspaces,
         );
         let mut asks = vec![owed::turning(self.catalog_origins())];
         asks.extend(owed::owed(turned));
@@ -1504,8 +1437,8 @@ impl Window {
 
     /// Opens `session`, as the reader choosing its row does: the main view is carried into it at once, and its attach
     /// asked for. Where `session` lives on another Server than the current Outlook (such as opening a Remote's Session
-    /// from an Everywhere listing), the Outlook turns toward its Origin first, remembering its Workspace or adopting
-    /// the opened Session's own while keeping Everywhere chosen.
+    /// from the Sidebar), the Outlook turns toward its Origin first, remembering its Workspace or adopting the opened
+    /// Session's own. What the Sidebar is narrowed to is left alone.
     pub(crate) fn open_session(&mut self, session: SessionReference) {
         self.open_session_inner(OpenedFrom::Listing(session));
     }
@@ -1575,12 +1508,7 @@ impl Window {
             };
             self.abandon_uploads_for_draft(&DraftKey::Landing);
             let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())));
-            self.finish_turning_outlook_surfaces(
-                origin,
-                fallback,
-                remember_checkout,
-                OutlookScopeUpdate::PreserveEverywhereFromRow,
-            );
+            self.finish_turning_outlook_surfaces(origin, fallback, remember_checkout);
             asks.push(owed::turning(self.catalog_origins()));
             asks.extend(owed::owed(turned));
         } else {

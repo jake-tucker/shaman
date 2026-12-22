@@ -2336,7 +2336,7 @@ mod tests {
             let mut walked = Vec::new();
             for _ in 0..descriptor.values.named().len() {
                 let next = descriptor
-                    .next_choice(&settings)
+                    .next_choice(&settings, true)
                     .expect("a setting always offers somewhere to step");
                 assert!(
                     apply(descriptor, &mut settings, &pinned_value(&next.mutation()))
@@ -2423,7 +2423,7 @@ mod tests {
                 "one of \"session\", \"off\", or an agent selection".to_owned(),
                 "one of \"shown\" or \"hidden\"".to_owned(),
                 "an integer of at least 24".to_owned(),
-                "one of \"all_workspaces\", \"current_workspace\", or \"everywhere\"".to_owned(),
+                "one of \"everywhere\", \"this_machine\", or \"current_workspace\"".to_owned(),
                 "one of \"detailed\", \"balanced\", or \"compact\"".to_owned(),
                 "one of \"off\" or a whole number of days, at least 1".to_owned(),
                 "one of \"shown\" or \"hidden\"".to_owned(),
@@ -2549,7 +2549,7 @@ mod tests {
         );
         assert_eq!(
             OPEN_STAND_IN
-                .next_choice(&settings)
+                .next_choice(&settings, true)
                 .map(|choice| choice.value),
             Some("folded"),
             "cycling off a value with no neighbours lands on the first named one"
@@ -2634,7 +2634,9 @@ mod tests {
             "so the setting spells it for whatever is drawing it"
         );
         assert_eq!(
-            descriptor.next_choice(&settings).map(|choice| choice.value),
+            descriptor
+                .next_choice(&settings, true)
+                .map(|choice| choice.value),
             Some("session"),
             "and cycling off it returns to the first value the schema names"
         );

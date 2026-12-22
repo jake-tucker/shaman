@@ -878,8 +878,8 @@ fn open_on_studio(session: &SessionSnapshot) -> ClientModel {
     model
 }
 
-/// Nothing follows a Remote's catalog while the Outlook is turned away from
-/// it, outside Everywhere, so its Server may stop and start again unheard:
+/// Nothing follows the catalog of a Remote the listing does not range over
+/// while the Outlook is turned away from it, so its Server may stop and start again unheard:
 /// the next fresh reading of its Session judges what this Client holds there
 /// as after a loss.
 #[test]
@@ -896,36 +896,16 @@ fn a_remote_that_stops_unheard_while_the_outlook_is_turned_away_gives_back_when_
     assert_eq!(model.drafts().text(&key), "Queued there");
 }
 
-/// Everywhere follows every Remote's catalog throughout, so turning away
+/// The listing follows every Remote's catalog throughout, so turning away
 /// from one stops nothing being heard, and its own stream says whether it
 /// went away.
 #[test]
-fn under_everywhere_a_remote_turned_away_from_is_judged_by_its_own_stream() {
+fn a_listed_remote_turned_away_from_is_judged_by_its_own_stream() {
     let session = working();
     let mut model = open_on_studio(&session);
-    let sidebar = model.sidebar_mut();
-    sidebar.choose_scope(crate::sidebar::SidebarListingScope::Everywhere);
-    sidebar.ask_for_sessions();
-    let discovery = sidebar
-        .take_everywhere_remote_request()
-        .expect("Everywhere asks for the paired Remotes first");
-    sidebar
-        .load_everywhere_remotes(
-            discovery,
-            vec![shaman_protocol::Remote {
-                edit_revision: Default::default(),
-                name: "studio".to_owned(),
-                fingerprint: "fingerprint".to_owned(),
-                ways: Vec::new(),
-                status: shaman_protocol::RemoteStatus::Available,
-                icon: None,
-                capabilities: None,
-                posture_ceiling: None,
-                identity: None,
-                network_sharing: Default::default(),
-            }],
-        )
-        .expect("the answer is the one awaited");
+    let _ = model
+        .sidebar_mut()
+        .take_remotes(&[crate::fixtures::paired("studio", "studio-fp")]);
     let key = draft_key(&model, &session);
     let (_, held) = admit(
         &mut model,

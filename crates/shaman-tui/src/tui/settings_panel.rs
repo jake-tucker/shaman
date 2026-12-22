@@ -2196,13 +2196,14 @@ impl SettingsPanel {
     pub(super) fn cycle(
         &mut self,
         settings: &EffectiveSettings,
+        remote_paired: bool,
         inventory: &InventoryHold,
     ) -> Option<SettingMutation> {
         self.forget_said();
         match self.selected(inventory)? {
             Selected::Row(PanelEntry::Setting(descriptor))
             | Selected::Own(_, OwnItem::Setting(descriptor)) => {
-                Some(descriptor.next_choice(settings)?.mutation())
+                Some(descriptor.next_choice(settings, remote_paired)?.mutation())
             }
             Selected::Row(PanelEntry::Provider(provider)) => provider.toggle(settings),
             Selected::Own(provider, OwnItem::Enable) => enablement_change(&provider.entry, true),
@@ -3076,7 +3077,7 @@ mod tests {
             "walking down passes over the heading"
         );
         assert_eq!(
-            panel.cycle(&EffectiveSettings::default(), &inventory),
+            panel.cycle(&EffectiveSettings::default(), false, &inventory),
             Some(SettingMutation::ProviderAcp {
                 provider: ProviderId::new("goose"),
                 pin: AcpProviderPin::Enabled(Some(true)),

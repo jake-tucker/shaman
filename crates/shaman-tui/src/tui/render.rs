@@ -4170,7 +4170,10 @@ fn render_session_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
         }
     }
     if shows_search_and_footer && lines.len() < usize::from(content_height) {
-        let scope = state.session_picker.scope_label();
+        let scope = state
+            .session_picker
+            .scope()
+            .label(&|origin, path| state.workspace_name(origin, path));
         let status = if state.session_picker.is_attaching() {
             "Attaching…"
         } else if state.session_picker.is_deleting() {
@@ -6150,6 +6153,7 @@ fn render_split_settings_panel(
         setting_details::DetailsPane::of(
             focus,
             state.settings(),
+            state.model.remotes().any_paired(),
             state.settings_diagnostics(),
             &paths,
         )
@@ -7631,7 +7635,7 @@ fn sidebar_lines(
     let width = usize::from(content.width);
     let driving = state.sidebar_owns_input();
     let mut lines = vec![sidebar_search_line(state.sidebar.query(), width, theme)];
-    let error = state.model.sidebar().listing().error();
+    let error = state.model.sidebar().error();
     if let Some(error) = error {
         lines.push(Line::styled(
             truncate_to_width(error, width),
@@ -7646,9 +7650,11 @@ fn sidebar_lines(
         .y
         .saturating_add(u16::try_from(lines.len()).unwrap_or_default());
     lines.push(sidebar_selector_line(
-        &state.sidebar.selector(state.model.sidebar(), &|path| {
-            state.workspace_name(state.model.outlook(), path)
-        }),
+        &state
+            .sidebar
+            .selector(state.model.sidebar(), &|origin, path| {
+                state.workspace_name(origin, path)
+            }),
         width,
         driving,
         theme,
@@ -7682,7 +7688,7 @@ fn sidebar_lines(
         state.model.sidebar(),
         capacity,
         state.sidebar_highlight().as_ref(),
-        &|path| state.workspace_name(state.model.outlook(), path),
+        &|origin, path| state.workspace_name(origin, path),
     );
     if entries.is_empty() {
         lines.extend(

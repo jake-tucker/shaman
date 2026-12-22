@@ -115,9 +115,7 @@ pub use provider_management::{
 pub use pull_requests::{WorkAnswer, WorkAsk, WorkInputCommand, WorkTarget};
 pub use relay_overlay::{RelayLoginFollow, RelayRequest};
 pub use serve_overlay::ServeRequest;
-pub use shaman_client_model::listing::{
-    EverywhereListRequest, SessionListRequest, SessionListScope, SessionListSurface,
-};
+pub use shaman_client_model::listing::{SessionListRequest, SessionListScope, SessionListSurface};
 pub use shaman_client_model::{
     chord::Platform, session::AttachFailure, submission::PreparationFailure,
 };

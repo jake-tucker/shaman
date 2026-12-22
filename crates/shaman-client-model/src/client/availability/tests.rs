@@ -421,7 +421,6 @@ fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
             session_id: idle_ref.session_id,
             working_since: Some(SessionTimestamp(100)),
         }),
-        true,
     );
     assert_eq!(
         m.delete_session_refusal(&idle_ref).as_deref(),
@@ -490,7 +489,6 @@ fn delete_session_refusal_clears_when_working_session_with_active_status_finishe
             session_id: finishing_ref.session_id,
             working_since: None,
         }),
-        true,
     );
     assert_eq!(m.delete_session_refusal(&finishing_ref), None);
 

@@ -222,6 +222,7 @@ impl<'a> DetailsPane<'a> {
     pub(super) fn of(
         focus: PanelFocus<'a>,
         settings: &EffectiveSettings,
+        remote_paired: bool,
         diagnostics: &'a [SettingsDiagnostic],
         paths: &WorkspacePaths,
     ) -> Self {
@@ -264,10 +265,15 @@ impl<'a> DetailsPane<'a> {
                 }),
         );
         let account = match (provider, subject) {
-            (Some(provider), _) => Account::Provider(ProviderAccount::new(provider, settings)),
-            (None, FocusSubject::Setting(setting)) => {
-                Account::Setting(SettingAccount::new(setting, settings, pinned))
+            (Some(provider), _) => {
+                Account::Provider(ProviderAccount::new(provider, settings, remote_paired))
             }
+            (None, FocusSubject::Setting(setting)) => Account::Setting(SettingAccount::new(
+                setting,
+                settings,
+                remote_paired,
+                pinned,
+            )),
             (None, subject) => Account::Described(DescribedAccount::of(subject)),
         };
         Self {
@@ -387,7 +393,7 @@ enum Spacing {
 }
 
 impl ProviderAccount {
-    fn new(provider: ProviderFocus, settings: &EffectiveSettings) -> Self {
+    fn new(provider: ProviderFocus, settings: &EffectiveSettings, remote_paired: bool) -> Self {
         let ProviderFocus {
             row,
             enablement,
@@ -412,9 +418,12 @@ impl ProviderAccount {
             settings: rows,
             holds_keys,
             picked: picked.map(|subject| match subject {
-                FocusSubject::Setting(descriptor) => {
-                    Picked::Setting(SettingAccount::new(descriptor, settings, picked_pinned))
-                }
+                FocusSubject::Setting(descriptor) => Picked::Setting(SettingAccount::new(
+                    descriptor,
+                    settings,
+                    remote_paired,
+                    picked_pinned,
+                )),
                 subject => Picked::Described(DescribedAccount::of(subject)),
             }),
         }
@@ -546,6 +555,7 @@ impl SettingAccount {
     fn new(
         descriptor: &'static SettingDescriptor,
         settings: &EffectiveSettings,
+        remote_paired: bool,
         pinned: bool,
     ) -> Self {
         let defaults = EffectiveSettings::default();
@@ -554,6 +564,7 @@ impl SettingAccount {
         let named = descriptor.values.named();
         let mut values = named
             .iter()
+            .filter(|choice| descriptor.offers(choice, settings, remote_paired))
             .map(|choice| AcceptedValue {
                 rows: vec![choice.value.to_owned()],
                 in_force: in_force.as_deref() == Some(choice.value),
@@ -609,7 +620,7 @@ impl SettingAccount {
         drawn.line(self.descriptor.key, width, theme.text.subdued);
     }
 
-    /// What the Setting does, every value it accepts, and then whether the
+    /// What the Setting does, every value on offer, and then whether the
     /// value in force is the reader's pin, where it applies, and what a
     /// Sidekick may do with it.
     fn draw<'a>(&'a self, drawn: &mut DrawnPane<'a>, width: u16, theme: &Theme) {
@@ -740,7 +751,7 @@ mod tests {
     fn every_setting_tags_one_built_in_default_which_is_in_force_until_pinned() {
         let defaults = EffectiveSettings::default();
         for descriptor in SCHEMA {
-            let account = SettingAccount::new(descriptor, &defaults, false);
+            let account = SettingAccount::new(descriptor, &defaults, true, false);
             let tagged = account
                 .values
                 .iter()

@@ -79,13 +79,13 @@ fn the_one_ask(listed: &mut SidebarListing) -> SessionListRequest {
 
 fn titles(listed: &SidebarListing) -> Vec<&str> {
     listed
-        .sessions_in_view()
+        .sessions()
         .into_iter()
         .map(|session| session.title())
         .collect()
 }
 
-/// A listing asked for and answered with `sessions`, on the Local Outlook.
+/// A listing asked for and answered with `sessions`, by this machine alone.
 fn listing_of(sessions: Vec<SessionListItem>) -> SidebarListing {
     let mut listed = SidebarListing::new(workspace("here"));
     listed.ask_for_sessions();
@@ -95,6 +95,37 @@ fn listing_of(sessions: Vec<SessionListItem>) -> SidebarListing {
         Some(ListingLanded::AskedAfresh)
     );
     listed
+}
+
+/// A listing `remotes` have joined, answered by nobody yet and owing no ask.
+fn paired_with(remotes: &[&str]) -> SidebarListing {
+    let mut listed = SidebarListing::new(workspace("here"));
+    listed.take_remotes(&available(remotes));
+    listed
+}
+
+fn available(remotes: &[&str]) -> Vec<Remote> {
+    remotes
+        .iter()
+        .map(|name| remote(name, RemoteStatus::Available))
+        .collect()
+}
+
+fn asked_of(requests: &[SessionListRequest]) -> Vec<&Origin> {
+    requests.iter().map(SessionListRequest::outlook).collect()
+}
+
+/// Answers every ask the listing owes with one Session of each Origin's own,
+/// named after it.
+fn answer_all(listed: &mut SidebarListing) {
+    for request in listed.take_listing_requests() {
+        let name = request
+            .outlook()
+            .remote_name()
+            .unwrap_or("local")
+            .to_owned();
+        listed.load(&request, vec![summary(SessionId::new(), &name, &name)]);
+    }
 }
 
 #[test]
@@ -125,7 +156,7 @@ fn an_ask_is_handed_over_once_and_its_answer_lands_as_the_reader_looking_again()
 }
 
 #[test]
-fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothing() {
+fn a_catalog_moving_has_the_sidebar_catch_up_leaving_the_reader_where_they_are() {
     let kept = SessionId::new();
     let mut listed = listing_of(vec![summary(kept, "Before", "here")]);
     let retitled = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
@@ -135,18 +166,13 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
         icon: None,
     });
 
-    // A closed Sidebar still takes what the change says, but asks nothing:
-    // revealing it asks anyway.
+    // What the change says is taken at once, and the rest asked for: a
+    // catch-up, not the reader looking again.
     assert_eq!(
-        listed.take_catalog_event(&Origin::Local, &retitled, false),
+        listed.take_catalog_event(&Origin::Local, &retitled),
         ListingChange::Retitled
     );
     assert_eq!(titles(&listed), ["After"]);
-    assert!(listed.take_listing_requests().is_empty());
-
-    // A shown one asks again, and the answer is a catch-up, not the reader
-    // looking again.
-    listed.take_catalog_event(&Origin::Local, &retitled, true);
     let request = the_one_ask(&mut listed);
     assert_eq!(
         listed.load(&request, vec![summary(kept, "After", "here")]),
@@ -154,12 +180,12 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
     );
 
     // An Origin the Sidebar does not range over asks for nothing.
-    listed.take_catalog_event(&studio(), &retitled, true);
+    listed.take_catalog_event(&studio(), &retitled);
     assert!(listed.take_listing_requests().is_empty());
 
     // What moves nothing in the catalog moves nothing here.
     assert_eq!(
-        listed.take_catalog_event(&Origin::Local, &ManagedEvent::Connecting, true),
+        listed.take_catalog_event(&Origin::Local, &ManagedEvent::Connecting),
         ListingChange::Unmoved
     );
     assert!(listed.take_listing_requests().is_empty());
@@ -167,15 +193,7 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
 
 #[test]
 fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
-    let mut listed = SidebarListing::new(workspace("here"));
-    listed.choose_scope(SidebarListingScope::Everywhere);
-    listed.ask_for_sessions();
-    let discovery = listed
-        .take_everywhere_remote_request()
-        .expect("Everywhere asks for the paired Remotes first");
-    listed
-        .load_everywhere_remotes(discovery, vec![remote("studio", RemoteStatus::Available)])
-        .expect("the answer is the one awaited");
+    let mut listed = paired_with(&["studio"]);
     assert!(listed.includes_origin(&studio()));
 
     listed.mark_origin_recovering(studio());
@@ -183,7 +201,7 @@ fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
 
     // Answering again is no longer recovering, but what it said stands as
     // no more than that, so it is asked again.
-    listed.mark_origin_answering(&studio(), true);
+    listed.mark_origin_answering(&studio());
     assert!(!listed.is_recovering(&studio()));
     let request = listed
         .take_listing_requests()
@@ -194,7 +212,7 @@ fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
     // The answer to that ask is what it holds now, so answering again asks
     // nothing more.
     listed.load(&request, vec![summary(SessionId::new(), "Remote", "there")]);
-    listed.mark_origin_answering(&studio(), true);
+    listed.mark_origin_answering(&studio());
     assert!(
         listed
             .take_listing_requests()
@@ -207,12 +225,7 @@ fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
 #[test]
 fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
     let mut listed = SidebarListing::new(workspace("here"));
-    listed.choose_scope(SidebarListingScope::Everywhere);
-    listed.ask_for_sessions();
-    let discovery = listed.take_everywhere_remote_request().expect("asked");
-    let requests = listed
-        .load_everywhere_remotes(discovery, vec![remote("studio", RemoteStatus::Available)])
-        .expect("awaited");
+    let requests = listed.take_remotes(&available(&["studio"]));
     let remote_ask = requests
         .into_iter()
         .find(|request| request.outlook() == &studio())
@@ -225,7 +238,7 @@ fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
 
     listed.mark_origin_catalog_current(&studio());
     assert!(listed.is_recovering(&studio()));
-    listed.mark_origin_answering(&studio(), true);
+    listed.mark_origin_answering(&studio());
     assert!(
         listed.take_listing_requests().is_empty(),
         "rows already current ask nothing more"
@@ -239,89 +252,181 @@ fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
 }
 
 #[test]
-fn everywhere_discovers_its_remotes_once_and_a_superseded_answer_is_refused() {
+fn every_reachable_server_is_asked_whatever_the_scope_and_a_remote_no_longer_paired_is_not() {
     let mut listed = SidebarListing::new(workspace("here"));
-    listed.choose_scope(SidebarListingScope::Everywhere);
-    listed.ask_for_sessions();
-    let first = listed.take_everywhere_remote_request().expect("asked");
-    assert!(
-        listed.take_everywhere_remote_request().is_none(),
-        "handed over once"
-    );
-
-    listed.ask_for_sessions();
-    let second = listed
-        .take_everywhere_remote_request()
-        .expect("asked again");
-    assert!(!listed.accepts_everywhere_remotes(first));
-    assert!(
-        listed
-            .load_everywhere_remotes(first, vec![remote("studio", RemoteStatus::Available)])
-            .is_none()
-    );
-
-    let requests = listed
-        .load_everywhere_remotes(
-            second,
-            vec![
-                remote("studio", RemoteStatus::Available),
-                remote("gone", RemoteStatus::Revoked),
-            ],
-        )
-        .expect("the newer answer lands");
-    let origins = requests
-        .iter()
-        .map(|request| request.outlook().clone())
-        .collect::<Vec<_>>();
-    assert_eq!(origins, [Origin::Local, studio()]);
+    let gained = listed.take_remotes(&[
+        remote("studio", RemoteStatus::Available),
+        remote("gone", RemoteStatus::Revoked),
+    ]);
+    assert_eq!(asked_of(&gained), [&studio()]);
     assert_eq!(
         listed.catalog_origins().into_iter().collect::<Vec<_>>(),
         [studio()]
     );
 
-    // Leaving Everywhere gives up a discovery still owed.
-    listed.ask_for_sessions();
-    listed.choose_scope(SidebarListingScope::AllWorkspaces);
-    assert!(listed.take_everywhere_remote_request().is_none());
+    for scope in [
+        SidebarListingScope::AllWorkspaces,
+        SidebarListingScope::Origin(Origin::Local),
+        SidebarListingScope::Origin(studio()),
+        SidebarListingScope::Workspace {
+            origin: studio(),
+            workspace: workspace("there"),
+        },
+    ] {
+        listed.choose_scope(scope);
+        assert!(
+            listed.take_listing_requests().is_empty(),
+            "choosing a scope asks for nothing"
+        );
+        listed.ask_for_sessions();
+        assert_eq!(
+            asked_of(&listed.take_listing_requests()),
+            [&Origin::Local, &studio()]
+        );
+    }
 }
 
 #[test]
-fn turning_toward_another_outlook_asks_it_only_where_the_sidebar_is_shown() {
-    let mut listed = listing_of(vec![summary(SessionId::new(), "Local", "here")]);
+fn a_remote_too_far_apart_leaves_until_it_answers_or_the_reader_looks_again() {
+    let mut listed = paired_with(&["studio"]);
+    listed.end_origin(&studio());
 
-    assert!(!listed.adopt_outlook(studio(), false));
-    assert!(listed.take_listing_requests().is_empty());
+    assert!(
+        listed
+            .take_remotes(&[remote("studio", RemoteStatus::Behind)])
+            .is_empty()
+    );
+    assert!(!listed.includes_origin(&studio()));
     assert_eq!(
-        listed.catalog_origins().into_iter().collect::<Vec<_>>(),
-        [studio()]
+        asked_of(&listed.take_remotes(&available(&["studio"]))),
+        [&studio()],
+        "one answering again joins"
     );
 
-    assert!(listed.adopt_outlook(Origin::Local, true));
-    let request = the_one_ask(&mut listed);
-    assert_eq!(request.outlook(), &Origin::Local);
-    assert_eq!(titles(&listed), ["Local"], "the rows held stand meanwhile");
+    listed.end_origin(&studio());
+    listed.ask_for_sessions();
     assert_eq!(
-        listed.load(&request, vec![summary(SessionId::new(), "Local", "here")]),
-        Some(ListingLanded::AskedAfresh)
+        asked_of(&listed.take_listing_requests()),
+        [&Origin::Local, &studio()],
+        "asking it is what finds it healed"
     );
+}
+
+#[test]
+fn a_scope_on_a_remote_whose_pairing_ends_widens_to_all_workspaces() {
+    let on_studio = || SidebarListingScope::Workspace {
+        origin: studio(),
+        workspace: workspace("there"),
+    };
+    for (scope, widens) in [
+        (SidebarListingScope::Origin(studio()), true),
+        (on_studio(), true),
+        (SidebarListingScope::Origin(Origin::Local), false),
+        (
+            SidebarListingScope::Origin(Origin::Remote("desk".to_owned())),
+            false,
+        ),
+    ] {
+        let mut listed = paired_with(&["studio", "desk"]);
+        listed.choose_scope(scope.clone());
+        listed.end_origin(&studio());
+        let expected = if widens {
+            SidebarListingScope::AllWorkspaces
+        } else {
+            scope
+        };
+        assert_eq!(listed.scope(), &expected);
+    }
+}
+
+#[test]
+fn this_machine_is_a_scope_only_while_a_remote_is_paired() {
+    let mut listed = SidebarListing::new(workspace("here"));
+    listed.seed_scope(InitialSidebarScope::ThisMachine);
+    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+
+    listed.take_remotes(&available(&["studio"]));
+    assert_eq!(
+        listed.scope(),
+        &SidebarListingScope::Origin(Origin::Local),
+        "the Setting stands once there is another machine to tell this one from"
+    );
+
+    listed.end_origin(&studio());
+    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+    listed.take_remotes(&available(&["studio"]));
+    assert_eq!(
+        listed.scope(),
+        &SidebarListingScope::AllWorkspaces,
+        "a scope that fell back stays where it fell"
+    );
+}
+
+#[test]
+fn choosing_all_workspaces_before_a_remote_is_paired_outlasts_the_setting() {
+    let mut listed = SidebarListing::new(workspace("here"));
+    listed.seed_scope(InitialSidebarScope::ThisMachine);
+    listed.choose_scope(SidebarListingScope::AllWorkspaces);
+    listed.take_remotes(&available(&["studio"]));
+    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+}
+
+#[test]
+fn a_renamed_remote_takes_the_scope_with_it() {
+    let desk = Origin::Remote("desk".to_owned());
+    let mut before = remote("studio", RemoteStatus::Available);
+    before.fingerprint = "one".to_owned();
+    let mut after = before.clone();
+    after.name = "desk".to_owned();
+    let renames = crate::remotes::RemoteRenames::from_renamed(&[crate::remotes::RemoteRenamed {
+        from: "studio".to_owned(),
+        to: "desk".to_owned(),
+    }]);
+    for scope_on in [
+        SidebarListingScope::Origin as fn(Origin) -> SidebarListingScope,
+        |origin| SidebarListingScope::Workspace {
+            origin,
+            workspace: workspace("there"),
+        },
+    ] {
+        let mut listed = SidebarListing::new(workspace("here"));
+        listed.take_remotes(std::slice::from_ref(&before));
+        listed.choose_scope(scope_on(studio()));
+        listed.rename_origins(&renames);
+        assert_eq!(listed.scope(), &scope_on(desk.clone()));
+        assert_eq!(listed.origins(), [Origin::Local, desk.clone()]);
+        assert!(
+            listed.take_remotes(std::slice::from_ref(&after)).is_empty(),
+            "it takes part already"
+        );
+    }
 }
 
 #[test]
 fn a_scope_narrowed_to_the_workspace_a_move_left_follows_the_session() {
     let mut listed = SidebarListing::new(workspace("here"));
     listed.seed_scope(InitialSidebarScope::CurrentWorkspace);
-    assert!(listed.is_narrowed());
     let here = workspace("here").id;
 
-    assert!(listed.follow_move(&here, workspace("there")));
+    assert!(listed.follow_move(&Origin::Local, &here, workspace("there")));
     assert_eq!(
         listed.scope(),
-        &SidebarListingScope::Workspace(workspace("there"))
+        &SidebarListingScope::Workspace {
+            origin: Origin::Local,
+            workspace: workspace("there"),
+        }
     );
+
+    // The same path on another machine is another Workspace.
+    assert!(!listed.follow_move(&studio(), &workspace("there").id, workspace("elsewhere")));
 
     // A population chosen any other way is the reader's.
     listed.choose_scope(SidebarListingScope::AllWorkspaces);
-    assert!(!listed.follow_move(&workspace("there").id, workspace("elsewhere")));
+    assert!(!listed.follow_move(
+        &Origin::Local,
+        &workspace("there").id,
+        workspace("elsewhere")
+    ));
     assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
 }
 
@@ -340,7 +445,6 @@ fn rows_a_reconciled_catalog_does_not_name_leave_and_a_deletion_takes_its_row() 
             &ManagedEvent::SessionDeleted(SessionDeleted {
                 session_id: deleted
             }),
-            false,
         ),
         ListingChange::Dropped
     );
@@ -352,7 +456,6 @@ fn rows_a_reconciled_catalog_does_not_name_leave_and_a_deletion_takes_its_row() 
             session_ids: vec![kept],
             checkout_states: Vec::new(),
         }),
-        false,
     );
 
     assert_eq!(titles(&listed), ["Kept"]);
@@ -362,42 +465,12 @@ fn rows_a_reconciled_catalog_does_not_name_leave_and_a_deletion_takes_its_row() 
 fn a_retry_clears_the_complaint_and_asks_the_origin_again() {
     let mut listed = listing_of(Vec::new());
     listed.report_error("the server refused".to_owned());
-    assert_eq!(listed.listing().error(), Some("the server refused"));
+    assert_eq!(listed.error(), Some("the server refused"));
 
     let request = listed.retry_origin(Origin::Local);
 
-    assert!(listed.listing().error().is_none());
+    assert!(listed.error().is_none());
     assert_eq!(request.outlook(), &Origin::Local);
-}
-
-#[test]
-fn a_hidden_sidebar_under_everywhere_keeps_its_merged_listing_warm() {
-    let kept = SessionId::new();
-    let mut listed = SidebarListing::new(workspace("here"));
-    listed.choose_scope(SidebarListingScope::Everywhere);
-    listed.ask_for_sessions();
-    let discovery = listed.take_everywhere_remote_request().expect("asked");
-    let requests = listed
-        .load_everywhere_remotes(discovery, vec![remote("studio", RemoteStatus::Available)])
-        .expect("awaited");
-    for request in requests {
-        listed.load(&request, vec![summary(kept, "Kept", "here")]);
-    }
-
-    let retitled = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
-        session_id: kept,
-        title: "Renamed".to_owned(),
-        title_pending: false,
-        icon: None,
-    });
-    listed.take_catalog_event(&studio(), &retitled, false);
-
-    let request = the_one_ask(&mut listed);
-    assert_eq!(
-        request.outlook(),
-        &studio(),
-        "Everywhere asks though hidden"
-    );
 }
 
 // ---- The shelves ----
@@ -486,26 +559,84 @@ mod shelves {
         );
     }
 
+    fn labels(listed: &SidebarListing) -> Vec<String> {
+        listed
+            .scopes()
+            .iter()
+            .map(|scope| {
+                scope.label(&|_, path| path.file_name().unwrap().to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_selector_offers_everywhere_all_workspaces_then_each_workspace_by_path_and_the_scope_narrows()
-     {
+    fn with_no_remote_the_selector_offers_all_workspaces_then_each_by_path_and_the_scope_narrows() {
         let mut listed = holding(vec![
             dated("in b", "b", 1, 1, None),
             dated("in a", "a", 2, 2, None),
         ]);
-        let scopes = listed.scopes();
-        let named = scopes
-            .iter()
-            .map(|scope| {
-                scope.label(&|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(named, ["Everywhere", "All workspaces", "a", "b", "here"]);
-        listed.choose_scope(scopes[3].clone());
+        assert_eq!(labels(&listed), ["All workspaces", "a", "b", "here"]);
+        listed.choose_scope(listed.scopes()[2].clone());
         let settlement = Settlement::new(AutoSettle::Off, SessionTimestamp(10));
         assert_eq!(titles(listed.active(settlement)), ["in b"]);
+        assert_eq!(
+            labels(&listed),
+            ["All workspaces", "a", "b", "here"],
+            "narrowing takes nothing off the selector"
+        );
         listed.choose_scope(SidebarListingScope::AllWorkspaces);
         assert_eq!(titles(listed.active(settlement)), ["in a", "in b"]);
+    }
+
+    #[test]
+    fn with_remotes_the_selector_offers_each_machine_then_each_machines_workspaces() {
+        let mut listed = super::paired_with(&["studio", "desk"]);
+        listed.ask_for_sessions();
+        super::answer_all(&mut listed);
+        assert_eq!(
+            labels(&listed),
+            [
+                "All workspaces",
+                "This machine",
+                "studio",
+                "desk",
+                "here",
+                "local",
+                "studio › studio",
+                "desk › desk",
+            ]
+        );
+
+        let settlement = Settlement::new(AutoSettle::Off, SessionTimestamp(10));
+        for (choice, rows) in [
+            (1, vec!["local"]),
+            (2, vec!["studio"]),
+            (4, vec![]),
+            (7, vec!["desk"]),
+        ] {
+            listed.choose_scope(listed.scopes()[choice].clone());
+            assert_eq!(titles(listed.active(settlement)), rows);
+        }
+    }
+
+    #[test]
+    fn one_path_on_two_machines_is_two_workspaces() {
+        let mut listed = super::paired_with(&["studio"]);
+        listed.ask_for_sessions();
+        for request in listed.take_listing_requests() {
+            let title = request
+                .outlook()
+                .remote_name()
+                .unwrap_or("local")
+                .to_owned();
+            listed.load(&request, vec![dated(&title, "shaman", 1, 1, None)]);
+        }
+        let settlement = Settlement::new(AutoSettle::Off, SessionTimestamp(10));
+        listed.choose_scope(SidebarListingScope::Workspace {
+            origin: super::studio(),
+            workspace: workspace("shaman"),
+        });
+        assert_eq!(titles(listed.active(settlement)), ["studio"]);
     }
 
     #[test]
@@ -517,69 +648,20 @@ mod shelves {
 }
 
 #[test]
-fn a_remote_the_server_says_it_gained_joins_everywhere_and_is_asked_for_its_sessions() {
-    let mut listed = SidebarListing::new(workspace("here"));
+fn a_remote_the_server_says_it_gained_joins_and_is_the_only_one_asked() {
+    let mut listed = paired_with(&["studio"]);
     let laptop = Origin::Remote("laptop".to_owned());
-    let mut gained = remote("laptop", RemoteStatus::Available);
-    gained.fingerprint = "laptop's".to_owned();
 
-    // Outside Everywhere a Remote gained is listed nowhere here.
-    assert!(
-        listed
-            .take_remotes(std::slice::from_ref(&gained))
-            .is_empty()
-    );
-    assert!(!listed.includes_origin(&laptop));
-
-    listed.choose_scope(SidebarListingScope::Everywhere);
-    listed.ask_for_sessions();
-    let discovery = listed.take_everywhere_remote_request().expect("asked");
-    let studio_listed = remote("studio", RemoteStatus::Available);
-    // A Remotes push landing while Everywhere's read is pending supersedes the
-    // stale discovery reply instead of being dropped.
-    let pushed = listed.take_remotes(&[studio_listed.clone(), gained.clone()]);
-    assert_eq!(
-        pushed
-            .iter()
-            .map(SessionListRequest::outlook)
-            .collect::<Vec<_>>(),
-        [
-            &Origin::Local,
-            &Origin::Remote("studio".to_owned()),
-            &laptop,
-        ],
-        "the pushed listing satisfies Everywhere immediately"
-    );
-    assert!(
-        listed
-            .load_everywhere_remotes(discovery, vec![studio_listed.clone()])
-            .is_none(),
-        "the stale discovery reply cannot overwrite the newer push"
-    );
+    let asked = listed.take_remotes(&available(&["studio", "laptop"]));
+    assert_eq!(asked_of(&asked), [&laptop]);
     assert!(listed.includes_origin(&laptop));
     assert!(listed.catalog_origins().contains(&laptop));
     assert!(
         listed
-            .take_remotes(&[studio_listed.clone(), gained.clone()])
+            .take_remotes(&available(&["studio", "laptop"]))
             .is_empty(),
         "a Remote taking part already is asked nothing again"
     );
-
-    // A second Remote paired afterwards joins and is the only one asked.
-    let mut desk = remote("desk", RemoteStatus::Available);
-    desk.fingerprint = "desk's".to_owned();
-    let desk_origin = Origin::Remote("desk".to_owned());
-    let asked = listed.take_remotes(&[studio_listed, gained, desk]);
-    assert_eq!(
-        asked
-            .iter()
-            .map(SessionListRequest::outlook)
-            .collect::<Vec<_>>(),
-        [&desk_origin],
-        "only the Remote gained is asked for its Sessions"
-    );
-    assert!(listed.includes_origin(&desk_origin));
-    assert!(listed.catalog_origins().contains(&desk_origin));
 }
 
 #[test]

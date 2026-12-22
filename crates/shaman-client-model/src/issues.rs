@@ -91,7 +91,7 @@ mod tests;
 /// What the browser is called.
 pub const ISSUES: &str = "Issues";
 /// This machine's own Server, beside the Remotes by their names.
-pub const THIS_MACHINE: &str = "This machine";
+pub use crate::remotes::THIS_MACHINE;
 /// What anything read and not yet answered says meanwhile.
 pub const READING: &str = "Reading…";
 /// What an issue read in the inbox and not yet whole says meanwhile.

@@ -17,6 +17,15 @@ use shaman_protocol::{Origin, Remote, RemoteStatus, SessionReference};
 
 use crate::pairings::Pairings;
 
+/// What every surface naming a machine calls the Client's own.
+pub const THIS_MACHINE: &str = "This machine";
+
+/// What a surface naming the machine a Server runs on calls it: the Client's
+/// own as such, and a Remote by its name.
+pub fn machine_label(origin: &Origin) -> &str {
+    origin.remote_name().unwrap_or(THIS_MACHINE)
+}
+
 /// An atomic batch of Remote renames applied in a single pass so coalesced
 /// chains (e.g. `b -> a, a -> c`) and swaps (`a <-> b`) never clobber one
 /// another.
@@ -300,6 +309,13 @@ impl KnownRemotes {
     /// The Remotes as the Server last listed them, none until it has.
     pub fn listed(&self) -> &[Remote] {
         self.listed.as_deref().unwrap_or_default()
+    }
+
+    /// Whether any Pairing stands, reachable or not.
+    pub fn any_paired(&self) -> bool {
+        self.listed()
+            .iter()
+            .any(|remote| remote.status != RemoteStatus::Revoked)
     }
 
     /// Whether the Server has listed its Remotes yet.

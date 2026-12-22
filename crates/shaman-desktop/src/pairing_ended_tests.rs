@@ -3,7 +3,7 @@
 //! (spec E14, #891).
 
 use rune::{Key, KeyEvent, Mods, Runtime};
-use shaman_client_model::{draft::DraftKey, events::ManagedEvent, sidebar::SidebarListingScope};
+use shaman_client_model::{draft::DraftKey, events::ManagedEvent};
 use shaman_client_runtime::RuntimeEvent;
 use shaman_protocol::{
     ApprovalId, Origin, RemoteStatus, SessionReference, SessionStandingInputs, TurnStatus,
@@ -352,8 +352,8 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
             "incompatible Remote does not spin in catalog_origins"
         );
 
-        // Opening the scope/outlook menu still lists studio under Look into.
-        press(&mut rt, "sidebar-scope");
+        // `/connect` still lists studio.
+        rt.update(|w, tx| w.look_into(tx));
         settle(&mut rt);
         assert!(
             find(&rt, "outlook-remote-studio").is_some(),
@@ -438,21 +438,17 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
                 fixtures::remote("laptop", "bb", RemoteStatus::Available),
             ])),
         );
-        // Set Everywhere scope and populate rows on Local and studio, plus a standing Notification on studio.
+        // Populate rows on Local and studio, plus a standing Notification on studio.
         let now = rt.state.sidebar.clock.now();
         let local_session = fixtures::session();
         let studio_session = fixtures::session();
         let studio_ref = SessionReference::new(studio.clone(), studio_session.id);
         let local_snap = fixtures::snapshot(&local_session, "Local active work");
 
-        rt.update({
-            let studio = studio.clone();
-            let local_session = local_session.clone();
-            let studio_session = studio_session.clone();
-            move |w, _| {
-                w.choose_scope(SidebarListingScope::Everywhere);
-                let _ = (studio, local_session, studio_session);
-            }
+        rt.update(|w, _| {
+            w.model.sidebar_mut().ask_for_sessions();
+            let asks = w.listing_asks();
+            w.reply(asks);
         });
         settle(&mut rt);
         let mut all_requests = Vec::new();
@@ -514,7 +510,7 @@ fn pairing_ended_while_outlook_is_elsewhere_drops_rows_withdraws_notifications_a
         let studio_row = crate::sessions::key_of(&studio_ref);
         assert!(
             find(&rt, &studio_row).is_some(),
-            "{case}: studio row is listed in Everywhere before ending"
+            "{case}: studio row is listed before ending"
         );
         assert_eq!(
             recorded.notifications.standing().len(),

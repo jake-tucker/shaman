@@ -1725,8 +1725,9 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
         &mut model,
         crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
     );
-    model.sidebar_mut().adopt_outlook(studio_origin(), true);
-    let remote_requests = model.sidebar_mut().take_listing_requests();
+    let remote_requests = model
+        .sidebar_mut()
+        .take_remotes(&[crate::fixtures::paired("studio", "studio-fp")]);
     model
         .sidebar_mut()
         .load(&remote_requests[0], vec![listed(true), listed(true)]);
@@ -1798,7 +1799,6 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
         &mut model,
         crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
     );
-    model.sidebar_mut().adopt_outlook(studio_origin(), true);
 
     // c1: The listed local Session finishes via SessionWorkingChanged { working_since: None }.
     // Its stale `status == SessionStatus::Active` on the listed row must NOT keep it counted.
@@ -1922,7 +1922,6 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
         &mut model,
         crate::entrance::ReaderAct::TurnOutlook(studio_origin()),
     );
-    model.sidebar_mut().adopt_outlook(studio_origin(), true);
     crate::fixtures::apply(
         &mut model,
         crate::entrance::ClientEvent::Lifecycle {

@@ -15,7 +15,6 @@ use shaman_client_model::{
     draft::DraftKey,
     entrance::{ClientEvent, ReaderAct},
     keys::{FocusedSurface, KeySurface},
-    sidebar::SidebarListingScope,
 };
 use shaman_managed_client::channel::Channel;
 use shaman_protocol::{SessionTimestamp, Workspace};
@@ -459,14 +458,7 @@ impl Window {
     pub(crate) fn take_opening(&mut self) {
         let opening = layout::opening(Some(self.model.settings()), self.platform);
         self.panes.reopen(opening.panes);
-        let sidebar = self.model.sidebar_mut();
-        let before = sidebar.scope().clone();
-        sidebar.seed_scope(opening.scope);
-        // Everywhere is listed Origin by Origin, so the window's first ask, made before the Settings arrived, is made
-        // again as Everywhere asks it; a narrower scope draws from the one listing already asked for.
-        if *sidebar.scope() != before && *sidebar.scope() == SidebarListingScope::Everywhere {
-            sidebar.ask_for_sessions();
-        }
+        self.model.sidebar_mut().seed_scope(opening.scope);
     }
 
     /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, a picker dialog, a
@@ -1522,7 +1514,7 @@ mod tests {
     #[test]
     fn every_part_of_the_opening_value_is_what_the_window_opens_with() {
         let mut opening = layout::opening(None, Platform::current());
-        opening.scope = SidebarScope::Everywhere;
+        opening.scope = SidebarScope::CurrentWorkspace;
         opening.pinned = Some(Form::Dark);
         opening.panes.aside.set_open(false);
         let mut opened = Opening::new().os(Form::Light).opened_as(opening).open();
@@ -1530,9 +1522,11 @@ mod tests {
             opened.rt.frame(0.5);
         }
         let window = &opened.rt.state;
-        assert_eq!(
-            window.model.sidebar().scope(),
-            &SidebarListingScope::Everywhere,
+        assert!(
+            matches!(
+                window.model.sidebar().scope(),
+                SidebarListingScope::Workspace { .. }
+            ),
             "the scope"
         );
         assert_eq!(window.pinned(), Some(Form::Dark));
@@ -1570,13 +1564,23 @@ mod tests {
     #[test]
     fn the_window_opens_under_each_setting_of_scope() {
         for (setting, scope) in [
+            (SidebarScope::Everywhere, SidebarListingScope::AllWorkspaces),
             (
-                SidebarScope::AllWorkspaces,
-                SidebarListingScope::AllWorkspaces,
+                SidebarScope::ThisMachine,
+                SidebarListingScope::Origin(shaman_protocol::Origin::Local),
             ),
-            (SidebarScope::Everywhere, SidebarListingScope::Everywhere),
         ] {
-            let rt = opened_under(|settings| settings.sidebar.initial_scope = setting);
+            let mut rt = opened_under(|settings| settings.sidebar.initial_scope = setting);
+            rt.update(|window, _| {
+                crate::fixtures::remotes(
+                    window,
+                    vec![crate::fixtures::remote(
+                        "studio",
+                        "aa",
+                        shaman_protocol::RemoteStatus::Available,
+                    )],
+                );
+            });
             assert_eq!(rt.state.model.sidebar().scope(), &scope, "{setting:?}");
         }
         let rt = opened_under(|settings| {
@@ -1585,38 +1589,11 @@ mod tests {
         assert!(
             matches!(
                 rt.state.model.sidebar().scope(),
-                SidebarListingScope::Workspace(workspace)
+                SidebarListingScope::Workspace { workspace, .. }
                     if workspace.path == crate::testing::absolute_root()
             ),
             "the Workspace the window stands in: {:?}",
             rt.state.model.sidebar().scope()
-        );
-    }
-
-    #[test]
-    fn under_everywhere_the_window_asks_for_this_machines_sessions_again_as_everywhere_asks() {
-        use shaman_client_runtime::RuntimeRequest;
-        let mut rt = Opening::new().open().rt;
-        let (replier, mut replies) = shaman_client_runtime::replies();
-        land(&mut rt, crate::start::StartEvent::Running(replier));
-        let _ = crate::testing::asked(&mut replies);
-        land(&mut rt, answered());
-        land(
-            &mut rt,
-            settings_as(|settings| settings.sidebar.initial_scope = SidebarScope::Everywhere),
-        );
-        let asks = crate::testing::asked(&mut replies);
-        assert!(
-            asks.iter().any(|ask| matches!(
-                ask,
-                crate::run::Ask::Runtime(RuntimeRequest::ListSessions(request))
-                    if *request.outlook() == shaman_protocol::Origin::Local
-            )),
-            "this machine's Sessions are listed under Everywhere: {asks:?}"
-        );
-        assert_eq!(
-            rt.state.model.sidebar().everywhere_origins(),
-            [shaman_protocol::Origin::Local]
         );
     }
 
@@ -1642,10 +1619,14 @@ mod tests {
         one.update(move |window, _| {
             window.panes.sidebar.set_width(dragged);
             window.panes.toggle_aside();
+            let workspace = window.model.landing().workspace().clone();
             window
                 .model
                 .sidebar_mut()
-                .choose_scope(SidebarListingScope::Everywhere);
+                .choose_scope(SidebarListingScope::Workspace {
+                    origin: shaman_protocol::Origin::Local,
+                    workspace,
+                });
             crate::fixtures::turned(window, shaman_protocol::Origin::Remote("studio".to_owned()));
             window.leave_session();
         });

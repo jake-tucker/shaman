@@ -1153,6 +1153,17 @@ impl SettingChoice {
     pub fn mutation(&self) -> SettingMutation {
         (self.build_mutation)()
     }
+
+    /// Whether this choice tells one machine's work from another's, which says
+    /// nothing until a Remote is paired.
+    fn takes_a_remote(&self) -> bool {
+        matches!(
+            self.mutation(),
+            SettingMutation::SidebarInitialScope {
+                value: Some(SidebarScope::ThisMachine),
+            }
+        )
+    }
 }
 
 impl SettingDescriptor {
@@ -1182,17 +1193,39 @@ impl SettingDescriptor {
         }
     }
 
+    /// Whether a settings panel offers `choice`, given whether a Remote is
+    /// paired. A choice that says nothing without one is left out, save while
+    /// it is the value in force: a Config Document may pin it regardless, and
+    /// a row shows what it holds.
+    pub fn offers(
+        &self,
+        choice: &SettingChoice,
+        settings: &EffectiveSettings,
+        remote_paired: bool,
+    ) -> bool {
+        remote_paired
+            || !choice.takes_a_remote()
+            || self
+                .effective(settings)
+                .is_some_and(|held| held.value == choice.value)
+    }
+
     /// The named choice one step on from the one in force, wrapping past the
-    /// last, which is how a reader cycles a Setting through its values. A value
-    /// the schema does not name has no neighbours, so the first choice is where
-    /// the step lands instead.
-    pub fn next_choice(&self, settings: &EffectiveSettings) -> Option<&'static SettingChoice> {
+    /// last, which is how a reader cycles a Setting through the values a panel
+    /// [offers](Self::offers). A value the schema does not name has no
+    /// neighbours, so the first choice is where the step lands instead.
+    pub fn next_choice(
+        &self,
+        settings: &EffectiveSettings,
+        remote_paired: bool,
+    ) -> Option<&'static SettingChoice> {
         let named = self.values.named();
-        let index = match self.effective_index(settings) {
-            Some(current) => (current + 1) % named.len(),
-            None => 0,
-        };
-        named.get(index)
+        let first = self
+            .effective_index(settings)
+            .map_or(0, |current| current + 1);
+        (0..named.len())
+            .map(|step| &named[(first + step) % named.len()])
+            .find(|choice| self.offers(choice, settings, remote_paired))
     }
 
     /// What the values the schema does not name are, phrased to stand last in
@@ -1979,10 +2012,20 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
-                value: "all_workspaces",
+                value: "everywhere",
+                plain: Some(PlainWords {
+                    words: "All workspaces",
+                    meaning: "Every workspace on every machine you can reach",
+                }),
+                build_mutation: || SettingMutation::SidebarInitialScope {
+                    value: Some(SidebarScope::Everywhere),
+                },
+            },
+            SettingChoice {
+                value: "this_machine",
                 plain: None,
                 build_mutation: || SettingMutation::SidebarInitialScope {
-                    value: Some(SidebarScope::AllWorkspaces),
+                    value: Some(SidebarScope::ThisMachine),
                 },
             },
             SettingChoice {
@@ -1990,13 +2033,6 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 plain: None,
                 build_mutation: || SettingMutation::SidebarInitialScope {
                     value: Some(SidebarScope::CurrentWorkspace),
-                },
-            },
-            SettingChoice {
-                value: "everywhere",
-                plain: None,
-                build_mutation: || SettingMutation::SidebarInitialScope {
-                    value: Some(SidebarScope::Everywhere),
                 },
             },
         ]),

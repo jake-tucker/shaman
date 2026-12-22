@@ -4183,42 +4183,52 @@ fn space_cycles_a_setting_forward_and_wraps_past_the_last_value() {
     );
 }
 
+/// This machine is a scope only beside another one, so the row steps past it
+/// until a Remote is paired.
 #[test]
-fn the_sidebar_scope_row_cycles_through_all_workspaces_current_workspace_and_everywhere() {
+fn the_sidebar_scope_row_offers_this_machine_only_while_a_remote_is_paired() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_panel(&mut application);
-    focus_setting(&mut application, "sidebar.initialScope");
+    for (remotes, cycle) in [
+        (
+            Vec::new(),
+            vec![SidebarScope::CurrentWorkspace, SidebarScope::Everywhere],
+        ),
+        (
+            vec![crate::tui_rendering::support::remote_granting(
+                "studio", None,
+            )],
+            vec![
+                SidebarScope::ThisMachine,
+                SidebarScope::CurrentWorkspace,
+                SidebarScope::Everywhere,
+            ],
+        ),
+    ] {
+        let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+        crate::tui_rendering::support::deliver_remotes(&mut application, remotes);
+        open_panel(&mut application);
+        focus_setting(&mut application, "sidebar.initialScope");
 
-    assert_eq!(
-        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
-        MutatesSetting(SettingMutation::SidebarInitialScope {
-            value: Some(SidebarScope::CurrentWorkspace),
-        })
-    );
-    deliver_snapshot(
-        &mut application,
-        with_sidebar_scope(SidebarScope::CurrentWorkspace),
-        &["sidebar.initialScope"],
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
-        MutatesSetting(SettingMutation::SidebarInitialScope {
-            value: Some(SidebarScope::Everywhere),
-        })
-    );
-    deliver_snapshot(
-        &mut application,
-        with_sidebar_scope(SidebarScope::Everywhere),
-        &["sidebar.initialScope"],
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
-        MutatesSetting(SettingMutation::SidebarInitialScope {
-            value: Some(SidebarScope::AllWorkspaces),
-        }),
-        "the third value wraps to the first"
-    );
+        let details = pane(&application);
+        assert_eq!(
+            details
+                .iter()
+                .any(|row| row.to_lowercase() == "○ this machine"),
+            cycle.contains(&SidebarScope::ThisMachine),
+            "the pane lists what the row steps through: {details:#?}"
+        );
+        for next in cycle {
+            assert_eq!(
+                press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+                MutatesSetting(SettingMutation::SidebarInitialScope { value: Some(next) })
+            );
+            deliver_snapshot(
+                &mut application,
+                with_sidebar_scope(next),
+                &["sidebar.initialScope"],
+            );
+        }
+    }
 }
 
 #[test]

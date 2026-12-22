@@ -660,26 +660,44 @@ fn listed_item(pending: bool) -> SessionListItem {
 /// listings that was.
 fn answer_sidebar(model: &mut ClientModel, sessions: &[SessionListItem]) -> usize {
     let asked = model.sidebar_mut().take_listing_requests();
+    answer(model, asked, sessions)
+}
+
+/// Answers each of `asked` made of "studio" with `sessions`, and this
+/// machine's with none.
+fn answer(
+    model: &mut ClientModel,
+    asked: Vec<crate::listing::SessionListRequest>,
+    sessions: &[SessionListItem],
+) -> usize {
+    let mut of_studio = 0;
     for request in &asked {
-        assert_eq!(request.outlook(), &studio());
-        model.sidebar_mut().load(request, sessions.to_vec());
+        let held = if request.outlook() == &studio() {
+            of_studio += 1;
+            sessions.to_vec()
+        } else {
+            Vec::new()
+        };
+        model.sidebar_mut().load(request, held);
     }
-    asked.len()
+    of_studio
 }
 
 #[test]
 fn rows_of_a_remote_that_is_paused_go_and_come_back_once_it_allows_them() {
     let mut model = toward_studio(PeerGrantPreset::Full.grant());
-    model
+    let joined = model
         .sidebar_mut()
-        .choose_scope(SidebarListingScope::AllWorkspaces);
-    model.sidebar_mut().adopt_outlook(studio(), true);
-    assert_eq!(answer_sidebar(&mut model, &[listed_item(false)]), 1);
-    assert_eq!(model.sidebar().sessions_in_view().len(), 1);
+        .take_remotes(&[granting(PeerGrantPreset::Full.grant())]);
+    assert_eq!(answer(&mut model, joined, &[listed_item(false)]), 1);
+    assert_eq!(model.sidebar().sessions().len(), 1);
 
     grants(&mut model, PeerGrant::new([], PostureCeiling::Routine));
     assert!(!model.access_on(&studio()).reads());
-    assert!(model.sidebar().sessions_in_view().is_empty());
+    assert!(model.sidebar().sessions().is_empty());
+    model
+        .sidebar_mut()
+        .choose_scope(SidebarListingScope::Origin(studio()));
     assert_eq!(model.sidebar().empty_reading(false), None);
     model.sidebar_mut().ask_for_sessions();
     assert_eq!(answer_sidebar(&mut model, &[]), 0, "nothing is asked of it");
@@ -687,7 +705,7 @@ fn rows_of_a_remote_that_is_paused_go_and_come_back_once_it_allows_them() {
 
     grants(&mut model, PeerGrantPreset::Full.grant());
     assert_eq!(answer_sidebar(&mut model, &[listed_item(false)]), 1);
-    assert_eq!(model.sidebar().sessions_in_view().len(), 1);
+    assert_eq!(model.sidebar().sessions().len(), 1);
 }
 
 /// "studio"'s catalog, read whole, holding `sessions`.
@@ -949,8 +967,13 @@ fn a_session_that_may_only_be_read_is_neither_settled_stopped_moved_nor_deleted(
 #[test]
 fn what_a_remote_allows_goes_with_it_as_it_is_renamed() {
     let mut model = toward_studio(PeerGrant::new([], PostureCeiling::Ask));
-    model.sidebar_mut().adopt_outlook(studio(), true);
-    let _ = answer_sidebar(&mut model, &[]);
+    let joined = model
+        .sidebar_mut()
+        .take_remotes(&[granting(PeerGrant::new([], PostureCeiling::Ask))]);
+    assert!(
+        joined.is_empty(),
+        "nothing is asked of a Remote that is paused"
+    );
     let renamed = Remote {
         name: "atelier".to_owned(),
         ..granting(PeerGrant::new([], PostureCeiling::Ask))
@@ -964,7 +987,8 @@ fn what_a_remote_allows_goes_with_it_as_it_is_renamed() {
     );
     assert!(model.access_on(&studio()).reads(), "nothing goes by it now");
     model.sidebar_mut().ask_for_sessions();
-    assert!(model.sidebar_mut().take_listing_requests().is_empty());
+    let asked = model.sidebar_mut().take_listing_requests();
+    assert!(asked.iter().all(|ask| ask.outlook() == &Origin::Local));
 }
 
 #[test]

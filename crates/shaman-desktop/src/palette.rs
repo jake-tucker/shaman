@@ -695,7 +695,7 @@ impl Window {
     }
 
     /// Carries out `"Choose sidebar scope"` (`SemanticCommandId::SidebarScopeChoose`): opens the Sidebar or its peek
-    /// and opens its scope & Outlook selector menu.
+    /// and opens its scope selector.
     pub(crate) fn choose_sidebar_scope(&mut self, tx: &mut Tx) {
         self.leave_aside();
         self.model.close_subagent_picker();

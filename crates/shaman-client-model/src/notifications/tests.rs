@@ -1438,7 +1438,10 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
     // Narrow the Sidebar to ws-a, hide it (never ask Sidebar), and turn Outlook to a Remote.
     model
         .sidebar_mut()
-        .choose_scope(SidebarListingScope::Workspace(workspace("ws-a")));
+        .choose_scope(SidebarListingScope::Workspace {
+            origin: Origin::Local,
+            workspace: workspace("ws-a"),
+        });
     assert!(model.notification_catalog_origins().is_empty());
 
     // Push paired Remotes BEFORE asking to hold paired Remote catalogs (TUI default):

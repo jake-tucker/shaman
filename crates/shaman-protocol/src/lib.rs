@@ -2328,13 +2328,13 @@ pub enum AsideVisibility {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarScope {
-    /// The reader's whole body of work, whichever Workspace it is rooted in.
+    /// Every Workspace on every Server the client can reach.
     #[default]
-    AllWorkspaces,
-    /// Only the Workspace the client itself runs in.
-    CurrentWorkspace,
-    /// Every Workspace on every Origin the client can reach.
     Everywhere,
+    /// Every Workspace on the reader's own Server alone.
+    ThisMachine,
+    /// Only the Workspace the Landing opens on.
+    CurrentWorkspace,
 }
 
 /// When a Session settles on its own, having been left alone long enough.

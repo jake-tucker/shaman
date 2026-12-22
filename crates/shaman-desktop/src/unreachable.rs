@@ -78,7 +78,7 @@ fn banner_reading(window: &Window) -> Option<BannerReading> {
 
 /// Banner reading for an arbitrary `origin` (used by dialogs targeting a
 /// Session or Workspace on a Remote other than the current Outlook, e.g. from
-/// an Everywhere listing).
+/// the Sidebar).
 fn banner_reading_for_origin(
     window: &Window,
     origin: &shaman_protocol::Origin,

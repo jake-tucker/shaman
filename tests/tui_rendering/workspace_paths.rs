@@ -329,12 +329,15 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                 )))
                 .unwrap();
             if command == SemanticCommandId::SessionList {
-                transition = application
-                    .handle_terminal_event(Event::Key(KeyEvent::new(
-                        KeyCode::Char('a'),
-                        KeyModifiers::CONTROL,
-                    )))
-                    .unwrap();
+                // Past every Workspace and this machine's, to the Remote's own.
+                for _ in 0..3 {
+                    transition = application
+                        .handle_terminal_event(Event::Key(KeyEvent::new(
+                            KeyCode::Char('a'),
+                            KeyModifiers::CONTROL,
+                        )))
+                        .unwrap();
+                }
             }
             let snapshot = crate::tui_rendering::support::navigable_session_snapshot(
                 id,
@@ -416,20 +419,11 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                         result: Ok(shaman::protocol::ResolvedWorkspace::directory(request.path)),
                     })
                     .unwrap();
-                let ApplicationTransition::ListSessions(request) = application
-                    .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-                        SemanticCommandId::SidebarToggle,
-                    )))
-                    .unwrap()
-                else {
-                    panic!("revealing the sidebar asks for its sessions")
-                };
-                application
-                    .handle_event(ApplicationEvent::SessionsListed {
-                        request,
-                        sessions: Vec::new(),
-                    })
-                    .unwrap();
+                crate::tui_rendering::support::reveal_sidebar_listing(
+                    &mut application,
+                    &Origin::Remote("studio".into()),
+                    Vec::new(),
+                );
                 application
                     .handle_terminal_event(Event::Key(KeyEvent::new(
                         KeyCode::Enter,
@@ -443,7 +437,8 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                 );
                 assert!(
                     rows.iter()
-                        .any(|row| crate::tui_rendering::support::sidebar_column(row) == name),
+                        .any(|row| crate::tui_rendering::support::sidebar_column(row)
+                            == format!("studio › {name}")),
                     "the selector offers the workspace as {name}: {rows:?}"
                 );
             }

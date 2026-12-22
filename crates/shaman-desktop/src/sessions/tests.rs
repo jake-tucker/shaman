@@ -305,7 +305,6 @@ fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch()
                     working_since: None,
                 },
             ),
-            true,
         );
     });
     rt.frame(0.0);
@@ -330,7 +329,6 @@ fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch()
                     working_since: Some(SessionTimestamp(NOW + 5_000)),
                 },
             ),
-            true,
         );
     });
     rt.frame(0.0);
@@ -504,31 +502,34 @@ fn unreadable_follows_a_title_and_is_never_cut_the_title_is_cut_instead() {
 // ---- Scope and search ----
 
 #[test]
-fn the_selector_offers_everywhere_all_workspaces_and_each_workspace_and_the_listing_follows() {
+fn with_no_remote_paired_the_selector_offers_all_workspaces_and_each_workspace_alone() {
     let mut rt = posed("sidebar-detailed");
     assert_eq!(text_of(&rt, "sidebar-scope-label"), "All workspaces");
     press(&mut rt, "sidebar-scope");
     settle(&mut rt);
     let workspace = work(&rt);
     for (key, said) in [
-        ("scope-everywhere".to_owned(), "Everywhere"),
         ("scope-all-workspaces".to_owned(), "All workspaces"),
         (head::scope_key(&workspace), "work"),
     ] {
         assert_eq!(element(&rt, &key).label.as_deref(), Some(said), "{key}");
     }
+    assert!(find(&rt, "scope-this-machine").is_none());
     press(&mut rt, &head::scope_key(&workspace));
     settle(&mut rt);
     assert_eq!(rt.state.model.sidebar().scope(), &workspace);
     assert_eq!(text_of(&rt, "sidebar-scope-label"), "work");
-    assert!(find(&rt, "scope-everywhere").is_none(), "the menu closes");
+    assert!(
+        find(&rt, "scope-all-workspaces").is_none(),
+        "the menu closes"
+    );
     press(&mut rt, "sidebar-scope");
     settle(&mut rt);
-    press(&mut rt, "scope-everywhere");
+    press(&mut rt, "scope-all-workspaces");
     settle(&mut rt);
     assert_eq!(
         rt.state.model.sidebar().scope(),
-        &SidebarListingScope::Everywhere
+        &SidebarListingScope::AllWorkspaces
     );
 }
 
@@ -550,9 +551,8 @@ fn narrowing_to_a_workspace_lists_only_its_sessions() {
         let mut listed = window
             .model
             .sidebar()
-            .listing()
             .sessions()
-            .iter()
+            .into_iter()
             .map(|session| (**session).clone())
             .collect::<Vec<_>>();
         listed.push(elsewhere_listed.clone());
@@ -898,9 +898,7 @@ fn live_work_arriving_by_an_event_starts_the_tick_with_no_other_input() {
     let (mut rt, at) = posed_holding("sessions");
     let tick = rt.state.timings.live_work_tick.as_secs_f64();
     assert_eq!(rt.wake_deadline(), None, "nothing is live yet");
-    let first = rt.state.model.sidebar().listing().sessions()[0]
-        .reference()
-        .clone();
+    let first = rt.state.model.sidebar().sessions()[0].reference().clone();
     // A Turn begins in the first Session, as its Server's catalog says, and nothing else happens.
     let session_id = first.session_id;
     rt.update(move |window, _| {
@@ -912,7 +910,6 @@ fn live_work_arriving_by_an_event_starts_the_tick_with_no_other_input() {
                     working_since: Some(SessionTimestamp(NOW - 10_000)),
                 },
             ),
-            true,
         );
     });
     rt.frame(0.0);
@@ -938,7 +935,6 @@ fn a_sidebar_showing_no_live_work_is_not_drawn_again_as_time_passes() {
         .state
         .model
         .sidebar()
-        .listing()
         .sessions()
         .first()
         .map(|session| key_of(session.reference()))
@@ -1009,35 +1005,25 @@ fn settling_the_open_session_from_its_rows_menu_leaves_it_for_the_landing_once_s
     );
 }
 
-// ---- Outlook, Remotes, Everywhere, and Unreachable ----
+// ---- Outlook, Remotes, and Unreachable ----
 
 #[test]
-fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_the_pair_hint() {
-    let mut rt = posed("sidebar-outlook-menu");
-    let look_into = rt
-        .elements()
-        .into_iter()
-        .find(|el| !el.exiting && el.text.as_deref() == Some(head::LOOK_INTO))
-        .expect("the Look into group label stands in the menu");
+fn the_selector_offers_all_workspaces_then_each_machine_then_the_workspaces_and_the_pair_hint() {
+    let mut rt = posed("sidebar-scope-menu");
     let all_workspaces = element(&rt, "scope-all-workspaces");
-    let local = element(&rt, &head::outlook_key(&shaman_protocol::Origin::Local));
-    let studio = element(
-        &rt,
-        &head::outlook_key(&shaman_protocol::Origin::Remote("studio".to_owned())),
-    );
-    let laptop = element(
-        &rt,
-        &head::outlook_key(&shaman_protocol::Origin::Remote("laptop".to_owned())),
-    );
+    let local = element(&rt, "scope-this-machine");
+    let studio = element(&rt, "scope-remote-studio");
+    let laptop = element(&rt, "scope-remote-laptop");
+    let workspace = element(&rt, &head::scope_key(&work(&rt)));
     let hint = element(&rt, "outlook-pair-hint");
 
-    assert!(all_workspaces.rect[1] < look_into.rect[1]);
-    assert!(look_into.rect[1] < local.rect[1]);
+    assert!(all_workspaces.rect[1] < local.rect[1]);
     assert!(local.rect[1] < studio.rect[1]);
     assert!(studio.rect[1] < laptop.rect[1]);
-    assert!(laptop.rect[1] < hint.rect[1]);
+    assert!(laptop.rect[1] < workspace.rect[1]);
+    assert!(workspace.rect[1] < hint.rect[1]);
 
-    assert_eq!(local.label.as_deref(), Some(head::THIS_MACHINE));
+    assert_eq!(local.label.as_deref(), Some("This machine"));
     assert_eq!(studio.label.as_deref(), Some("studio"));
     assert_eq!(
         laptop.label.as_deref(),
@@ -1045,11 +1031,8 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
         "an Unreachable Remote is marked for screen readers too"
     );
     assert!(
-        crate::testing::said_by(
-            &rt,
-            &head::outlook_key(&shaman_protocol::Origin::Remote("laptop".to_owned()))
-        )
-        .is_some_and(|text| text.contains(head::UNREACHABLE_BADGE)),
+        crate::testing::said_by(&rt, "scope-remote-laptop")
+            .is_some_and(|text| text.contains(head::UNREACHABLE_BADGE)),
         "an Unreachable Remote carries its badge"
     );
     assert_eq!(hint.role, "menuitem");
@@ -1060,7 +1043,7 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
             .iter()
             .find(|(_, node)| node.author_id() == Some("outlook-pair-hint"))
             .is_some_and(|(_, node)| !node.is_disabled()),
-        "pairing is available from Look into"
+        "pairing is available from the selector"
     );
     press(&mut rt, "outlook-pair-hint");
     settle(&mut rt);
@@ -1069,7 +1052,39 @@ fn the_selector_menu_ends_with_look_into_listing_this_machine_each_remote_and_th
 }
 
 #[test]
-fn turning_the_outlook_from_look_into_updates_the_selector_and_lists_the_remotes_sessions() {
+fn choosing_a_machine_in_the_selector_filters_the_sidebar_and_nothing_more() {
+    use shaman_protocol::Origin;
+
+    let (mut rt, mut replies) = running_posed("sidebar-machines");
+    let studio = Origin::Remote("studio".to_owned());
+    let listed = |rt: &Runtime<Window>| {
+        active(rt)
+            .into_iter()
+            .map(|row| row.origin)
+            .collect::<Vec<_>>()
+    };
+    let open = rt.state.model.open().route().cloned();
+    for (key, said, origin) in [
+        ("scope-remote-studio", "studio", &studio),
+        ("scope-this-machine", "This machine", &Origin::Local),
+    ] {
+        press(&mut rt, "sidebar-scope");
+        settle(&mut rt);
+        press(&mut rt, key);
+        settle(&mut rt);
+        assert_eq!(text_of(&rt, "sidebar-scope-label"), said);
+        assert_eq!(listed(&rt), std::slice::from_ref(origin));
+        assert_eq!(rt.state.model.outlook(), &Origin::Local);
+        assert_eq!(rt.state.model.open().route(), open.as_ref());
+    }
+    assert!(
+        asked(&mut replies).is_empty(),
+        "a filter asks no server for anything"
+    );
+}
+
+#[test]
+fn looking_into_a_remote_leaves_what_the_sidebar_is_narrowed_to() {
     use shaman_client_runtime::RuntimeRequest;
     use shaman_protocol::{Origin, RemoteStatus};
 
@@ -1082,43 +1097,26 @@ fn turning_the_outlook_from_look_into_updates_the_selector_and_lists_the_remotes
         ])),
     );
     let _ = asked(&mut replies);
-
-    // Narrow to a local Workspace first so turning verifies the scope resets cleanly to All workspaces.
     let local_work = work(&rt);
-    rt.update(move |window, _| window.choose_scope(local_work));
+    rt.update({
+        let local_work = local_work.clone();
+        move |window, _| window.choose_scope(local_work)
+    });
     settle(&mut rt);
-    assert_eq!(text_of(&rt, "sidebar-scope-label"), "work");
 
-    press(&mut rt, "sidebar-scope");
+    rt.update(|window, tx| window.look_into(tx));
     settle(&mut rt);
+    assert!(
+        find(&rt, "scope-all-workspaces").is_none(),
+        "the machines stand in place of the scopes"
+    );
     press(&mut rt, &head::outlook_key(&studio));
     settle(&mut rt);
 
     assert_eq!(rt.state.model.outlook(), &studio);
-    assert_eq!(
-        rt.state.model.sidebar().scope(),
-        &SidebarListingScope::AllWorkspaces
-    );
-    assert_eq!(
-        text_of(&rt, "sidebar-scope-label"),
-        "studio › All workspaces"
-    );
+    assert_eq!(rt.state.model.sidebar().scope(), &local_work);
+    assert_eq!(text_of(&rt, "sidebar-scope-label"), "work");
     let asks = asked(&mut replies);
-    assert!(
-        asks.iter().any(|ask| matches!(
-            ask,
-            Ask::Runtime(RuntimeRequest::TurnOutlook { catalog_origins })
-                if catalog_origins.contains(&studio)
-        )),
-        "turning reconciles studio's catalog stream: {asks:?}"
-    );
-    assert!(
-        asks.iter().any(|ask| matches!(
-            ask,
-            Ask::Runtime(RuntimeRequest::ListSessions(request)) if request.outlook() == &studio
-        )),
-        "turning lists studio's Sessions: {asks:?}"
-    );
     assert!(
         asks.iter().any(|ask| matches!(
             ask,
@@ -1126,22 +1124,20 @@ fn turning_the_outlook_from_look_into_updates_the_selector_and_lists_the_remotes
         )),
         "turning resolves studio's Landing workspace: {asks:?}"
     );
-
-    // Turning back toward this machine drops the machine prefix.
-    press(&mut rt, "sidebar-scope");
-    settle(&mut rt);
-    press(&mut rt, &head::outlook_key(&Origin::Local));
-    settle(&mut rt);
-    assert_eq!(rt.state.model.outlook(), &Origin::Local);
-    assert_eq!(text_of(&rt, "sidebar-scope-label"), "All workspaces");
+    assert!(
+        !asks
+            .iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ListSessions(_)))),
+        "and lists nothing afresh: {asks:?}"
+    );
 }
 
 #[test]
-fn everywhere_lists_remote_rows_with_their_remotes_name_and_local_rows_without() {
-    let mut rt = posed("sidebar-everywhere");
+fn a_remotes_rows_carry_its_name_and_this_machines_none() {
+    let mut rt = posed("sidebar-machines");
     press(&mut rt, "settled-heading");
     settle(&mut rt);
-    assert_eq!(text_of(&rt, "sidebar-scope-label"), "Everywhere");
+    assert_eq!(text_of(&rt, "sidebar-scope-label"), "All workspaces");
 
     let active_rows = active(&rt);
     let local_row = active_rows
@@ -1191,22 +1187,24 @@ fn everywhere_lists_remote_rows_with_their_remotes_name_and_local_rows_without()
 }
 
 #[test]
-fn opening_a_remotes_session_from_everywhere_turns_the_outlook_toward_its_origin() {
+fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
     use shaman_protocol::Origin;
 
-    let (mut rt, mut replies) = running_posed("sidebar-everywhere");
+    let (mut rt, mut replies) = running_posed("sidebar-machines");
     let studio = Origin::Remote("studio".to_owned());
     assert_eq!(rt.state.model.outlook(), &Origin::Local);
-    assert_eq!(
-        rt.state.model.sidebar().scope(),
-        &SidebarListingScope::Everywhere
-    );
+    rt.update({
+        let studio = studio.clone();
+        move |window, _| window.choose_scope(SidebarListingScope::Origin(studio))
+    });
+    settle(&mut rt);
+    let _ = asked(&mut replies);
 
     let remote_ref = active(&rt)
         .into_iter()
         .find(|reference| reference.origin == studio)
-        .expect("a studio row under Everywhere");
+        .expect("a studio row");
     press(&mut rt, &key_of(&remote_ref));
     settle(&mut rt);
 
@@ -1217,14 +1215,21 @@ fn opening_a_remotes_session_from_everywhere_turns_the_outlook_toward_its_origin
     );
     assert_eq!(
         rt.state.model.sidebar().scope(),
-        &SidebarListingScope::Everywhere,
-        "and keeps Everywhere chosen"
+        &SidebarListingScope::Origin(studio.clone()),
+        "and leaves the Sidebar narrowed as it was"
     );
     assert!(
         rt.state.model.landing().remembers(&studio),
         "the opened Session's Workspace is remembered for studio's Landing"
     );
     let asks = asked(&mut replies);
+    assert!(
+        !asks.iter().any(
+            |ask| matches!(ask, Ask::Runtime(RuntimeRequest::ListSessions(request))
+                if request.surface() == shaman_client_model::listing::SessionListSurface::Sidebar)
+        ),
+        "nothing is listed afresh: {asks:?}"
+    );
     let turn_pos = asks
         .iter()
         .position(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::TurnOutlook { .. })))
@@ -1253,11 +1258,13 @@ fn opening_a_remotes_session_from_everywhere_turns_the_outlook_toward_its_origin
     settle(&mut rt);
     assert_eq!(text_of(&rt, "band-remote"), "studio");
 
-    // Opening a local Session from the same Everywhere listing turns back to this machine and drops the Remote tag.
+    // Opening a local Session turns back to this machine and drops the Remote tag.
+    rt.update(|window, _| window.choose_scope(SidebarListingScope::AllWorkspaces));
+    settle(&mut rt);
     let local_ref = active(&rt)
         .into_iter()
         .find(|reference| reference.origin == Origin::Local)
-        .expect("a local row under Everywhere");
+        .expect("a local row");
     press(&mut rt, &key_of(&local_ref));
     settle(&mut rt);
     assert_eq!(rt.state.model.outlook(), &Origin::Local);
@@ -1354,7 +1361,7 @@ fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_t
         "studio's row is no longer dimmed"
     );
 
-    // The same holds when turned toward studio's own Outlook (outside Everywhere).
+    // The same holds when turned toward studio's own Outlook.
     let (mut rt_remote, _) = running_posed("sidebar-remote");
     let first_remote = active(&rt_remote)[0].clone();
     crate::testing::hand(
@@ -1386,15 +1393,12 @@ fn an_unreachable_remote_keeps_its_rows_dimmed_with_a_slim_unreachable_row_and_t
 }
 
 #[test]
-fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and_band_with_no_relaunch()
- {
+fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_with_no_relaunch() {
     use shaman_client_runtime::RuntimeRequest;
     use shaman_managed_client::ManagedEvent;
     use shaman_protocol::{Origin, RemoteStatus};
 
     let (mut rt, mut replies) = running_posed("sidebar-detailed");
-    rt.update(|window, _| window.choose_scope(SidebarListingScope::Everywhere));
-    settle(&mut rt);
     let _ = asked(&mut replies);
 
     // A Remote paired from a TUI arrives on the lifecycle stream with no relaunch.
@@ -1415,18 +1419,22 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
                 if catalog_origins.contains(&studio)
                     && requests.iter().any(|req| req.outlook() == &studio)
         )),
-        "Everywhere reconciles and lists the newly paired Remote: {asks:?}"
+        "the newly paired Remote is listed: {asks:?}"
     );
 
-    // It appears under "Look into" immediately.
+    // It stands in the selector immediately.
     press(&mut rt, "sidebar-scope");
     settle(&mut rt);
     assert_eq!(
-        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
+        element(&rt, "scope-remote-studio").label.as_deref(),
         Some("studio")
     );
+    press(&mut rt, "scope-remote-studio");
+    settle(&mut rt);
 
     // Turn toward studio and open a studio Session.
+    rt.update(|window, tx| window.look_into(tx));
+    settle(&mut rt);
     press(&mut rt, &head::outlook_key(&studio));
     settle(&mut rt);
     let remote_session = crate::fixtures::session();
@@ -1440,10 +1448,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
     });
     settle(&mut rt);
     assert_eq!(text_of(&rt, "band-remote"), "studio");
-    assert_eq!(
-        text_of(&rt, "sidebar-scope-label"),
-        "studio › All workspaces"
-    );
+    assert_eq!(text_of(&rt, "sidebar-scope-label"), "studio");
     let _ = asked(&mut replies);
 
     press(&mut rt, "band-remote");
@@ -1468,7 +1473,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
     rt.update(|w, tx| w.close_settings(tx));
     settle(&mut rt);
     assert_eq!(text_of(&rt, "band-remote"), "desk");
-    assert_eq!(text_of(&rt, "sidebar-scope-label"), "desk › All workspaces");
+    assert_eq!(text_of(&rt, "sidebar-scope-label"), "desk");
 
     let asks = asked(&mut replies);
     assert!(
@@ -1488,18 +1493,18 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_look_into_everywhere_and
         "catalog streams follow the renamed Remote: {asks:?}"
     );
 
-    // "Look into" shows the new name and not the old.
+    // The selector shows the new name and not the old.
     press(&mut rt, "sidebar-scope");
     settle(&mut rt);
-    assert!(find(&rt, &head::outlook_key(&studio)).is_none());
+    assert!(find(&rt, "scope-remote-studio").is_none());
     assert_eq!(
-        element(&rt, &head::outlook_key(&desk)).label.as_deref(),
+        element(&rt, "scope-remote-desk").label.as_deref(),
         Some("desk")
     );
 }
 
 #[test]
-fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_recovery() {
+fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_into() {
     use shaman_client_runtime::RuntimeEvent;
     use shaman_managed_client::{ManagedEvent, RecoveryStatus};
     use shaman_protocol::{Origin, RemoteStatus};
@@ -1530,7 +1535,7 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
         },
     );
     settle(&mut rt);
-    press(&mut rt, "sidebar-scope");
+    rt.update(|window, tx| window.look_into(tx));
     settle(&mut rt);
     assert_eq!(
         element(&rt, &head::outlook_key(&studio)).label.as_deref(),
@@ -1556,7 +1561,7 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
     press(&mut rt, &head::outlook_key(&Origin::Local));
     settle(&mut rt);
     assert!(rt.state.catalog_origins().contains(&studio));
-    press(&mut rt, "sidebar-scope");
+    rt.update(|window, tx| window.look_into(tx));
     settle(&mut rt);
     assert_eq!(
         element(&rt, &head::outlook_key(&studio)).label.as_deref(),
@@ -1567,28 +1572,10 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
         element(&rt, &head::outlook_key(&laptop)).label.as_deref(),
         Some("laptop, unreachable")
     );
-    press(&mut rt, "sidebar-scope");
-    settle(&mut rt);
-
-    // When a Remote is unfollowed, "Look into" falls back to its Server status rather than stale recovery.
-    rt.update(|window, _| window.model.hold_paired_remote_catalogs(false));
-    rt.frame(0.0);
-    assert!(!rt.state.catalog_origins().contains(&studio));
-    press(&mut rt, "sidebar-scope");
-    settle(&mut rt);
-    assert_eq!(
-        element(&rt, &head::outlook_key(&studio)).label.as_deref(),
-        Some("studio"),
-        "an unfollowed Remote does not keep a stale unreachable mark"
-    );
-    assert_eq!(
-        element(&rt, &head::outlook_key(&laptop)).label.as_deref(),
-        Some("laptop, unreachable")
-    );
 }
 
 #[test]
-fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_reconnect() {
+fn turning_outlook_from_a_row_preserves_local_startup_resolution_across_reconnect() {
     use shaman_client_runtime::RuntimeRequest;
     use shaman_protocol::{Origin, RemoteStatus};
 
@@ -1608,7 +1595,7 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     assert!(rt.state.resolution.is_answered());
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 
-    // Populate Everywhere with a local Session and a Remote Session.
+    // List a local Session and a Remote Session.
     let studio = Origin::Remote("studio".to_owned());
     let local_session = crate::fixtures::session();
     let remote_session = crate::fixtures::session();
@@ -1620,7 +1607,7 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
         let studio = studio.clone();
         move |window, _| {
             let now = window.sidebar.clock.now();
-            crate::fixtures::everywhere_listing(
+            crate::fixtures::listing_across(
                 window,
                 vec![crate::fixtures::remote(
                     "studio",
@@ -1650,7 +1637,7 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     });
     settle(&mut rt);
 
-    // Open the Remote Session from Everywhere, then open the Local Session from Everywhere.
+    // Open the Remote Session from its row, then the Local Session.
     press(&mut rt, &key_of(&remote_ref));
     settle(&mut rt);
     assert_eq!(rt.state.model.outlook(), &studio);
@@ -1710,10 +1697,7 @@ fn sidebar_listing_error_shows_in_danger_colour_and_clears_when_sessions_load() 
         let session = session.clone();
         move |window, _| {
             let now = window.sidebar.clock.now();
-            window
-                .model
-                .sidebar_mut()
-                .catch_up_origin(Origin::Local, true);
+            window.model.sidebar_mut().catch_up_origin(Origin::Local);
             let request = window
                 .model
                 .sidebar_mut()
@@ -1742,7 +1726,7 @@ fn sidebar_listing_error_shows_in_danger_colour_and_clears_when_sessions_load() 
 }
 
 #[test]
-fn unreachable_remote_under_everywhere_suppresses_duplicate_listing_error() {
+fn an_unreachable_remote_suppresses_duplicate_listing_error() {
     use shaman_protocol::RemoteStatus;
 
     let mut rt = posed("sessions");
@@ -1754,7 +1738,7 @@ fn unreachable_remote_under_everywhere_suppresses_duplicate_listing_error() {
         let remote_session = remote_session.clone();
         move |window, _| {
             let now = window.sidebar.clock.now();
-            crate::fixtures::everywhere_listing(
+            crate::fixtures::listing_across(
                 window,
                 vec![crate::fixtures::remote(
                     "studio",
@@ -1770,12 +1754,11 @@ fn unreachable_remote_under_everywhere_suppresses_duplicate_listing_error() {
                     )],
                 )],
             );
-            window.model.sidebar_mut().turn_listing(studio.clone());
             window
                 .model
                 .sidebar_mut()
                 .mark_origin_recovering(studio.clone());
-            window.model.sidebar_mut().catch_up_origin(studio, true);
+            window.model.sidebar_mut().catch_up_origin(studio);
             let request = window
                 .model
                 .sidebar_mut()
@@ -2076,7 +2059,7 @@ fn keyboard_highlight_alone_does_not_swap_the_right_slot_to_settle() {
 
 #[test]
 fn managing_from_the_sidebar_leaves_the_listing_alone() {
-    let mut rt = posed("sidebar-outlook-menu");
+    let mut rt = posed("sidebar-scope-menu");
     let scope = rt.state.model.sidebar().scope().clone();
     press(&mut rt, "outlook-manage");
     settle(&mut rt);
@@ -2111,7 +2094,7 @@ fn remote_child_opens_its_own_machine_over_a_local_parent_even_during_an_outage(
 fn vanished_access_openers_fall_back_to_the_composer() {
     for sidebar in [false, true] {
         let mut rt = posed(if sidebar {
-            "sidebar-outlook-menu"
+            "sidebar-scope-menu"
         } else {
             "band-remote"
         });

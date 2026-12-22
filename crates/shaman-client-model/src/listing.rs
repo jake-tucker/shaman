@@ -54,17 +54,6 @@ impl SessionListScope {
             Self::AllWorkspaces => None,
         }
     }
-
-    /// Widens this scope to every Workspace, or narrows it back to the one
-    /// the client runs in — the flip a reader makes when a listing scoped to
-    /// where they stand is too narrow, or too wide, for what they are after.
-    #[cfg(test)]
-    fn toggled(&self, current_workspace: &Workspace) -> Self {
-        match self {
-            Self::CurrentWorkspace(_) => Self::AllWorkspaces,
-            Self::AllWorkspaces => Self::CurrentWorkspace(current_workspace.to_owned()),
-        }
-    }
 }
 
 /// Which surface a Session listing answers. The Session picker over the main
@@ -109,32 +98,6 @@ impl SessionListRequest {
     }
 }
 
-/// One surface's request for the local Server's paired Remotes, used before
-/// an Everywhere listing can ask each resulting Origin for its Sessions.
-/// The surface is part of the identity because the Sidebar and Session picker
-/// own independent scope and request sequences.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EverywhereListRequest {
-    surface: SessionListSurface,
-    id: u64,
-}
-
-impl EverywhereListRequest {
-    /// The `id`th request `surface` made, which supersedes its earlier ones.
-    pub const fn new(surface: SessionListSurface, id: u64) -> Self {
-        Self { surface, id }
-    }
-
-    pub fn surface(self) -> SessionListSurface {
-        self.surface
-    }
-
-    /// Which of `surface`'s requests this is.
-    pub const fn id(self) -> u64 {
-        self.id
-    }
-}
-
 /// One surface's view of the Sessions its Origin servers hold.
 ///
 /// A listing owns the conversation with the server — it numbers each request
@@ -150,12 +113,15 @@ pub struct SessionListing {
     /// The surface this listing belongs to, stamped on every request it makes
     /// so a reply lands on the listing that asked and on no other.
     surface: SessionListSurface,
-    outlook: Origin,
-    /// The Workspace `CurrentWorkspace` scope means, kept so narrowing back to
-    /// it needs nothing from the caller.
-    current_workspace: Workspace,
+    /// The Workspace this client runs in and the Server it is on, since a
+    /// Workspace's identity is only unique within its Origin.
+    current_workspace: (Origin, Workspace),
     scope: SessionListScope,
     origins: HashMap<Origin, OriginListing>,
+    /// A refusal reported beside the rows on show, such as a refused attach
+    /// or deletion. It stands through a listing's own refreshes until the
+    /// surface clears it.
+    reported: Option<String>,
 }
 
 /// One row held by a Client listing: the wire item together with the Origin
@@ -232,29 +198,6 @@ pub fn listed_context(summary: &SessionSummary) -> shaman_protocol::ResolvedWork
     }
 }
 
-/// Why an Origin's listing currently holds a complaint: either a listing
-/// request itself failed (which clears as soon as a fresh listing starts or
-/// lands for that Origin), or a surface reported a non-listing refusal beside
-/// the rows on show (such as a refused attach or deletion, which survives a
-/// background listing refresh until the surface clears it or a listing fails).
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum OriginError {
-    Listing(String),
-    Reported(String),
-}
-
-impl OriginError {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Listing(message) | Self::Reported(message) => message,
-        }
-    }
-
-    fn is_listing(&self) -> bool {
-        matches!(self, Self::Listing(_))
-    }
-}
-
 /// The rows and request conversation belonging to one Origin. Keeping the
 /// sequence beside the rows prevents a reply for one Server from superseding
 /// or validating a reply for another.
@@ -269,24 +212,99 @@ struct OriginListing {
     /// (`SessionWorkingChanged`, `SessionDeleted`, `SessionCatalogReconciled`)
     /// without mutating `sessions`, so surfaces keep pre-event rows until
     /// their own `take_catalog_event` runs and still know which Sessions are
-    /// working when Outlook is turned elsewhere.
+    /// working.
     working_overrides: HashMap<SessionId, bool>,
     loading: bool,
-    error: Option<OriginError>,
+    /// Why this Origin's last listing failed, until one starts or lands.
+    error: Option<String>,
 }
 
-/// The Origins an Everywhere surface asks, preserving the local Server first
-/// and the durable Remote order after it. Ended Pairings cannot answer and do
-/// not participate; an unavailable one may recover and remains included, and
-/// so does one too far apart from this Server to speak with when last asked,
-/// whose Pairing stands for an update to heal: asking it is what finds it
-/// healed.
-pub fn everywhere_origins(remotes: Vec<Remote>) -> Vec<Origin> {
-    let mut origins = vec![Origin::Local];
-    origins.extend(remotes.into_iter().filter_map(|remote| {
-        (remote.status != RemoteStatus::Revoked).then_some(Origin::Remote(remote.name))
-    }));
-    origins
+/// The Servers a listing ranges over: this machine's own first, then each
+/// paired Remote the local Server names. Every surface listing Sessions keeps
+/// one of its own beside its [`SessionListing`].
+#[derive(Clone, Debug)]
+pub struct ListedOrigins {
+    /// Those taking part.
+    origins: Vec<Origin>,
+    /// Every Remote whose Pairing stands, as the local Server last listed
+    /// them, taking part or not.
+    paired: Vec<Origin>,
+}
+
+impl Default for ListedOrigins {
+    fn default() -> Self {
+        Self {
+            origins: vec![Origin::Local],
+            paired: Vec::new(),
+        }
+    }
+}
+
+impl ListedOrigins {
+    /// The Servers taking part, this machine's own first.
+    pub fn as_slice(&self) -> &[Origin] {
+        &self.origins
+    }
+
+    pub fn contains(&self, origin: &Origin) -> bool {
+        self.origins.contains(origin)
+    }
+
+    /// The Remotes taking part, in the local Server's order.
+    pub fn remotes(&self) -> &[Origin] {
+        &self.origins[1..]
+    }
+
+    /// Takes the local Server's listing of its Remotes and answers which have
+    /// joined: each newly paired, and each answering again after one side was
+    /// too old to speak with. One no longer listed leaves by [`Self::end`],
+    /// as a Pairing ending takes it.
+    pub fn take_remotes(&mut self, remotes: &[Remote]) -> Vec<Origin> {
+        let standing = remotes
+            .iter()
+            .filter(|remote| remote.status != RemoteStatus::Revoked)
+            .map(|remote| (Origin::Remote(remote.name.clone()), remote.status))
+            .collect::<Vec<_>>();
+        let gained = standing
+            .iter()
+            .filter(|(origin, status)| {
+                !self.origins.contains(origin)
+                    && (!self.paired.contains(origin)
+                        || matches!(status, RemoteStatus::Available | RemoteStatus::Unavailable))
+            })
+            .map(|(origin, _)| origin.clone())
+            .collect::<Vec<_>>();
+        self.paired = standing.into_iter().map(|(origin, _)| origin).collect();
+        self.origins.extend(gained.iter().cloned());
+        self.origins.sort_by_key(|origin| {
+            (
+                *origin != Origin::Local,
+                self.paired.iter().position(|paired| paired == origin),
+            )
+        });
+        gained
+    }
+
+    /// Has every Remote whose Pairing stands take part again, one too far
+    /// apart from this Server to speak with when last asked included: asking
+    /// it is what finds it healed by an update.
+    pub fn rejoin(&mut self) {
+        self.origins = std::iter::once(Origin::Local)
+            .chain(self.paired.iter().cloned())
+            .collect();
+    }
+
+    /// Ends one Remote's part.
+    pub fn end(&mut self, origin: &Origin) {
+        self.origins
+            .retain(|known| *known == Origin::Local || known != origin);
+    }
+
+    pub fn rename(&mut self, renames: &crate::remotes::RemoteRenames) {
+        for origin in self.origins.iter_mut().chain(&mut self.paired) {
+            renames.apply_origin(origin);
+        }
+    }
 }
 
 impl SessionListing {
@@ -306,43 +324,33 @@ impl SessionListing {
     ) -> Self {
         Self {
             surface,
-            outlook: Origin::Local,
             scope,
-            current_workspace: current_workspace.into(),
+            current_workspace: (Origin::Local, current_workspace.into()),
             origins: HashMap::new(),
+            reported: None,
         }
     }
 
-    /// Asks the server for the Sessions in scope, dropping what this listing
-    /// holds: what it held answered a question the reader has moved past. The
+    /// Asks one named Origin for its Sessions, dropping what this listing holds
+    /// of it: what it held answered a question the reader has moved past. The
     /// caller hands the returned request to the runtime and back to `load` or
-    /// `fail` when the answer arrives.
-    pub fn refresh(&mut self) -> SessionListRequest {
-        self.refresh_origin(self.outlook.clone())
-    }
-
-    /// Asks one named Origin for its Sessions, leaving every other Origin's
-    /// request conversation and rows alone. Any prior failure of this Origin's
-    /// own listing goes with the fresh ask, while a failure reported beside
-    /// the rows (such as a refused attach) stays on show through the refresh.
-    fn refresh_origin(&mut self, outlook: Origin) -> SessionListRequest {
+    /// `fail` when the answer arrives. Every other Origin's request
+    /// conversation and rows are left alone, and so is a failure reported
+    /// beside the rows (such as a refused attach).
+    pub fn refresh_origin(&mut self, outlook: Origin) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.sessions.clear();
         origin.loading = true;
-        if origin.error.as_ref().is_some_and(OriginError::is_listing) {
-            origin.error = None;
-        }
+        origin.error = None;
         request
     }
 
-    /// Asks again without dropping what this listing holds, which is how a
+    /// Asks one named Origin again without dropping what this listing holds, which is how a
     /// surface already on screen catches up with a catalog another client
     /// moved: the rows the reader is reading stand until the answer arrives,
     /// and the answer replaces them whole. Numbering the request is what
     /// supersedes whatever this listing was waiting for before.
-    /// Asks one named Origin again without disturbing rows held for any
-    /// Origin, including the one being refreshed.
     pub fn catch_up_origin(&mut self, outlook: Origin) -> SessionListRequest {
         let surface = self.surface;
         let scope = self.scope.clone();
@@ -350,18 +358,6 @@ impl SessionListing {
         origin.request_sequence = origin.request_sequence.wrapping_add(1);
         let request = SessionListRequest::new(surface, origin.request_sequence, outlook, scope);
         origin.pending_request = Some(request.clone());
-        request
-    }
-
-    /// Asks one named Origin again as the reader turns back toward it. The
-    /// rows held from their last visit are still that Origin's own answer, so
-    /// they stand until the reply replaces them whole rather than blanking a
-    /// column that was already true. An Origin holding nothing says it is
-    /// loading, as a first visit should.
-    pub fn revisit_origin(&mut self, outlook: Origin) -> SessionListRequest {
-        let request = self.catch_up_origin(outlook);
-        let origin = self.origin_mut(request.outlook().clone());
-        origin.loading = origin.sessions.is_empty();
         request
     }
 
@@ -376,42 +372,19 @@ impl SessionListing {
             .collect()
     }
 
-    /// Widens the listing to every Workspace, or narrows it back to this
-    /// client's own, and asks again. A failure the previous scope reported
-    /// goes with it, because the reader is no longer looking at that listing.
-    #[cfg(test)]
-    fn toggle_scope(&mut self) -> SessionListRequest {
-        self.scope = self.scope.toggled(&self.current_workspace);
-        self.clear_error();
-        self.refresh()
-    }
-
-    /// Moves to an explicitly chosen server listing scope and asks the
-    /// Outlook again. Surfaces with more than two presentation scopes use
-    /// this instead of the listing's two-state convenience toggle.
-    pub fn refresh_in(&mut self, scope: SessionListScope) -> SessionListRequest {
-        self.scope = scope;
-        self.refresh()
-    }
-
-    /// Changes the server scope without beginning a listing conversation.
-    /// Everywhere surfaces use this while paired-Remote discovery is the
-    /// first request still in flight.
+    /// Has the listings asked for from here on ask for `scope`.
     pub fn adopt_scope(&mut self, scope: SessionListScope) {
         self.scope = scope;
     }
 
     /// Takes a listing the server answered with, stamping every row with the
-    /// request's Outlook and keeping the most recently updated Session first.
-    /// Reports whether the accepted reply belongs to the Origin on show — a
-    /// caller with selection of its own reads that to know whether the rows
-    /// beneath it moved.
+    /// request's Origin and keeping the most recently updated Session first.
+    /// Answers whether it was the reply awaited: a straggler lands nowhere.
     pub fn load(
         &mut self,
         request: &SessionListRequest,
         mut sessions: Vec<SessionListItem>,
     ) -> bool {
-        let is_current = request.outlook() == &self.outlook;
         let Some(origin) = self.awaited_origin_mut(request) else {
             return false;
         };
@@ -420,11 +393,9 @@ impl SessionListing {
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
-        if origin.error.as_ref().is_some_and(OriginError::is_listing) {
-            origin.error = None;
-        }
+        origin.error = None;
         origin.pending_request = None;
-        is_current
+        true
     }
 
     /// Takes a fresh listing after an Origin outage (Server restart, reattach,
@@ -435,7 +406,6 @@ impl SessionListing {
         request: &SessionListRequest,
         mut sessions: Vec<SessionListItem>,
     ) -> bool {
-        let is_current = request.outlook() == &self.outlook;
         let Some(origin) = self.awaited_origin_mut(request) else {
             return false;
         };
@@ -443,11 +413,9 @@ impl SessionListing {
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
-        if origin.error.as_ref().is_some_and(OriginError::is_listing) {
-            origin.error = None;
-        }
+        origin.error = None;
         origin.pending_request = None;
-        is_current
+        true
     }
 
     /// Whether a reply the server sent would move anything this listing holds.
@@ -458,34 +426,11 @@ impl SessionListing {
         if !self.awaits(request) {
             return false;
         }
-        if request.outlook() != &self.outlook {
-            return false;
-        }
-        self.would_move_origin(request, sessions)
-    }
-
-    /// The same movement reading for a surface currently drawing more than
-    /// one Origin at once.
-    pub fn would_move_across(
-        &self,
-        request: &SessionListRequest,
-        sessions: &[SessionListItem],
-    ) -> bool {
-        self.awaits(request) && self.would_move_origin(request, sessions)
-    }
-
-    fn would_move_origin(
-        &self,
-        request: &SessionListRequest,
-        sessions: &[SessionListItem],
-    ) -> bool {
         let origin = self.origins.get(request.outlook());
         // A listing still on its way, or one whose own request failed, says so
         // on screen, so the answer moves the frame whatever Sessions it
         // carries.
-        if origin.is_some_and(|origin| {
-            origin.loading || origin.error.as_ref().is_some_and(OriginError::is_listing)
-        }) {
+        if origin.is_some_and(|origin| origin.loading || origin.error.is_some()) {
             return true;
         }
         let mut arriving = sessions.to_vec();
@@ -505,17 +450,16 @@ impl SessionListing {
         sessions.sort_by_key(|summary| Reverse(summary.updated_at()));
     }
 
-    /// Takes the server's refusal of a listing, reporting whether it answered
-    /// the request for the Origin on show.
+    /// Takes the server's refusal of a listing, answering whether it was the
+    /// reply awaited.
     pub fn fail(&mut self, request: &SessionListRequest, error: String) -> bool {
-        let is_current = request.outlook() == &self.outlook;
         let Some(origin) = self.awaited_origin_mut(request) else {
             return false;
         };
         origin.loading = false;
-        origin.error = Some(OriginError::Listing(error));
+        origin.error = Some(error);
         origin.pending_request = None;
-        is_current
+        true
     }
 
     /// Drops every Origin's rows, result, and pending request, so a surface
@@ -523,6 +467,7 @@ impl SessionListing {
     /// sequences survive: reopening must never make a pre-close request valid
     /// again.
     pub fn clear(&mut self) {
+        self.reported = None;
         for origin in self.origins.values_mut() {
             origin.sessions.clear();
             origin.working_overrides.clear();
@@ -571,8 +516,9 @@ impl SessionListing {
         workspace_id: &shaman_protocol::WorkspaceId,
         icon: Option<String>,
     ) {
-        if outlook == self.outlook && &self.current_workspace.id == workspace_id {
-            self.current_workspace.icon = icon.clone();
+        let (current_origin, current) = &mut self.current_workspace;
+        if outlook == *current_origin && &current.id == workspace_id {
+            current.icon = icon.clone();
         }
         for session in &mut self.origin_mut(outlook).sessions {
             if let SessionListItem::Readable(summary) = &mut session.item
@@ -933,13 +879,7 @@ impl SessionListing {
         }
     }
 
-    pub fn sessions(&self) -> &[ListedSession] {
-        self.current_origin()
-            .map_or(&[], |origin| origin.sessions.as_slice())
-    }
-
-    /// Rows held for `origin`, regardless of which Origin the listing is
-    /// currently turned toward.
+    /// Rows held for `origin`.
     pub fn sessions_for(&self, origin: &Origin) -> &[ListedSession] {
         self.origins
             .get(origin)
@@ -956,37 +896,27 @@ impl SessionListing {
             .collect()
     }
 
-    /// Forgets the rows and in-flight reply validity of Origins no longer in a
-    /// merged listing, while retaining their monotonically increasing request
-    /// sequence. A Remote can leave and later rejoin discovery; its next ask
-    /// must not reuse an id that a delayed reply from its previous membership
-    /// still carries.
-    pub fn retain_origins(&mut self, origins: &[Origin]) {
-        for (outlook, origin) in &mut self.origins {
-            if origins.contains(outlook) {
-                continue;
-            }
-            origin.pending_request = None;
-            origin.sessions.clear();
-            origin.working_overrides.clear();
-            origin.loading = false;
-            origin.error = None;
+    /// Forgets one Origin's rows and any request still in flight for it, while
+    /// retaining its monotonically increasing request sequence. A Remote can
+    /// leave and later rejoin; its next ask must not reuse an id that a delayed
+    /// reply from its previous membership still carries.
+    pub fn remove_origin_catalog(&mut self, outlook: &Origin) {
+        if let Some(origin) = self.origins.get_mut(outlook) {
+            *origin = OriginListing {
+                request_sequence: origin.request_sequence,
+                ..OriginListing::default()
+            };
         }
     }
 
-    /// Forgets one Origin's rows and any request still in flight for it.
-    pub(crate) fn remove_origin_catalog(&mut self, outlook: &Origin) {
-        self.origins.remove(outlook);
-    }
-
-    /// Re-keys the listing's Outlook and cached Origin catalogs in one atomic
+    /// Re-keys the client's own place and the cached Origin catalogs in one atomic
     /// pass when Remotes are renamed, keeping every row in place under the new
     /// name while dropping any in-flight request stamped with an old one.
     pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
         }
-        renames.apply_origin(&mut self.outlook);
+        renames.apply_origin(&mut self.current_workspace.0);
         self.origins = std::mem::take(&mut self.origins)
             .into_iter()
             .map(|(mut outlook, mut origin)| {
@@ -1002,10 +932,10 @@ impl SessionListing {
             .collect();
     }
 
-    /// The Workspaces this listing puts on offer: every one its Sessions are
-    /// rooted in, and the one this client works in — which stands whether or
-    /// not there is work in it yet, being where the reader's next Session
-    /// will be.
+    /// The Workspaces of `origin` this listing puts on offer: every one its
+    /// Sessions there are rooted in, and the one this client works in where it
+    /// is on that Server — which stands whether or not there is work in it yet,
+    /// being where the reader's next Session will be.
     ///
     /// Each stands once. Deduplication is by path alone because both spellings
     /// that reach here are already the server's canonical reading: it roots a
@@ -1017,23 +947,21 @@ impl SessionListing {
     /// recency has that order already. One wanting another sorts what it
     /// derives. The Workspace this client works in, having no Session of its
     /// own to date it, comes last where the listing does not already name it.
-    pub fn workspaces(&self) -> Vec<Workspace> {
-        let mut workspaces = self.listed_workspaces();
-        if !workspaces
-            .iter()
-            .any(|known| known.id == self.current_workspace.id)
-        {
-            workspaces.push(self.current_workspace.clone());
+    pub fn workspaces(&self, origin: &Origin) -> Vec<Workspace> {
+        let mut workspaces = self.listed_workspaces(origin);
+        let (current_origin, current) = &self.current_workspace;
+        if current_origin == origin && !workspaces.iter().any(|known| known.id == current.id) {
+            workspaces.push(current.clone());
         }
         workspaces
     }
 
-    /// The Workspaces the Sessions this listing holds for the Origin in view
-    /// are rooted in, each once, newest work first: what the Server's answers
-    /// have said, short of the one this client works in.
-    pub fn listed_workspaces(&self) -> Vec<Workspace> {
+    /// The Workspaces the Sessions this listing holds for `origin` are rooted
+    /// in, each once, newest work first: what the Server's answers have said,
+    /// short of the one this client works in.
+    pub fn listed_workspaces(&self, origin: &Origin) -> Vec<Workspace> {
         shaman_protocol::distinct_workspaces(
-            self.sessions()
+            self.sessions_for(origin)
                 .iter()
                 .filter_map(|session| session.workspace()),
         )
@@ -1048,97 +976,48 @@ impl SessionListing {
         })
     }
 
-    #[cfg(test)]
-    fn scope(&self) -> &SessionListScope {
-        &self.scope
-    }
-
-    pub fn outlook(&self) -> &Origin {
-        &self.outlook
-    }
-
-    /// The Workspace this client runs in, which is what `CurrentWorkspace`
-    /// scope means and what a surface narrowing to "where I am" narrows to.
-    pub fn current_workspace(&self) -> &Workspace {
+    /// The Workspace this client runs in and the Server it is on, which is
+    /// what a surface narrowing to "where I am" narrows to.
+    pub fn current_workspace(&self) -> &(Origin, Workspace) {
         &self.current_workspace
     }
 
-    /// Takes the Workspace this client has moved to. A listing narrowed to the
-    /// one it was made for follows the reader across, so "where I am" goes on
-    /// meaning where they are; one asking for every Workspace is already asking
-    /// for the new one and is left alone. Nothing is asked of the server here:
-    /// a surface that wants its listing to answer for the new Workspace asks
-    /// for it.
-    pub fn adopt_current_workspace(&mut self, workspace: impl Into<Workspace>) {
-        let workspace = workspace.into();
-        if matches!(self.scope, SessionListScope::CurrentWorkspace(_)) {
-            self.scope = SessionListScope::CurrentWorkspace(workspace.clone());
-        }
-        self.current_workspace = workspace;
+    /// Takes the Workspace this client has moved to, on `origin`. Nothing is
+    /// asked of the server here: a surface that wants its listing to answer
+    /// for the new Workspace asks for it.
+    pub fn adopt_current_workspace(&mut self, origin: Origin, workspace: impl Into<Workspace>) {
+        self.current_workspace = (origin, workspace.into());
     }
 
-    /// Turns this listing toward another Origin. Its rows and request state
-    /// become the ones the surface reads; every other Origin's state remains
-    /// held separately and no reply can cross between them.
-    pub fn adopt_outlook(&mut self, outlook: Origin) {
-        self.outlook = outlook;
-    }
-
-    pub fn is_loading(&self) -> bool {
-        self.current_origin().is_some_and(|origin| origin.loading)
-    }
-
-    pub fn is_loading_across(&self, origins: &[Origin]) -> bool {
-        origins.iter().any(|origin| {
+    /// Whether any of `origins` has a fresh listing outstanding.
+    pub fn is_loading<'a>(&self, origins: impl IntoIterator<Item = &'a Origin>) -> bool {
+        origins.into_iter().any(|origin| {
             self.origins
                 .get(origin)
                 .is_some_and(|listing| listing.loading)
         })
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.current_origin()
-            .and_then(|origin| origin.error.as_ref().map(OriginError::as_str))
-    }
-
-    pub fn error_across(&self, origins: &[Origin]) -> Option<&str> {
-        origins.iter().find_map(|origin| {
-            self.origins
-                .get(origin)
-                .and_then(|listing| listing.error.as_ref().map(OriginError::as_str))
+    /// What the reader is to be told went wrong: a failure reported beside the
+    /// rows, or else the first of `origins` whose listing failed.
+    pub fn error<'a>(&'a self, origins: impl IntoIterator<Item = &'a Origin>) -> Option<&'a str> {
+        self.reported.as_deref().or_else(|| {
+            origins
+                .into_iter()
+                .find_map(|origin| self.origins.get(origin)?.error.as_deref())
         })
     }
 
     /// Reports a failure that did not come from a listing request — an
     /// attach the server refused, say — beside the Sessions on show.
     pub fn report_error(&mut self, error: String) {
-        self.current_origin_mut().error = Some(OriginError::Reported(error));
+        self.reported = Some(error);
     }
 
-    /// Reports a failure of listing discovery itself (such as Everywhere's
-    /// paired-Remote read), which clears as soon as a fresh listing starts or
-    /// lands.
-    pub fn report_listing_error(&mut self, error: String) {
-        self.current_origin_mut().error = Some(OriginError::Listing(error));
-    }
-
-    /// Clears a failure recorded for listing on the Origin on show, leaving
-    /// any non-listing refusal reported beside the rows alone.
-    pub fn clear_listing_error(&mut self) {
-        if let Some(origin) = self.origins.get_mut(&self.outlook)
-            && origin.error.as_ref().is_some_and(OriginError::is_listing)
-        {
-            origin.error = None;
-        }
-    }
-
+    /// Clears every failure held: the reader is being answered afresh.
     pub fn clear_error(&mut self) {
-        self.current_origin_mut().error = None;
-    }
-
-    /// Clears any complaint held for `outlook`.
-    pub fn clear_origin_error(&mut self, outlook: &Origin) {
-        if let Some(origin) = self.origins.get_mut(outlook) {
+        self.reported = None;
+        for origin in self.origins.values_mut() {
             origin.error = None;
         }
     }
@@ -1165,14 +1044,6 @@ impl SessionListing {
             .filter(|origin| origin.pending_request.as_ref() == Some(request))
     }
 
-    fn current_origin(&self) -> Option<&OriginListing> {
-        self.origins.get(&self.outlook)
-    }
-
-    fn current_origin_mut(&mut self) -> &mut OriginListing {
-        self.origins.entry(self.outlook.clone()).or_default()
-    }
-
     fn origin_mut(&mut self, outlook: Origin) -> &mut OriginListing {
         self.origins.entry(outlook).or_default()
     }
@@ -1193,51 +1064,49 @@ mod tests {
     fn a_reply_to_a_superseded_request_is_dropped_and_the_current_one_lands() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let superseded = listing.refresh();
-        let current = listing.refresh();
+        let superseded = listing.refresh_origin(Origin::Local);
+        let current = listing.refresh_origin(Origin::Local);
 
         assert!(
             !listing.load(&superseded, vec![summary("Stale", 3)]),
             "a reply to a superseded request is not the listing the reader asked for"
         );
-        assert!(listing.sessions().is_empty(), "the stale reply landed");
+        assert!(
+            listing.sessions_for(&Origin::Local).is_empty(),
+            "the stale reply landed"
+        );
         assert!(listing.load(&current, vec![summary("Fresh", 3)]));
         assert_eq!(titles(&listing), vec!["Fresh"]);
-        assert!(!listing.is_loading(), "the reply ended the wait");
+        assert!(
+            !listing.is_loading(&[Origin::Local]),
+            "the reply ended the wait"
+        );
     }
 
     #[test]
     fn each_origin_keeps_its_own_rows_and_reply_sequence() {
-        let workspace = root().join("client");
-        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let local = listing.refresh();
-        let studio = shaman_protocol::Origin::Remote("studio".to_owned());
-        listing.adopt_outlook(studio.clone());
-        let remote = listing.refresh();
+        let mut listing =
+            SessionListing::new(SessionListSurface::SessionPicker, root().join("client"));
+        let studio = Origin::Remote("studio".to_owned());
+        let local = listing.refresh_origin(Origin::Local);
+        let remote = listing.refresh_origin(studio.clone());
 
         assert!(listing.load(&remote, vec![summary("Remote", 2)]));
-        assert_eq!(titles(&listing), vec!["Remote"]);
-        assert_eq!(listing.sessions()[0].reference().origin, studio);
+        assert!(listing.load(&local, vec![summary("Local", 1)]));
 
-        assert!(
-            !listing.load(&local, vec![summary("Local", 1)]),
-            "a valid reply for another origin does not move the origin on show"
-        );
-        assert_eq!(titles(&listing), vec!["Remote"]);
-
-        listing.adopt_outlook(shaman_protocol::Origin::Local);
-        assert_eq!(titles(&listing), vec!["Local"]);
-        assert_eq!(
-            listing.sessions()[0].reference().origin,
-            shaman_protocol::Origin::Local
-        );
+        for (origin, title) in [(studio, "Remote"), (Origin::Local, "Local")] {
+            let rows = listing.sessions_for(&origin);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title(), title);
+            assert_eq!(rows[0].reference().origin, origin);
+        }
     }
 
     #[test]
     fn a_listing_orders_its_sessions_most_recently_updated_first() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
 
         listing.load(
             &request,
@@ -1252,52 +1121,26 @@ mod tests {
     }
 
     #[test]
-    fn toggling_scope_widens_to_every_workspace_and_asks_again() {
-        let workspace = root().join("client");
-        let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
-        listing.fail(&request, "unreachable".to_owned());
-
-        let widened = listing.toggle_scope();
-
-        assert_eq!(listing.scope(), &SessionListScope::AllWorkspaces);
-        assert_eq!(widened.scope(), &SessionListScope::AllWorkspaces);
-        assert!(
-            listing.error().is_none(),
-            "asking again leaves the previous failure behind"
-        );
-        assert!(listing.is_loading());
-
-        let narrowed = listing.toggle_scope();
-
-        assert_eq!(
-            narrowed.scope(),
-            &SessionListScope::CurrentWorkspace(workspace.clone().into()),
-            "narrowing returns to the workspace the listing was made for"
-        );
-    }
-
-    #[test]
     fn a_failure_reports_against_the_request_it_answers() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let superseded = listing.refresh();
-        let current = listing.refresh();
+        let superseded = listing.refresh_origin(Origin::Local);
+        let current = listing.refresh_origin(Origin::Local);
 
         assert!(!listing.fail(&superseded, "stale".to_owned()));
-        assert!(listing.error().is_none());
+        assert!(listing.error(&[Origin::Local]).is_none());
         assert!(listing.fail(&current, "unreachable".to_owned()));
-        assert_eq!(listing.error(), Some("unreachable"));
-        assert!(!listing.is_loading());
+        assert_eq!(listing.error(&[Origin::Local]), Some("unreachable"));
+        assert!(!listing.is_loading(&[Origin::Local]));
     }
 
     #[test]
     fn a_derived_title_and_icon_land_on_the_session_they_name() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Ask about tests", 1)]);
-        let session_id = listing.sessions()[0].id();
+        let session_id = listing.sessions_for(&Origin::Local)[0].id();
 
         listing.retitle_origin(
             Origin::Local,
@@ -1308,53 +1151,59 @@ mod tests {
         );
 
         assert_eq!(titles(&listing), vec!["Testing"]);
-        assert_eq!(listing.sessions()[0].icon(), Some("md-bug"));
+        assert_eq!(
+            listing.sessions_for(&Origin::Local)[0].icon(),
+            Some("md-bug")
+        );
     }
 
     #[test]
     fn a_settle_lands_on_the_session_it_names_without_moving_the_order() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Newer", 2), summary("Set aside", 1)]);
-        let session_id = listing.sessions()[1].id();
+        let session_id = listing.sessions_for(&Origin::Local)[1].id();
 
         listing.settle_origin(Origin::Local, session_id, Some(SessionTimestamp(9)));
 
         assert_eq!(titles(&listing), vec!["Newer", "Set aside"]);
         assert_eq!(
-            listing.sessions()[1].settled_at(),
+            listing.sessions_for(&Origin::Local)[1].settled_at(),
             Some(SessionTimestamp(9))
         );
-        assert_eq!(listing.sessions()[0].settled_at(), None);
+        assert_eq!(listing.sessions_for(&Origin::Local)[0].settled_at(), None);
 
         listing.settle_origin(Origin::Local, session_id, None);
 
-        assert_eq!(listing.sessions()[1].settled_at(), None);
+        assert_eq!(listing.sessions_for(&Origin::Local)[1].settled_at(), None);
     }
 
     #[test]
     fn a_working_change_lands_on_the_session_it_names_without_moving_the_order() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Newer", 2), summary("Working", 1)]);
-        let session_id = listing.sessions()[1].id();
+        let session_id = listing.sessions_for(&Origin::Local)[1].id();
 
         listing.set_working_origin(Origin::Local, session_id, Some(SessionTimestamp(9)));
 
         assert_eq!(titles(&listing), vec!["Newer", "Working"]);
         assert_eq!(
-            listing.sessions()[1].working_since(),
+            listing.sessions_for(&Origin::Local)[1].working_since(),
             Some(SessionTimestamp(9)),
             "the row the change names says its work is live"
         );
-        assert_eq!(listing.sessions()[0].working_since(), None);
+        assert_eq!(
+            listing.sessions_for(&Origin::Local)[0].working_since(),
+            None
+        );
 
         listing.set_working_origin(Origin::Local, session_id, None);
 
         assert_eq!(
-            listing.sessions()[1].working_since(),
+            listing.sessions_for(&Origin::Local)[1].working_since(),
             None,
             "and the turn settling clears the reading"
         );
@@ -1364,9 +1213,9 @@ mod tests {
     fn a_deleted_session_leaves_the_listing() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Kept", 2), summary("Deleted", 1)]);
-        let deleted = listing.sessions()[1].id();
+        let deleted = listing.sessions_for(&Origin::Local)[1].id();
 
         listing.remove_origin(Origin::Local, deleted);
 
@@ -1378,9 +1227,9 @@ mod tests {
     fn a_catalog_reconciliation_keeps_only_the_sessions_it_names() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Kept", 2), summary("Gone", 1)]);
-        let kept = listing.sessions()[0].id();
+        let kept = listing.sessions_for(&Origin::Local)[0].id();
 
         listing.retain_origin(Origin::Local, &[kept]);
 
@@ -1391,17 +1240,17 @@ mod tests {
     fn clearing_a_listing_drops_what_it_held_and_what_it_awaited() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Listed", 1)]);
         listing.fail(&request, "unreachable".to_owned());
-        let in_flight = listing.refresh();
+        let in_flight = listing.refresh_origin(Origin::Local);
 
         listing.clear();
 
-        assert!(listing.sessions().is_empty());
-        assert!(listing.error().is_none());
-        assert!(!listing.is_loading());
-        let reopened = listing.refresh();
+        assert!(listing.sessions_for(&Origin::Local).is_empty());
+        assert!(listing.error(&[Origin::Local]).is_none());
+        assert!(!listing.is_loading(&[Origin::Local]));
+        let reopened = listing.refresh_origin(Origin::Local);
         assert!(
             !listing.load(&in_flight, vec![summary("Late", 1)]),
             "a pre-close reply cannot collide with the request made after reopening"
@@ -1414,10 +1263,10 @@ mod tests {
     fn reopening_does_not_reuse_the_request_sequence_from_before_clear() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let before_close = listing.refresh();
+        let before_close = listing.refresh_origin(Origin::Local);
 
         listing.clear();
-        let after_reopen = listing.refresh();
+        let after_reopen = listing.refresh_origin(Origin::Local);
 
         assert!(
             !listing.load(&before_close, vec![summary("Late", 1)]),
@@ -1427,38 +1276,39 @@ mod tests {
     }
 
     #[test]
-    fn an_origin_returning_to_everywhere_does_not_reuse_its_old_request_sequence() {
+    fn an_origin_paired_again_does_not_reuse_its_old_request_sequence() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
         let remote = Origin::Remote("studio".to_owned());
         let stale = listing.refresh_origin(remote.clone());
 
-        listing.retain_origins(&[Origin::Local]);
+        listing.remove_origin_catalog(&remote);
         let current = listing.refresh_origin(remote);
 
         assert!(
             !listing.load(&stale, vec![summary("Stale", 1)]),
-            "a reply from before the origin left Everywhere cannot validate again"
+            "a reply from before the origin left cannot validate again"
         );
-        listing.load(&current, vec![summary("Current", 2)]);
-        assert!(
-            !listing.awaits(&current),
-            "the current reply lands even though another origin is on show"
+        assert!(listing.load(&current, vec![summary("Current", 2)]));
+        assert_eq!(
+            listing.sessions_for(&Origin::Remote("studio".to_owned()))[0].title(),
+            "Current"
         );
-        listing.adopt_outlook(Origin::Remote("studio".to_owned()));
-        assert_eq!(titles(&listing), vec!["Current"]);
     }
 
     #[test]
     fn a_failure_of_its_own_stands_beside_the_sessions_already_listed() {
         let workspace = root().join("client");
         let mut listing = SessionListing::new(SessionListSurface::SessionPicker, workspace.clone());
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         listing.load(&request, vec![summary("Listed", 1)]);
 
         listing.report_error("the server refused the attach".to_owned());
 
-        assert_eq!(listing.error(), Some("the server refused the attach"));
+        assert_eq!(
+            listing.error(&[Origin::Local]),
+            Some("the server refused the attach")
+        );
         assert_eq!(
             titles(&listing),
             vec!["Listed"],
@@ -1467,7 +1317,7 @@ mod tests {
 
         listing.clear_error();
 
-        assert!(listing.error().is_none());
+        assert!(listing.error(&[Origin::Local]).is_none());
         assert_eq!(titles(&listing), vec!["Listed"]);
     }
 
@@ -1478,7 +1328,7 @@ mod tests {
             root().join("here"),
             SessionListScope::AllWorkspaces,
         );
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
 
         listing.load(
             &request,
@@ -1491,7 +1341,7 @@ mod tests {
 
         assert_eq!(
             listing
-                .workspaces()
+                .workspaces(&Origin::Local)
                 .into_iter()
                 .map(|workspace| workspace.path)
                 .collect::<Vec<_>>(),
@@ -1512,13 +1362,13 @@ mod tests {
             root().join("here"),
             SessionListScope::AllWorkspaces,
         );
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
 
         listing.load(&request, vec![rooted("Work here", &root().join("here"), 4)]);
 
         assert_eq!(
             listing
-                .workspaces()
+                .workspaces(&Origin::Local)
                 .into_iter()
                 .map(|workspace| workspace.path)
                 .collect::<Vec<_>>(),
@@ -1536,7 +1386,7 @@ mod tests {
             root().join("here"),
             SessionListScope::AllWorkspaces,
         );
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
 
         listing.load(
             &request,
@@ -1551,7 +1401,7 @@ mod tests {
 
         assert_eq!(
             listing
-                .workspaces()
+                .workspaces(&Origin::Local)
                 .into_iter()
                 .map(|workspace| workspace.path)
                 .collect::<Vec<_>>(),
@@ -1561,7 +1411,7 @@ mod tests {
 
     fn ids(listing: &SessionListing) -> Vec<SessionId> {
         listing
-            .sessions()
+            .sessions_for(&Origin::Local)
             .iter()
             .map(|session| session.id())
             .collect()
@@ -1575,7 +1425,7 @@ mod tests {
         use crate::events::ManagedEvent;
 
         let mut listing = SessionListing::new(SessionListSurface::Sidebar, root().join("client"));
-        let request = listing.refresh();
+        let request = listing.refresh_origin(Origin::Local);
         let (kept, gone) = (summary("Kept", 2), summary("Gone", 1));
         let (kept_id, gone_id) = (kept.id(), gone.id());
         assert!(listing.load(&request, vec![kept, gone]));
@@ -1630,7 +1480,7 @@ mod tests {
 
     fn titles(listing: &SessionListing) -> Vec<&str> {
         listing
-            .sessions()
+            .sessions_for(&Origin::Local)
             .iter()
             .map(|session| session.title())
             .collect()
@@ -1652,13 +1502,13 @@ mod tests {
         let mut listing = SessionListing::new(SessionListSurface::Sidebar, workspace);
 
         // A failed listing reports its error and marks a catch-up answer as moving the frame.
-        let failed = listing.refresh();
+        let failed = listing.refresh_origin(Origin::Local);
         assert!(listing.fail(
             &failed,
             "Could not reach the server to load sessions".to_owned()
         ));
         assert_eq!(
-            listing.error(),
+            listing.error(&[Origin::Local]),
             Some("Could not reach the server to load sessions")
         );
 
@@ -1669,36 +1519,45 @@ mod tests {
         );
         assert!(listing.load(&catch_up, vec![summary("Recovered", 2)]));
         assert!(
-            listing.error().is_none(),
+            listing.error(&[Origin::Local]).is_none(),
             "a successful load clears a prior listing error"
         );
 
         // A fresh refresh clears a prior listing error immediately while loading.
         let failed_again = listing.catch_up_origin(Origin::Local);
         listing.fail(&failed_again, "Could not load sessions".to_owned());
-        assert_eq!(listing.error(), Some("Could not load sessions"));
-        let refreshed = listing.refresh();
+        assert_eq!(
+            listing.error(&[Origin::Local]),
+            Some("Could not load sessions")
+        );
+        let refreshed = listing.refresh_origin(Origin::Local);
         assert!(
-            listing.error().is_none(),
+            listing.error(&[Origin::Local]).is_none(),
             "starting a fresh listing clears the previous listing failure"
         );
         assert!(listing.load_authoritative(&refreshed, vec![summary("Fresh", 3)]));
-        assert!(listing.error().is_none());
+        assert!(listing.error(&[Origin::Local]).is_none());
 
         // load_authoritative also clears a listing error after a catch-up failure.
         let failed_before_auth = listing.catch_up_origin(Origin::Local);
         listing.fail(&failed_before_auth, "Could not load sessions".to_owned());
         let authoritative = listing.catch_up_origin(Origin::Local);
         assert!(listing.load_authoritative(&authoritative, vec![summary("Authoritative", 4)]));
-        assert!(listing.error().is_none());
+        assert!(listing.error(&[Origin::Local]).is_none());
 
         // A non-listing failure reported beside the rows survives a background refresh and load
         // (as when a picker refuses an attach and refreshes its list).
         listing.report_error("the server refused the attach".to_owned());
-        let after_refusal = listing.refresh();
-        assert_eq!(listing.error(), Some("the server refused the attach"));
+        let after_refusal = listing.refresh_origin(Origin::Local);
+        assert_eq!(
+            listing.error(&[Origin::Local]),
+            Some("the server refused the attach")
+        );
         assert!(listing.load(&after_refusal, vec![summary("Still listed", 5)]));
-        assert_eq!(listing.error(), Some("the server refused the attach"));
+        assert_eq!(
+            listing.error(&[Origin::Local]),
+            Some("the server refused the attach")
+        );
     }
 
     fn summary(title: &str, updated_at: u64) -> SessionListItem {

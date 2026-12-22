@@ -23,6 +23,7 @@ use crate::{
     },
 };
 
+use super::super::ClipboardRead;
 use super::super::provider_management::{
     ProviderAsk, ProviderFailure, ProviderManaged, UpdatesChecked,
 };
@@ -33,7 +34,6 @@ use super::super::visual_preview::{
     VisualDecodeTarget, VisualExportBytes, VisualStill, VisualStillFailure, VisualStillRequest,
     write_visual_export_atomically,
 };
-use super::super::{ClipboardRead, EverywhereListRequest};
 use super::clipboard_reader::{ClipboardReader, native_clipboard_source};
 use shaman_client_model::visuals::VisualStillBytes;
 
@@ -559,9 +559,6 @@ impl TuiClient {
             ApplicationTransition::BeginConnecting => {
                 spawn_remote_listing(context.access_commands(), pairing());
             }
-            ApplicationTransition::ListEverywhereRemotes(request_id) => {
-                spawn_everywhere_remote_listing(context.access_commands(), request_id, pairing());
-            }
             ApplicationTransition::PreviewInvite { request, invite } => {
                 spawn_invite_preview(request, invite, pairing());
             }
@@ -647,14 +644,6 @@ pub(super) enum PairingResult {
     Peers(PeerAnswer<crate::tui::ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
-    EverywhereRemotesListed {
-        request: EverywhereListRequest,
-        remotes: Vec<crate::protocol::Remote>,
-    },
-    EverywhereRemoteListingFailed {
-        request: EverywhereListRequest,
-        error: String,
-    },
     InvitePreviewed {
         request: crate::tui::ConnectRequest,
         invite: crate::protocol::InviteText,
@@ -768,23 +757,6 @@ fn spawn_check_connectivity(
         if let Ok(snapshots) = commands.remote_connectivity().await {
             let _ = results.send(PairingResult::RemoteConnectivityUpdated(snapshots));
         }
-    });
-}
-
-fn spawn_everywhere_remote_listing(
-    commands: Administration,
-    request: EverywhereListRequest,
-    results: Answers<PairingResult>,
-) {
-    tokio::spawn(async move {
-        let result = match commands.list_remotes().await {
-            Ok(remotes) => PairingResult::EverywhereRemotesListed { request, remotes },
-            Err(error) => PairingResult::EverywhereRemoteListingFailed {
-                request,
-                error: error.to_string(),
-            },
-        };
-        let _ = results.send(result);
     });
 }
 

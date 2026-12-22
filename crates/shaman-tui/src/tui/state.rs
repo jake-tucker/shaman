@@ -37,7 +37,6 @@ use shaman_client_model::{
     model_picker::PostureCycle,
     remote_access::AccessMoved,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
-    sidebar::SidebarListing,
     subagent_picker::SubagentPickerRow,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure},
     view::{PressedUnit, SessionView, UnitPress},
@@ -59,7 +58,7 @@ use crate::{
 };
 
 use super::{
-    EverywhereListRequest, SessionListRequest, SessionListSurface,
+    SessionListRequest, SessionListSurface,
     agent_selection_list::AgentSelectionAction,
     approval_posture_picker::{ApprovalPosturePicker, PostureBounds},
     aside::{Aside, AsidePresentation, AsidePress},
@@ -136,7 +135,7 @@ use super::{
         DirectExtraKind, ServeIdentityKeys, ServeInputMode, ServeOverlay, ServeRequest, ServeWays,
         WayAction,
     },
-    session_picker::{SessionPicker, SessionPickerListing},
+    session_picker::SessionPicker,
     settings_panel::{AvailabilityRead, ProvidersAction, RowOpened, SettingsPanel},
     sidebar::{Sidebar, SidebarActivation, SidebarPress},
     slots::RenderSlots,
@@ -774,10 +773,6 @@ pub struct TuiState {
     pub(super) settings_panel: SettingsPanel,
 }
 
-/// How the Sidebar takes an Outlook turned toward, beside the listing it
-/// draws: deliberately, or from a row another surface listed.
-type AdoptOutlook = fn(&mut Sidebar, &mut SidebarListing, Origin);
-
 enum OutlookTurn {
     Deliberate,
     SessionRow {
@@ -964,13 +959,19 @@ impl TuiState {
     /// Gives every surface holding a reading of the Workspace the Landing
     /// stands in the one it stands in now.
     fn landing_moved(&mut self) {
+        self.landing_workspace_moved();
+        self.sync_composer_completion();
+    }
+
+    fn landing_workspace_moved(&mut self) {
+        let origin = self.model.outlook().clone();
         let workspace = self.model.landing().workspace().clone();
-        self.session_picker.adopt_workspace(workspace.clone());
+        self.session_picker
+            .adopt_workspace(origin.clone(), workspace.clone());
         self.model
             .workspace_picker_mut()
             .adopt_workspace(workspace.clone());
-        self.model.sidebar_mut().adopt_workspace(workspace);
-        self.sync_composer_completion();
+        self.model.sidebar_mut().adopt_workspace(origin, workspace);
     }
 
     fn abandon_pending_attach(&mut self) {
@@ -1111,8 +1112,6 @@ impl TuiState {
         }
         self.outlook_unresolved = true;
         self.cancel_workspace_resolution(WorkspaceResolutionSurface::Outlook);
-        self.sidebar
-            .refresh_after_outlook_workspace(self.model.sidebar_mut());
     }
 
     /// Turns toward `outlook` to land in a Workspace of its Server already
@@ -1160,11 +1159,7 @@ impl TuiState {
         if *self.model.outlook() == outlook {
             return;
         }
-        let (fallback_workspace, fallback_execution_directory, adopt_sidebar): (
-            Workspace,
-            Option<PathBuf>,
-            AdoptOutlook,
-        ) = match turn {
+        let (fallback_workspace, fallback_execution_directory) = match turn {
             // Its Server says where this is, or, not letting this side ask,
             // nowhere.
             OutlookTurn::Deliberate => (
@@ -1173,16 +1168,11 @@ impl TuiState {
                     .why_browsing_not_allowed(&outlook)
                     .is_none()
                     .then(|| PathBuf::from(".")),
-                Sidebar::adopt_outlook,
             ),
             OutlookTurn::SessionRow {
                 fallback_workspace,
                 fallback_execution_directory,
-            } => (
-                fallback_workspace,
-                fallback_execution_directory,
-                Sidebar::adopt_outlook_from_row,
-            ),
+            } => (fallback_workspace, fallback_execution_directory),
         };
         // The route is left as the Client turns, which may hand the Landing
         // back a Prompt written for the Server turned away from; the
@@ -1198,7 +1188,6 @@ impl TuiState {
             outlook,
             fallback_workspace,
             fallback_execution_directory,
-            adopt_sidebar,
             turned.left_behind,
         );
     }
@@ -1221,7 +1210,6 @@ impl TuiState {
             Origin::Local,
             Workspace::directory(PathBuf::from(".")),
             Some(PathBuf::from(".")),
-            Sidebar::adopt_outlook,
             left_behind,
         );
         self.begin_workspace_resolution(WorkspaceResolutionSurface::Outlook);
@@ -1232,7 +1220,6 @@ impl TuiState {
         outlook: Origin,
         fallback_workspace: Workspace,
         fallback_execution_directory: Option<PathBuf>,
-        adopt_sidebar: AdoptOutlook,
         left_behind: shaman_client_model::draft::LeftBehind,
     ) {
         self.leave_route_surfaces();
@@ -1245,17 +1232,12 @@ impl TuiState {
         self.model
             .landing_mut()
             .turn_to(&outlook, (fallback_workspace, fallback_execution_directory));
-        let workspace = self.model.landing().workspace().clone();
         self.skill_catalog = None;
         self.model_picker.adopt_outlook(outlook.clone());
         self.model_options = ModelOptions::default();
         self.pending_model_options = false;
-        self.session_picker.adopt_workspace(workspace.clone());
-        self.model
-            .workspace_picker_mut()
-            .adopt_workspace(workspace.clone());
-        self.model.sidebar_mut().adopt_workspace(workspace);
-        self.session_picker.adopt_outlook(outlook.clone());
+        self.landing_workspace_moved();
+        self.session_picker.close();
         self.workspace_picker.close_menu();
         self.model
             .workspace_picker_mut()
@@ -1275,7 +1257,8 @@ impl TuiState {
                 .workspace_picker_mut()
                 .adopt_workspace_paths(paths);
         }
-        adopt_sidebar(&mut self.sidebar, self.model.sidebar_mut(), outlook);
+        // A Session the Sidebar was opening is left with the route.
+        self.sidebar.abandon_attach();
         self.sync_composer_completion();
         // Onboarding is the Client's own Server's, so what was offered is
         // withdrawn on turning to a Remote and offered again on turning back.
@@ -1291,7 +1274,6 @@ impl TuiState {
     /// Catalog of the Session on screen or another surface's interest.
     pub(super) fn catalog_origins(&self) -> HashSet<Origin> {
         let mut origins = self.model.sidebar().catalog_origins();
-        origins.extend(self.session_picker.catalog_origins());
         if self.composer_completion.completing_model() {
             origins.extend(self.model.mention_remotes());
         }
@@ -1871,7 +1853,11 @@ impl TuiState {
     }
 
     pub(super) fn known_workspaces(&self) -> Vec<Workspace> {
-        let sidebar = self.model.sidebar().listing().listed_workspaces();
+        let sidebar = self
+            .model
+            .sidebar()
+            .listing()
+            .listed_workspaces(self.model.outlook());
         let picker = self.model.workspace_picker().listed_workspaces();
         crate::protocol::distinct_workspaces(
             sidebar
@@ -1978,17 +1964,13 @@ impl TuiState {
         self.adopt_workspace_paths(&Origin::Local, &event);
         self.reconcile_questionnaire_catalog(&Origin::Local, &event);
         // The managed catalog stream belongs to the local Server. A Remote
-        // Outlook has its own main view and pickers, but Everywhere still
-        // keeps the local Origin's Sidebar rows live in the background, which
-        // is what the model answers an event that is not the Outlook's news.
+        // Outlook has its own main view, but the listings keep the local
+        // Origin's rows live in the background.
         if !applied.news_of_outlook {
             if event.moves_the_session_catalog() {
-                if self.model.sidebar().includes_origin(&Origin::Local) {
-                    self.apply_sidebar_catalog_event(&Origin::Local, &event);
-                }
-                if self.session_picker.includes_origin(&Origin::Local) {
-                    self.apply_session_picker_catalog_event(&Origin::Local, &event);
-                }
+                self.apply_sidebar_catalog_event(&Origin::Local, &event);
+                self.session_picker
+                    .take_catalog_event(&Origin::Local, &event);
             }
             return applied;
         }
@@ -2072,9 +2054,7 @@ impl TuiState {
             if self.model.sidebar().includes_origin(outlook) {
                 self.apply_sidebar_catalog_event(outlook, &event);
             }
-            if self.session_picker.includes_origin(outlook) {
-                self.apply_session_picker_catalog_event(outlook, &event);
-            }
+            self.session_picker.take_catalog_event(outlook, &event);
         }
     }
 
@@ -2110,8 +2090,7 @@ impl TuiState {
         }
     }
 
-    /// Drops one Origin's rows from the listings that range over Everywhere,
-    /// which both a Remote that stopped answering and one whose Pairing ended
+    /// Drops one Origin's rows from the listings, which both a Remote that stopped answering and one whose Pairing ended
     /// leave behind.
     fn drop_origin_rows(&mut self, outlook: &Origin) {
         // A Remote this Client can no longer reach at all is past recovering:
@@ -2911,12 +2890,6 @@ impl TuiState {
             .take_catalog_event(self.model.sidebar_mut(), outlook, event);
     }
 
-    /// Applies the catalog facts a Session picker already on screen can take
-    /// in place for one Origin, and the Workspace Picker's share of them.
-    fn apply_session_picker_catalog_event(&mut self, outlook: &Origin, event: &ManagedEvent) {
-        self.session_picker.take_catalog_event(outlook, event);
-    }
-
     /// Takes up a Settings snapshot the model has just taken as the whole
     /// truth about what every Setting is worth, which is what makes an edit's
     /// round trip — and not the keystroke that started it — move a settings
@@ -3199,6 +3172,7 @@ impl TuiState {
         else {
             return;
         };
+        let origin = self.model.outlook().clone();
         let workspace = session.workspace.clone();
         let execution_directory = session.execution_directory.clone();
         self.move_follow = Some(ResolveWorkspaceRequest {
@@ -3209,7 +3183,7 @@ impl TuiState {
             path: workspace.path.clone(),
         });
         self.sidebar
-            .follow_move(self.model.sidebar_mut(), left, workspace);
+            .follow_move(self.model.sidebar_mut(), &origin, left, workspace);
     }
 
     /// Whether the open Session is a Sidekick's, standing in its Server's
@@ -4575,17 +4549,6 @@ pub enum ApplicationEvent {
     Peers(PeerAnswer<ServeRequest, String>),
     RemotesListed(Vec<crate::protocol::Remote>),
     RemoteListingFailed(String),
-    /// The paired-Remote list requested specifically for an Everywhere
-    /// Session surface. It is distinct from the Connect overlay's listing,
-    /// which also probes the Remotes it presents.
-    EverywhereRemotesListed {
-        request: EverywhereListRequest,
-        remotes: Vec<crate::protocol::Remote>,
-    },
-    EverywhereRemoteListingFailed {
-        request: EverywhereListRequest,
-        error: String,
-    },
     Discovery(ConnectRequest, shaman_client_model::discovery::Answer),
     /// Live state update from `D`'s interactive pairing SSE stream.
     InteractiveDesktopUpdated {
@@ -5440,9 +5403,6 @@ pub enum ApplicationTransition {
     /// logged in there, each answering by itself with
     /// [`ApplicationEvent::Discovery`], all naming the request.
     FindMachines(ConnectRequest),
-    /// Ask the local Server for paired Remotes without opening or refreshing
-    /// the Connect overlay.
-    ListEverywhereRemotes(EverywhereListRequest),
     /// Explicitly open ONE interactive pairing attempt on `D` and stream state
     /// updates back to `/serve`.
     OpenInteractiveDesktop(crate::protocol::interactive_pairing::OpenInteractiveDesktopRequest),
@@ -6561,9 +6521,8 @@ impl Application {
                     // its main content, not to the listing that led there.
                     Ok(self.fail_open_session_attach(AttachFailure::other(error)))
                 } else {
-                    Ok(Self::session_picker_listing_transition(
-                        self.state.session_picker.fail_attach(error),
-                    ))
+                    let asks = self.state.session_picker.fail_attach(error);
+                    Ok(self.session_picker_listing_transition(asks))
                 }
             }
             ApplicationEvent::OriginSessionAttachFailed { reference, failure } => {
@@ -6586,9 +6545,8 @@ impl Application {
                 {
                     Ok(self.fail_open_session_attach(failure))
                 } else {
-                    Ok(Self::session_picker_listing_transition(
-                        self.state.session_picker.fail_attach(failure.error),
-                    ))
+                    let asks = self.state.session_picker.fail_attach(failure.error);
+                    Ok(self.session_picker_listing_transition(asks))
                 }
             }
             ApplicationEvent::SessionDeletionFailed { reference, error } => {
@@ -6891,48 +6849,6 @@ impl Application {
             }
             ApplicationEvent::Discovery(request, answer) => {
                 self.state.model.discovery.receive(request, answer);
-                Ok(ApplicationTransition::Continue)
-            }
-            ApplicationEvent::EverywhereRemotesListed { request, remotes } => {
-                let requests = match request.surface() {
-                    SessionListSurface::SessionPicker => self
-                        .state
-                        .session_picker
-                        .load_everywhere_remotes(request, remotes.clone()),
-                    SessionListSurface::Sidebar => self
-                        .state
-                        .model
-                        .sidebar_mut()
-                        .load_everywhere_remotes(request, remotes.clone()),
-                    SessionListSurface::Notifications => None,
-                };
-                if requests.is_some() {
-                    self.state.know_remote_icons(&remotes);
-                }
-                Ok(
-                    requests.map_or(ApplicationTransition::Continue, |requests| {
-                        ApplicationTransition::ReconcileCatalogOrigins {
-                            catalog_origins: self.state.catalog_origins(),
-                            requests,
-                        }
-                    }),
-                )
-            }
-            ApplicationEvent::EverywhereRemoteListingFailed { request, error } => {
-                match request.surface() {
-                    SessionListSurface::SessionPicker => {
-                        self.state
-                            .session_picker
-                            .fail_everywhere_remotes(request, error);
-                    }
-                    SessionListSurface::Sidebar => {
-                        self.state
-                            .model
-                            .sidebar_mut()
-                            .fail_everywhere_remotes(request, error);
-                    }
-                    SessionListSurface::Notifications => {}
-                }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InteractiveDesktopUpdated { owner_id, state } => {
@@ -7290,14 +7206,9 @@ impl Application {
                             }
                             WorkspaceResolutionSurface::Move => {
                                 self.state.stand_in(workspace);
-                                if self.state.cancel_workspace_resolution(
+                                self.state.cancel_workspace_resolution(
                                     WorkspaceResolutionSurface::Outlook,
-                                ) {
-                                    self.state.sidebar.refresh_after_outlook_workspace(
-                                        self.state.model.sidebar_mut(),
-                                    );
-                                    return Ok(self.take_session_listing_transition());
-                                }
+                                );
                                 Ok(ApplicationTransition::Continue)
                             }
                             WorkspaceResolutionSurface::MovePicker => {
@@ -7322,10 +7233,7 @@ impl Application {
                             }
                             WorkspaceResolutionSurface::Outlook => {
                                 self.state.adopt_context(workspace);
-                                self.state.sidebar.refresh_after_outlook_workspace(
-                                    self.state.model.sidebar_mut(),
-                                );
-                                Ok(self.take_session_listing_transition())
+                                Ok(ApplicationTransition::Continue)
                             }
                             // The reader has stood on this Workspace's Landing
                             // since choosing it, so its answer fills in the
@@ -9868,17 +9776,45 @@ impl Application {
         }
     }
 
-    /// Handles the Session picker commands routed here; any other command
-    /// leaves the picker alone.
-    fn session_picker_listing_transition(listing: SessionPickerListing) -> ApplicationTransition {
-        match listing {
-            SessionPickerListing::Origin(request) => ApplicationTransition::ListSessions(request),
-            SessionPickerListing::Everywhere(request) => {
-                ApplicationTransition::ListEverywhereRemotes(request)
-            }
+    fn session_picker_listing_transition(
+        &mut self,
+        asks: Vec<SessionListRequest>,
+    ) -> ApplicationTransition {
+        let asks = self.picker_asks_allowed(asks);
+        self.listing_transition(asks)
+    }
+
+    /// Those of the Session picker's `asks` worth making: a Remote that lets
+    /// none of its Sessions be read would only refuse among every other
+    /// machine's. Narrowed to one, the picker asks it and says the refusal.
+    fn picker_asks_allowed(&mut self, asks: Vec<SessionListRequest>) -> Vec<SessionListRequest> {
+        let (model, picker) = (&self.state.model, &mut self.state.session_picker);
+        if picker.scope().origin().is_some() {
+            return asks;
+        }
+        let (allowed, refused) = asks
+            .into_iter()
+            .partition::<Vec<_>, _>(|ask| model.access_on(ask.outlook()).reads());
+        for ask in &refused {
+            picker.let_go_of(ask);
+        }
+        allowed
+    }
+
+    /// The transition that carries out `asks`, each on its own.
+    fn listing_transition(&self, mut asks: Vec<SessionListRequest>) -> ApplicationTransition {
+        match asks.len() {
+            0 => ApplicationTransition::Continue,
+            1 => ApplicationTransition::ListSessions(asks.remove(0)),
+            _ => ApplicationTransition::ReconcileCatalogOrigins {
+                catalog_origins: self.state.catalog_origins(),
+                requests: asks,
+            },
         }
     }
 
+    /// Handles the Session picker commands routed here; any other command
+    /// leaves the picker alone.
     fn handle_session_picker_command(&mut self, command: CommandId) -> ApplicationTransition {
         match command {
             CommandId::InsertSessionSearch(text) => {
@@ -9899,16 +9835,8 @@ impl Application {
                 if self.state.session_picker.is_busy() {
                     return ApplicationTransition::Continue;
                 }
-                let left_everywhere = self.state.session_picker.is_everywhere();
-                return match self.state.session_picker.toggle_scope() {
-                    SessionPickerListing::Origin(request) if left_everywhere => {
-                        ApplicationTransition::ReconcileCatalogOrigins {
-                            catalog_origins: self.state.catalog_origins(),
-                            requests: vec![request],
-                        }
-                    }
-                    listing => Self::session_picker_listing_transition(listing),
-                };
+                let asks = self.state.session_picker.toggle_scope();
+                return self.session_picker_listing_transition(asks);
             }
             CommandId::SelectSession => {
                 let Some(target) = self.state.session_picker.begin_attach() else {
@@ -9981,21 +9909,6 @@ impl Application {
                         .activate(self.state.model.sidebar_mut(), settled.as_ref())
                     {
                         SidebarActivation::Answered => ApplicationTransition::Continue,
-                        SidebarActivation::ListEverywhereRemotes => {
-                            ApplicationTransition::ListEverywhereRemotes(
-                                self.state
-                                    .model
-                                    .sidebar_mut()
-                                    .take_everywhere_remote_request()
-                                    .expect("choosing Everywhere queues its remote discovery"),
-                            )
-                        }
-                        SidebarActivation::CatalogOriginsChanged => {
-                            ApplicationTransition::ReconcileCatalogOrigins {
-                                catalog_origins: self.state.catalog_origins(),
-                                requests: Vec::new(),
-                            }
-                        }
                         // The `[unreachable]` row's offer is the banner's, on the
                         // same terms: a login where one is needed, else a retry.
                         SidebarActivation::RetryOrigin(outlook) => self.retry_origin(outlook),
@@ -11200,7 +11113,7 @@ impl Application {
     /// reader is told so on this machine's Landing. A Remote renamed is
     /// re-keyed in one atomic pass across the model and TUI — keeping open
     /// Sessions, drafts, and in-flight Prompts intact — and one gained joins
-    /// whatever lists Everywhere; nothing is said of either.
+    /// the Session listings; nothing is said of either.
     fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
         let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
         if matches!(
@@ -11268,7 +11181,10 @@ impl Application {
             });
         }
         let mut requests = self.state.model.sidebar_mut().take_remotes(&remotes);
-        requests.extend(self.state.session_picker.take_remotes(&remotes));
+        self.leave_a_hidden_sidebar_unasked(&mut requests);
+        let mut asks = self.state.session_picker.take_remotes(&remotes);
+        asks.extend(self.state.session_picker.take_listing_requests());
+        requests.extend(self.picker_asks_allowed(asks));
         let reconciled = ApplicationTransition::ReconcileCatalogOrigins {
             catalog_origins: self.state.catalog_origins(),
             requests,
@@ -11368,7 +11284,7 @@ impl Application {
 
     /// Whether an Origin-stamped catalog event can change client state now.
     /// The current Outlook takes every event; a background Origin participates
-    /// only while Everywhere includes it, for catalog movement and the Remote
+    /// only while a listing includes it, for catalog movement and the Remote
     /// reachability transitions represented beside its cached rows — or, for
     /// its Model Catalog alone, while the Aside names a Session there.
     /// A model search also follows catalogs and reachability. The
@@ -11890,7 +11806,7 @@ impl Application {
     /// Opens `session`, a top-level Session heading a tree of its own — a
     /// Sidekick's, opened from a Prompt it sent — on the Server it lives on,
     /// which is not the one the Outlook faces. The Outlook turns toward it as
-    /// opening a row of it under Everywhere does, toward the Workspace the
+    /// opening a row of it does, toward the Workspace the
     /// client remembers there, since that Session is now what the main view
     /// is for.
     pub(super) fn open_across_outlook(
@@ -13582,7 +13498,7 @@ impl Application {
             SemanticCommandId::SessionList => {
                 let listing = self.state.session_picker.open();
                 self.state.close_composer_mode();
-                Ok(Self::session_picker_listing_transition(listing))
+                Ok(self.session_picker_listing_transition(listing))
             }
             SemanticCommandId::ApprovalOpen => {
                 if !matches!(invocation.subject, SemanticSubject::Approval(_))
@@ -14578,7 +14494,11 @@ impl Application {
                         return self
                             .state
                             .settings_panel
-                            .cycle(self.state.model.settings(), &self.state.provider_inventory)
+                            .cycle(
+                                self.state.model.settings(),
+                                self.state.model.remotes().any_paired(),
+                                &self.state.provider_inventory,
+                            )
                             .map_or(
                                 ApplicationTransition::Continue,
                                 ApplicationTransition::mutate_setting,
@@ -14645,10 +14565,11 @@ impl Application {
                 self.state.settings_panel.leave_provider();
                 None
             }
-            SemanticCommandId::SettingsValueCycle => self
-                .state
-                .settings_panel
-                .cycle(self.state.model.settings(), &self.state.provider_inventory),
+            SemanticCommandId::SettingsValueCycle => self.state.settings_panel.cycle(
+                self.state.model.settings(),
+                self.state.model.remotes().any_paired(),
+                &self.state.provider_inventory,
+            ),
             SemanticCommandId::SettingsReset => self
                 .state
                 .settings_panel
@@ -15813,45 +15734,22 @@ impl Application {
         }
     }
 
-    /// Drains listing work queued by the independent Session surfaces. The
-    /// Sidebar can first need Remote discovery; otherwise every queued
-    /// per-Origin request is dispatched together without collapsing either
-    /// surface's scope or catalog ownership.
+    /// Drains listing work queued by the independent Session surfaces, every
+    /// queued per-Origin request dispatched together without collapsing either
+    /// surface's scope.
     pub fn take_session_listing_transition(&mut self) -> ApplicationTransition {
-        if let Some(request_id) = self
-            .state
-            .model
-            .sidebar_mut()
-            .take_everywhere_remote_request()
-        {
-            return ApplicationTransition::ListEverywhereRemotes(request_id);
-        }
         let mut requests = self.state.model.sidebar_mut().take_listing_requests();
-        requests.extend(self.state.session_picker.take_listing_requests());
-        match requests {
-            requests if requests.is_empty() => ApplicationTransition::Continue,
-            mut requests if requests.len() == 1 => {
-                ApplicationTransition::ListSessions(requests.pop().expect("one request"))
-            }
-            requests => ApplicationTransition::ReconcileCatalogOrigins {
-                catalog_origins: self.state.catalog_origins(),
-                requests,
-            },
-        }
+        self.leave_a_hidden_sidebar_unasked(&mut requests);
+        let asks = self.state.session_picker.take_listing_requests();
+        requests.extend(self.picker_asks_allowed(asks));
+        self.listing_transition(requests)
     }
 
-    pub(super) fn accepts_everywhere_remotes(&self, request: EverywhereListRequest) -> bool {
-        match request.surface() {
-            SessionListSurface::SessionPicker => self
-                .state
-                .session_picker
-                .accepts_everywhere_remotes(request),
-            SessionListSurface::Sidebar => self
-                .state
-                .model
-                .sidebar()
-                .accepts_everywhere_remotes(request),
-            SessionListSurface::Notifications => false,
+    /// Lets go of a Sidebar's `requests` while the reader has it closed:
+    /// nobody is looking at it, and revealing it asks every Server afresh.
+    fn leave_a_hidden_sidebar_unasked(&self, requests: &mut Vec<SessionListRequest>) {
+        if !self.state.sidebar.is_revealed() {
+            requests.clear();
         }
     }
 

@@ -39,7 +39,7 @@ async fn a_client_lists_opens_and_reads_a_session_live_and_sends_it_a_prompt() {
     client
         .until("the Session is listed", move |held| {
             held.listing
-                .sessions()
+                .sessions_for(&shaman_protocol::Origin::Local)
                 .iter()
                 .any(|listed| listed.reference().session_id == session)
                 .then_some(())
@@ -136,7 +136,7 @@ async fn a_client_settles_a_session_and_unsettles_it() {
     client.act(|held| held.list()).await;
     let settled_at = move |held: &support::Held| {
         held.listing
-            .sessions()
+            .sessions_for(&shaman_protocol::Origin::Local)
             .iter()
             .find(|listed| listed.reference().session_id == session)
             .map(|listed| listed.settled_at())
@@ -290,7 +290,11 @@ async fn an_attach_answered_after_the_reader_left_lands_nowhere() {
     client.act(|held| held.list()).await;
     client
         .until("the Session is listed", move |held| {
-            (!held.listing.sessions().is_empty()).then_some(())
+            (!held
+                .listing
+                .sessions_for(&shaman_protocol::Origin::Local)
+                .is_empty())
+            .then_some(())
         })
         .await;
 
@@ -398,7 +402,11 @@ async fn a_client_stays_in_its_session_when_its_server_is_replaced() {
     client.act(|held| held.list()).await;
     client
         .until("the Session is listed", move |held| {
-            (!held.listing.sessions().is_empty()).then_some(())
+            (!held
+                .listing
+                .sessions_for(&shaman_protocol::Origin::Local)
+                .is_empty())
+            .then_some(())
         })
         .await;
     client.act(move |held| held.open(session)).await;
@@ -1336,7 +1344,7 @@ async fn a_client_commits_and_pushes_through_the_runtime_and_tries_a_failed_push
     client
         .until("the Session is listed", move |held| {
             held.listing
-                .sessions()
+                .sessions_for(&shaman_protocol::Origin::Local)
                 .iter()
                 .any(|listed| listed.reference().session_id == session)
                 .then_some(())

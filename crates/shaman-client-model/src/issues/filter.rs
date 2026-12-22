@@ -55,8 +55,7 @@ impl OriginScope {
     pub fn label(&self) -> String {
         match self {
             Self::Everywhere => "Everywhere".to_owned(),
-            Self::One(Origin::Local) => super::THIS_MACHINE.to_owned(),
-            Self::One(Origin::Remote(name)) => name.clone(),
+            Self::One(origin) => crate::remotes::machine_label(origin).to_owned(),
         }
     }
 

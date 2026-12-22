@@ -517,83 +517,148 @@ fn session_picker_searches_titles_and_remembers_all_workspace_scope() {
     );
 }
 
+/// The picker steps from the Workspace the reader is in to all of them, and,
+/// once there is more than one machine to tell apart, through each machine's.
 #[test]
-fn session_picker_scope_cycles_through_current_all_and_everywhere() {
+fn the_session_picker_steps_through_the_same_scopes_as_the_sidebar() {
+    let workspace = workspace_dir();
+    let here = workspace
+        .path()
+        .file_name()
+        .expect("the workspace is named")
+        .to_string_lossy()
+        .into_owned();
+    let current = SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into());
+    let local = (Origin::Local, SessionListScope::AllWorkspaces);
+    let studio = (
+        Origin::Remote("studio".to_owned()),
+        SessionListScope::AllWorkspaces,
+    );
+    for (remotes, steps) in [
+        (
+            Vec::new(),
+            vec![
+                ("All workspaces", vec![local.clone()]),
+                (here.as_str(), vec![(Origin::Local, current.clone())]),
+            ],
+        ),
+        (
+            vec![remote("studio", RemoteStatus::Available)],
+            vec![
+                ("All workspaces", vec![local.clone(), studio.clone()]),
+                ("This machine", vec![local]),
+                ("studio", vec![studio]),
+                (here.as_str(), vec![(Origin::Local, current.clone())]),
+            ],
+        ),
+    ] {
+        let mut application = Application::new(workspace.path(), Default::default());
+        crate::tui_rendering::support::deliver_remotes(&mut application, remotes);
+        expect_session_list_request(open_picker(&mut application), current.clone());
+        assert_picker_scope(&application, &here);
+
+        for (label, asked) in steps {
+            let requests = picker_requests(step_picker_scope(&mut application));
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.surface() == SessionListSurface::SessionPicker)
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| (request.outlook().clone(), request.scope().clone()))
+                    .collect::<Vec<_>>(),
+                asked,
+                "{label} asks no more than it is narrowed to"
+            );
+            assert_picker_scope(&application, label);
+        }
+    }
+}
+
+/// A picker narrowed to a Remote whose Pairing ends widens to every Workspace
+/// and asks for them.
+#[test]
+fn a_picker_narrowed_to_a_remote_unpaired_falls_back_to_all_workspaces() {
     let workspace = workspace_dir();
     let mut application = Application::new(workspace.path(), Default::default());
+    crate::tui_rendering::support::deliver_remotes(
+        &mut application,
+        vec![remote("studio", RemoteStatus::Available)],
+    );
+    open_picker(&mut application);
+    for _ in 0..3 {
+        step_picker_scope(&mut application);
+    }
+    assert_picker_scope(&application, "studio");
 
-    let current = application
+    let asked = picker_requests(crate::tui_rendering::support::deliver_remotes(
+        &mut application,
+        Vec::new(),
+    ));
+
+    assert_picker_scope(&application, "All workspaces");
+    assert_eq!(
+        asked
+            .iter()
+            .map(|request| request.outlook().clone())
+            .collect::<Vec<_>>(),
+        [Origin::Local]
+    );
+}
+
+fn open_picker(application: &mut Application) -> ApplicationTransition {
+    application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             shaman::tui::SemanticCommandId::SessionList,
         )))
-        .expect("open the session picker");
-    expect_session_list_request(
-        current,
-        SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into()),
-    );
-    assert!(
-        rendered_application_rows(&application)
-            .join("\n")
-            .contains("Current workspace")
-    );
+        .expect("open the session picker")
+}
 
-    let all = application
+fn step_picker_scope(application: &mut Application) -> ApplicationTransition {
+    application
         .handle_terminal_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Char('a'),
             KeyModifiers::CONTROL,
         )))
-        .expect("widen to all workspaces");
-    expect_session_list_request(all, SessionListScope::AllWorkspaces);
-    assert!(
-        rendered_application_rows(&application)
-            .join("\n")
-            .contains("All workspaces")
-    );
+        .expect("step to the picker's next scope")
+}
 
-    let ApplicationTransition::ListEverywhereRemotes(request) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-        )))
-        .expect("widen to Everywhere")
-    else {
-        panic!("Everywhere first discovers the paired remotes");
-    };
-    assert_eq!(request.surface(), SessionListSurface::SessionPicker);
-    assert!(
-        rendered_application_rows(&application)
-            .join("\n")
-            .contains("Everywhere")
-    );
+/// The listings `transition` asks of the picker's behalf, a Sidebar's left out.
+fn picker_requests(transition: ApplicationTransition) -> Vec<SessionListRequest> {
+    match transition {
+        ApplicationTransition::ListSessions(request) => vec![request],
+        ApplicationTransition::ReconcileCatalogOrigins { requests, .. } => requests,
+        other => panic!("expected session listings, not {other:?}"),
+    }
+    .into_iter()
+    .filter(|request| request.surface() == SessionListSurface::SessionPicker)
+    .collect()
+}
 
-    let ApplicationTransition::ReconcileCatalogOrigins {
-        catalog_origins,
-        requests,
-    } = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-        )))
-        .expect("narrow to the current workspace")
-    else {
-        panic!("leaving Everywhere reconciles its origin interests");
-    };
-    assert!(catalog_origins.is_empty());
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].outlook(), &Origin::Local);
-    assert_eq!(
-        requests[0].scope(),
-        &SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into())
-    );
+/// Opens the picker on every Workspace with `remotes` paired, answering with
+/// what each Server is asked for.
+fn open_picker_across(
+    application: &mut Application,
+    remotes: Vec<Remote>,
+) -> Vec<SessionListRequest> {
+    crate::tui_rendering::support::deliver_remotes(application, remotes);
+    open_picker(application);
+    picker_requests(step_picker_scope(application))
+}
+
+#[track_caller]
+fn assert_picker_scope(application: &Application, label: &str) {
+    let rows = rendered_application_rows_at(application, 120, 24);
     assert!(
-        rendered_application_rows(&application)
-            .join("\n")
-            .contains("Current workspace")
+        rows.iter().any(|row| row.contains(&format!("{label} "))),
+        "{label:?}: {rows:#?}"
     );
 }
 
 #[test]
-fn everywhere_picker_asks_each_origin_and_draws_one_tagged_recency_order() {
+fn a_picker_over_all_workspaces_asks_each_origin_and_draws_one_tagged_recency_order() {
     let workspace = workspace_dir();
     // The picker's popup is a fixed width however wide the terminal is drawn,
     // so a Workspace path long enough spends the columns these Titles are
@@ -602,56 +667,13 @@ fn everywhere_picker_asks_each_origin_and_draws_one_tagged_recency_order() {
     // its own Session labels `~`; and each foreign Session is given a Workspace
     // on its own machine below, rather than borrowing the local tempdir.
     let mut application = connected_application_homed(workspace.path());
-    let current = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            shaman::tui::SemanticCommandId::SessionList,
-        )))
-        .expect("open the session picker");
-    expect_session_list_request(
-        current,
-        SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into()),
-    );
-    expect_session_list_request(
-        application
-            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-                KeyCode::Char('a'),
-                KeyModifiers::CONTROL,
-            )))
-            .expect("widen to all workspaces"),
-        SessionListScope::AllWorkspaces,
-    );
-    let ApplicationTransition::ListEverywhereRemotes(discovery) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-        )))
-        .expect("widen to Everywhere")
-    else {
-        panic!("Everywhere first discovers its origins");
-    };
-
-    let ApplicationTransition::ReconcileCatalogOrigins {
-        catalog_origins,
-        requests,
-    } = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: discovery,
-            remotes: vec![
-                remote("studio", RemoteStatus::Available),
-                remote("sleeping", RemoteStatus::Unavailable),
-                remote("revoked", RemoteStatus::Revoked),
-            ],
-        })
-        .expect("discover the picker's origins")
-    else {
-        panic!("one session listing should be requested per participating origin");
-    };
-    assert_eq!(
-        catalog_origins,
-        std::collections::HashSet::from([
-            Origin::Remote("studio".to_owned()),
-            Origin::Remote("sleeping".to_owned()),
-        ])
+    let requests = open_picker_across(
+        &mut application,
+        vec![
+            remote("studio", RemoteStatus::Available),
+            remote("sleeping", RemoteStatus::Unavailable),
+            remote("revoked", RemoteStatus::Revoked),
+        ],
     );
     assert_eq!(requests.len(), 3);
     assert!(requests.iter().all(|request| {
@@ -816,46 +838,10 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
         )))
         .expect("show the sidebar on its default all-workspaces scope");
 
-    let current = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            shaman::tui::SemanticCommandId::SessionList,
-        )))
-        .expect("open the session picker");
-    expect_session_list_request(
-        current,
-        SessionListScope::CurrentWorkspace((workspace.path().to_owned()).into()),
+    let requests = open_picker_across(
+        &mut application,
+        vec![remote("studio", RemoteStatus::Available)],
     );
-    expect_session_list_request(
-        application
-            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-                KeyCode::Char('a'),
-                KeyModifiers::CONTROL,
-            )))
-            .expect("widen to all workspaces"),
-        SessionListScope::AllWorkspaces,
-    );
-    let ApplicationTransition::ListEverywhereRemotes(discovery) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-        )))
-        .expect("widen the picker to Everywhere")
-    else {
-        panic!("Everywhere first discovers its origins");
-    };
-    let before = rendered_application_rows_at(&application, 120, 24);
-    assert!(before.iter().any(|row| row.contains("▸ All workspaces")));
-    assert!(before.join("\n").contains("Everywhere"));
-
-    let ApplicationTransition::ReconcileCatalogOrigins { requests, .. } = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: discovery,
-            remotes: vec![remote("studio", RemoteStatus::Available)],
-        })
-        .expect("discover the studio origin")
-    else {
-        panic!("the discovered origins should each be listed");
-    };
     for request in requests {
         let sessions = match request.outlook() {
             Origin::Local => Vec::new(),
@@ -903,50 +889,31 @@ fn choosing_a_foreign_picker_row_turns_and_opens_without_moving_sidebar_scope() 
         after.iter().any(|row| row.contains("▸ All workspaces")),
         "the sidebar keeps its own scope when the picker turns the outlook: {after:?}"
     );
-    let ApplicationTransition::ListEverywhereRemotes(reopened) = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            shaman::tui::SemanticCommandId::SessionList,
-        )))
-        .expect("reopen the session picker")
-    else {
-        panic!("the session picker keeps its own Everywhere scope across the turn");
-    };
-    assert_eq!(reopened.surface(), SessionListSurface::SessionPicker);
+    let reopened = picker_requests(open_picker(&mut application));
+    assert_eq!(
+        reopened
+            .iter()
+            .map(|request| (request.outlook().clone(), request.scope().clone()))
+            .collect::<Vec<_>>(),
+        [
+            (Origin::Local, SessionListScope::AllWorkspaces),
+            (
+                Origin::Remote("studio".to_owned()),
+                SessionListScope::AllWorkspaces
+            ),
+        ],
+        "the session picker keeps its own scope across the turn"
+    );
 }
 
 #[test]
-fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
+fn an_open_picker_catches_up_only_the_origin_whose_catalog_moved() {
     let workspace = workspace_dir();
     let mut application = Application::new(workspace.path(), Default::default());
-    application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            shaman::tui::SemanticCommandId::SessionList,
-        )))
-        .expect("open the session picker");
-    application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-        )))
-        .expect("advance to all workspaces");
-    let ApplicationTransition::ListEverywhereRemotes(discovery) = application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-        )))
-        .expect("advance the session picker to Everywhere")
-    else {
-        panic!("Everywhere first discovers its origins");
-    };
-    let ApplicationTransition::ReconcileCatalogOrigins { requests, .. } = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: discovery,
-            remotes: vec![remote("studio", RemoteStatus::Available)],
-        })
-        .expect("discover the studio origin")
-    else {
-        panic!("the picker should list every discovered origin");
-    };
+    let requests = open_picker_across(
+        &mut application,
+        vec![remote("studio", RemoteStatus::Available)],
+    );
     for request in requests {
         application
             .handle_event(ApplicationEvent::SessionsListed {
@@ -956,22 +923,24 @@ fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
             .expect("finish the initial merged listing");
     }
 
-    let ApplicationTransition::ListSessions(request) = application
-        .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
-            event: ManagedEvent::SessionCreated(SessionCreated {
-                session_id: SessionId::new(),
-            }),
-        })
-        .expect("take a background catalog change")
-    else {
-        panic!("the picker should catch up the changed origin");
+    let change_on_studio = |application: &mut Application| {
+        application
+            .handle_event(ApplicationEvent::OriginCatalog {
+                outlook: Origin::Remote("studio".to_owned()),
+                event: ManagedEvent::SessionCreated(SessionCreated {
+                    session_id: SessionId::new(),
+                }),
+            })
+            .expect("take a background catalog change")
     };
-    assert_eq!(request.surface(), SessionListSurface::SessionPicker);
+    let caught_up = picker_requests(change_on_studio(&mut application));
+    let [request] = caught_up.as_slice() else {
+        panic!("the picker should catch up the changed origin alone: {caught_up:?}");
+    };
     assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
     application
         .handle_event(ApplicationEvent::SessionsListed {
-            request,
+            request: request.clone(),
             sessions: Vec::new(),
         })
         .expect("finish the catch-up");
@@ -980,23 +949,12 @@ fn an_open_everywhere_picker_catches_up_only_the_origin_whose_catalog_moved() {
             KeyCode::Esc,
             KeyModifiers::NONE,
         )))
-        .expect("hide the Everywhere picker");
+        .expect("close the picker");
 
-    let ApplicationTransition::ListSessions(hidden_request) = application
-        .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
-            event: ManagedEvent::SessionCreated(SessionCreated {
-                session_id: SessionId::new(),
-            }),
-        })
-        .expect("take a catalog change while the picker is hidden")
-    else {
-        panic!("chosen Everywhere scope keeps its hidden catalog current");
-    };
-    assert_eq!(hidden_request.surface(), SessionListSurface::SessionPicker);
     assert_eq!(
-        hidden_request.outlook(),
-        &Origin::Remote("studio".to_owned())
+        change_on_studio(&mut application),
+        ApplicationTransition::Continue,
+        "a closed picker asks nothing: it asks afresh when next opened"
     );
 }
 

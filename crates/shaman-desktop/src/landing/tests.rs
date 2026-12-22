@@ -159,7 +159,10 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
         }
         assert_eq!(
             rt.state.model.sidebar().scope(),
-            &SidebarListingScope::Workspace(resolved.workspace.clone()),
+            &SidebarListingScope::Workspace {
+                origin: shaman_protocol::Origin::Local,
+                workspace: resolved.workspace.clone(),
+            },
             "Settings first: {settings_first}"
         );
     }
@@ -576,7 +579,7 @@ fn the_first_prompt_shows_at_once_as_a_provisional_session_with_the_composer_at_
         find(&rt, "band-checkout").is_none(),
         "no Checkout State yet"
     );
-    assert_eq!(rt.state.model.sidebar().listing().sessions().len(), 0);
+    assert_eq!(rt.state.model.sidebar().sessions().len(), 0);
     assert_eq!(
         rect(&rt, "sessions"),
         listed,

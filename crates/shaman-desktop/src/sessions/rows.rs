@@ -90,7 +90,7 @@ pub(super) struct Drawing<'w> {
     /// The Session row the pointer currently rests on.
     hovered: Option<&'w SessionReference>,
     ranges_past_one: bool,
-    everywhere: bool,
+    every_machine: bool,
     inks: PullRequestInks,
 }
 
@@ -107,8 +107,8 @@ impl<'w> Drawing<'w> {
                 .flatten(),
             open: window.model.open().route(),
             hovered: window.sidebar.resting_on.as_ref(),
-            ranges_past_one: !matches!(scope, SidebarListingScope::Workspace(_)),
-            everywhere: *scope == SidebarListingScope::Everywhere,
+            ranges_past_one: !matches!(scope, SidebarListingScope::Workspace { .. }),
+            every_machine: *scope == SidebarListingScope::AllWorkspaces,
             inks: PullRequestInks::of(kit),
         }
     }
@@ -751,7 +751,7 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     pressed(said, built, kit)
 }
 
-/// A settled row: one slim line, with no Rail, at every density. Under Everywhere, a Remote's settled row carries its
+/// A settled row: one slim line, with no Rail, at every density. Among every machine's, a Remote's settled row carries its
 /// Remote's name, while this machine's carries nothing.
 pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) -> El {
     let said = Said::of(drawing, row_, false);
@@ -765,7 +765,7 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) ->
         .radius(kit.radius.md)
         .child(icon_slot(&said, 13.0, kit.c.icon_faint, false, kit))
         .child(titled(&said, kit.ty.ui, kit.c.text_muted, kit));
-    if drawing.everywhere
+    if drawing.every_machine
         && let Some(remote) = said.reference.origin.remote_name()
     {
         built = built.child(

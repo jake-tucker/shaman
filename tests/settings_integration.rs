@@ -1290,14 +1290,14 @@ async fn an_aside_width_below_the_floor_is_ignored_individually_with_a_diagnosti
 }
 
 #[tokio::test]
-async fn an_everywhere_sidebar_at_launch_pins_from_a_document_and_resets_to_every_workspace() {
+async fn a_this_machine_sidebar_at_launch_pins_from_a_document_and_resets_to_everywhere() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     std::fs::write(
         config_dir.path().join("shaman.jsonc"),
         r#"{
-            // Every origin is where I look for work.
-            "sidebar": { "initialScope": "everywhere" },
+            // Only what runs here is my work.
+            "sidebar": { "initialScope": "this_machine" },
         }"#,
     )
     .expect("write config document");
@@ -1312,7 +1312,7 @@ async fn an_everywhere_sidebar_at_launch_pins_from_a_document_and_resets_to_ever
     let (client, opening) = attach(state_dir.path(), "settings-sidebar-scope").await;
     assert_eq!(
         opening.settings.sidebar.initial_scope,
-        SidebarScope::Everywhere
+        SidebarScope::ThisMachine
     );
     assert_eq!(opening.pinned_keys(), ["sidebar.initialScope"]);
     assert_eq!(opening.diagnostics, []);
@@ -1327,19 +1327,19 @@ async fn an_everywhere_sidebar_at_launch_pins_from_a_document_and_resets_to_ever
         narrowed.settings.sidebar.initial_scope,
         SidebarScope::CurrentWorkspace
     );
-    let everywhere = client
+    let this_machine = client
         .mutate_setting(SettingMutation::SidebarInitialScope {
-            value: Some(SidebarScope::Everywhere),
+            value: Some(SidebarScope::ThisMachine),
         })
         .await
-        .expect("pin Everywhere again");
+        .expect("pin This machine again");
     assert_eq!(
-        everywhere.settings.sidebar.initial_scope,
-        SidebarScope::Everywhere,
-        "Everywhere survives the round trip through the config document"
+        this_machine.settings.sidebar.initial_scope,
+        SidebarScope::ThisMachine,
+        "this machine survives the round trip through the config document"
     );
     assert!(
-        config_document(config_dir.path()).contains(r#""initialScope": "everywhere""#),
+        config_document(config_dir.path()).contains(r#""initialScope": "this_machine""#),
         "the setting keeps the schema's spelling in the document"
     );
 
@@ -1349,7 +1349,7 @@ async fn an_everywhere_sidebar_at_launch_pins_from_a_document_and_resets_to_ever
         .expect("reset the setting");
     assert_eq!(
         answered.settings.sidebar.initial_scope,
-        SidebarScope::AllWorkspaces,
+        SidebarScope::Everywhere,
         "unpinning it lets the whole body of work resume"
     );
     assert_eq!(answered.pinned_keys(), [] as [String; 0]);
@@ -1462,7 +1462,7 @@ async fn an_invalid_sidebar_scope_names_all_three_accepted_values() {
         .1;
     assert_eq!(
         snapshot.settings.sidebar.initial_scope,
-        SidebarScope::AllWorkspaces,
+        SidebarScope::Everywhere,
         "the rejected value leaves the built-in default in force"
     );
     let [diagnostic] = snapshot.diagnostics.as_slice() else {
@@ -1471,7 +1471,7 @@ async fn an_invalid_sidebar_scope_names_all_three_accepted_values() {
     assert_eq!(diagnostic.key.as_deref(), Some("sidebar.initialScope"));
     assert_eq!(
         diagnostic.message,
-        "ignored because its value is not one of \"all_workspaces\", \"current_workspace\", or \"everywhere\""
+        "ignored because its value is not one of \"everywhere\", \"this_machine\", or \"current_workspace\""
     );
 
     server.shutdown().await.expect("shut down server");

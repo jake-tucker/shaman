@@ -5843,10 +5843,9 @@ fn a_right_press_inside_the_menu_leaves_it_where_it_is() {
     );
 }
 
-/// The words for every Workspace on the Outlook, below Everywhere and above
-/// the individual Workspace entries.
+/// The words for every Workspace on every Server, the first of the selector's
+/// entries.
 const ALL_WORKSPACES: &str = "All workspaces";
-const EVERYWHERE: &str = "Everywhere";
 
 fn remote(name: &str, status: RemoteStatus) -> Remote {
     Remote {
@@ -5863,45 +5862,43 @@ fn remote(name: &str, status: RemoteStatus) -> Remote {
     }
 }
 
-struct EverywhereListing {
+/// The listings asked for with Remotes paired: one of each Server.
+struct PairedListing {
     catalog_origins: std::collections::HashSet<Origin>,
     requests: Vec<shaman::tui::SessionListRequest>,
 }
 
-fn choose_everywhere(application: &mut Application, remotes: Vec<Remote>) -> EverywhereListing {
-    let ApplicationTransition::ListEverywhereRemotes(request_id) =
-        choose_workspace(application, EVERYWHERE)
-    else {
-        panic!("choosing Everywhere should first ask which remotes are paired");
-    };
+/// Pairs `remotes`, and has a Sidebar already on show asked for afresh, so
+/// that every Server is asked together.
+fn list_with(application: &mut Application, remotes: Vec<Remote>) -> PairedListing {
+    hear_remotes(application, remotes);
+    let mut shown_again = press_toggle(application);
+    if shown_again == ApplicationTransition::Continue {
+        shown_again = press_toggle(application);
+    }
     let ApplicationTransition::ReconcileCatalogOrigins {
         catalog_origins,
         requests,
-    } = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: request_id,
-            remotes,
-        })
-        .expect("take the paired remotes into the Everywhere listing")
+    } = shown_again
     else {
-        panic!("the paired remote list should yield one listing request per origin");
+        panic!("a sidebar coming into view should ask each server for its sessions");
     };
-    EverywhereListing {
+    PairedListing {
         catalog_origins,
         requests,
     }
 }
 
-fn everywhere_with_studio(
+fn listing_with_studio(
     workspace: &Path,
     local_sessions: Vec<SessionListItem>,
     studio_sessions: Vec<SessionListItem>,
 ) -> (Application, std::collections::HashSet<Origin>) {
     let mut application = sidebar_focused(workspace, Vec::new());
-    let EverywhereListing {
+    let PairedListing {
         catalog_origins,
         requests,
-    } = choose_everywhere(
+    } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -5911,15 +5908,15 @@ fn everywhere_with_studio(
         let sessions = match request.outlook() {
             Origin::Local => local_sessions
                 .take()
-                .expect("Everywhere asks the local origin once"),
+                .expect("the local origin is asked once"),
             Origin::Remote(name) if name == "studio" => {
-                studio_sessions.take().expect("Everywhere asks studio once")
+                studio_sessions.take().expect("studio is asked once")
             }
             other => panic!("unexpected listing origin: {other:?}"),
         };
         application
             .handle_event(ApplicationEvent::SessionsListed { request, sessions })
-            .expect("take one origin's listing into Everywhere");
+            .expect("take one origin's listing into the sidebar");
     }
     (application, catalog_origins)
 }
@@ -5948,7 +5945,7 @@ fn the_selector_stands_under_the_search_box_and_says_what_is_in_scope() {
 /// client itself runs in — which stands whether or not there is work in it
 /// yet, because it is where the next Session will be.
 #[test]
-fn the_selector_lists_everywhere_then_all_workspaces_then_the_outlooks_workspaces() {
+fn with_no_remote_paired_the_selector_lists_all_workspaces_then_each_workspace() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(
         workspace.path(),
@@ -5963,7 +5960,6 @@ fn the_selector_lists_everywhere_then_all_workspaces_then_the_outlooks_workspace
     assert_eq!(
         selector_entries(&application),
         vec![
-            EVERYWHERE.to_owned(),
             ALL_WORKSPACES.to_owned(),
             workspace_name(workspace.path()),
             "notes".to_owned(),
@@ -5975,7 +5971,7 @@ fn the_selector_lists_everywhere_then_all_workspaces_then_the_outlooks_workspace
 
 /// A selector entry narrowed to one Workspace draws that Workspace's own
 /// derived Icon, the plain folder glyph where it has none, and — for
-/// `Everywhere` and `AllWorkspaces`, which name no single Workspace — neither.
+/// `AllWorkspaces`, which names no single Workspace — neither.
 #[test]
 fn selector_entries_draw_their_workspaces_own_icon_or_the_folder_glyph() {
     let workspace = workspace_dir();
@@ -6001,29 +5997,28 @@ fn selector_entries_draw_their_workspaces_own_icon_or_the_folder_glyph() {
     assert_eq!(
         selector_entries(&application),
         vec![
-            EVERYWHERE.to_owned(),
             ALL_WORKSPACES.to_owned(),
             format!("\u{ea83} {}", workspace_name(workspace.path())),
             "\u{ea83} notes".to_owned(),
             "\u{e7a8} shaman".to_owned(),
         ],
-        "Everywhere and AllWorkspaces draw no icon; a workspace scope draws its \
+        "AllWorkspaces draws no icon; a workspace scope draws its \
          own icon or falls back to the folder glyph"
     );
 }
 
 #[test]
-fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_recency() {
+fn the_sidebar_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_recency() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(
         workspace.path(),
         vec![listed("Previous local work", workspace.path(), 1, now())],
     );
 
-    let EverywhereListing {
+    let PairedListing {
         catalog_origins,
         requests,
-    } = choose_everywhere(
+    } = list_with(
         &mut application,
         vec![
             remote("studio", RemoteStatus::Available),
@@ -6057,7 +6052,7 @@ fn everywhere_asks_each_non_terminal_origin_and_merges_both_shelves_by_reported_
             Origin::Remote("older".to_owned()),
             Origin::Remote("newer".to_owned()),
         ]),
-        "Everywhere watches every remote whose pairing stands"
+        "the sidebar watches every remote whose pairing stands"
     );
     assert!(requests.iter().all(|request| {
         request.surface() == SessionListSurface::Sidebar
@@ -6130,7 +6125,7 @@ fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_leading_to_its_land
         ),
     ] {
         let workspace = workspace_dir();
-        let (mut application, _) = everywhere_with_studio(
+        let (mut application, _) = listing_with_studio(
             workspace.path(),
             vec![listed("Local work", workspace.path(), 2, now())],
             vec![listed("Studio work", workspace.path(), 1, now())],
@@ -6186,10 +6181,10 @@ fn a_remote_whose_sessions_may_not_be_read_stands_as_one_row_leading_to_its_land
 }
 
 #[test]
-fn everywhere_prefixes_foreign_workspaces_independently_of_title_truncation() {
+fn the_sidebar_prefixes_foreign_workspaces_independently_of_title_truncation() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -6225,93 +6220,13 @@ fn everywhere_prefixes_foreign_workspaces_independently_of_title_truncation() {
     );
 }
 
-/// The catalog streams a foreign-row turn names are the union of every
-/// surface's Everywhere interest: a Remote only the Session picker discovered
-/// must not lose its stream because the Sidebar opened a row elsewhere.
 #[test]
-fn opening_a_foreign_row_keeps_the_pickers_everywhere_streams() {
-    let workspace = workspace_dir();
-    let foreign_workspace = workspace.path().join("studio-work");
-    let foreign = SessionId::new();
-    let (mut application, sidebar_origins) = everywhere_with_studio(
-        workspace.path(),
-        Vec::new(),
-        vec![listed_with_id_and_updated_at(
-            foreign,
-            "Studio work",
-            &foreign_workspace,
-            2,
-            minutes_ago(1),
-        )],
-    );
-    assert_eq!(
-        sidebar_origins,
-        std::collections::HashSet::from([Origin::Remote("studio".to_owned())])
-    );
-
-    // The Session picker widens to Everywhere on its own and learns of a
-    // laptop the Sidebar's earlier discovery never saw, then closes with
-    // that interest still held.
-    application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            shaman::tui::SemanticCommandId::SessionList,
-        )))
-        .expect("open the session picker");
-    let picker_ctrl_a = |application: &mut Application| {
-        application
-            .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-                KeyCode::Char('a'),
-                KeyModifiers::CONTROL,
-            )))
-            .expect("cycle the picker scope")
-    };
-    picker_ctrl_a(&mut application);
-    let ApplicationTransition::ListEverywhereRemotes(discovery) = picker_ctrl_a(&mut application)
-    else {
-        panic!("the picker's Everywhere first discovers its origins");
-    };
-    application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: discovery,
-            remotes: vec![
-                remote("studio", RemoteStatus::Available),
-                remote("laptop", RemoteStatus::Available),
-            ],
-        })
-        .expect("the picker takes both remotes as origins");
-    application
-        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
-            KeyCode::Esc,
-            KeyModifiers::NONE,
-        )))
-        .expect("close the picker");
-
-    step_onto_the_list(&mut application);
-    assert!(
-        selected_sidebar_text(&application).contains("Studio work"),
-        "Enter is poised over the foreign row: {:?}",
-        selected_sidebar_text(&application)
-    );
-    assert_eq!(
-        press_sidebar_key(&mut application, KeyCode::Enter),
-        ApplicationTransition::TurnOutlookAndViewAndAttach {
-            session: SessionReference::new(Origin::Remote("studio".to_owned()), foreign),
-            catalog_origins: std::collections::HashSet::from([
-                Origin::Remote("studio".to_owned()),
-                Origin::Remote("laptop".to_owned()),
-            ]),
-        },
-        "the turn keeps the laptop stream the picker alone is interested in"
-    );
-}
-
-#[test]
-fn enter_on_a_foreign_row_turns_then_opens_it_without_disturbing_everywhere() {
+fn enter_on_a_foreign_row_turns_then_opens_it_without_moving_the_scope_or_the_listing() {
     let workspace = workspace_dir();
     let foreign_workspace = workspace.path().join("studio-work");
     let local = SessionId::new();
     let foreign = SessionId::new();
-    let (mut application, catalog_origins) = everywhere_with_studio(
+    let (mut application, catalog_origins) = listing_with_studio(
         workspace.path(),
         vec![listed_with_id_and_updated_at(
             local,
@@ -6345,7 +6260,7 @@ fn enter_on_a_foreign_row_turns_then_opens_it_without_disturbing_everywhere() {
     );
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    assert_eq!(selector_label(&rows), format!("▸ {EVERYWHERE}"));
+    assert_eq!(selector_label(&rows), format!("▸ {ALL_WORKSPACES}"));
     assert!(drawn_in_sidebar(&rows, "Local work"));
     assert!(drawn_in_sidebar(&rows, "Studio work"));
     assert!(
@@ -6380,7 +6295,7 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
     let local = SessionId::new();
     let first = SessionId::new();
     let second = SessionId::new();
-    let (mut application, catalog_origins) = everywhere_with_studio(
+    let (mut application, catalog_origins) = listing_with_studio(
         workspace.path(),
         vec![listed_with_id_and_updated_at(
             local,
@@ -6463,7 +6378,7 @@ fn a_pointer_turn_uses_the_sessions_workspace_then_remembers_it_for_that_outlook
 fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![
             remote("studio", RemoteStatus::Available),
@@ -6537,7 +6452,7 @@ fn a_transient_remote_drop_dims_only_its_rows_and_marks_it_unreachable() {
 fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -6587,7 +6502,7 @@ fn enter_on_an_unreachable_remote_restarts_its_stream_and_listing_now() {
 fn an_unreachable_remotes_context_menu_retries_it_now() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -6625,10 +6540,10 @@ fn an_unreachable_remotes_context_menu_retries_it_now() {
     assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
 }
 
-/// Everywhere listing `remote`, which has stopped answering because the
+/// A Sidebar listing `remote`, which has stopped answering because the
 /// Relay it is reached through needs a login.
-fn everywhere_with_a_remote_needing_a_login(workspace: &Path, remote_name: &str) -> Application {
-    everywhere_with_a_remote_unreachable_for(
+fn listing_a_remote_needing_a_login(workspace: &Path, remote_name: &str) -> Application {
+    listing_a_remote_unreachable_for(
         workspace,
         remote_name,
         shaman::protocol::UnreachableReason::RelayLoginNeeded {
@@ -6637,14 +6552,14 @@ fn everywhere_with_a_remote_needing_a_login(workspace: &Path, remote_name: &str)
     )
 }
 
-/// Everywhere listing `remote`, which has stopped answering for `reason`.
-fn everywhere_with_a_remote_unreachable_for(
+/// A Sidebar listing `remote`, which has stopped answering for `reason`.
+fn listing_a_remote_unreachable_for(
     workspace: &Path,
     remote_name: &str,
     reason: shaman::protocol::UnreachableReason,
 ) -> Application {
     let mut application = sidebar_focused(workspace, Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote(remote_name, RemoteStatus::Available)],
     );
@@ -6675,7 +6590,7 @@ fn everywhere_with_a_remote_unreachable_for(
 #[test]
 fn an_unreachable_remotes_row_says_a_login_is_needed_and_its_offer_leads_to_it() {
     let workspace = workspace_dir();
-    let mut application = everywhere_with_a_remote_needing_a_login(workspace.path(), "studio");
+    let mut application = listing_a_remote_needing_a_login(workspace.path(), "studio");
 
     let rows = rendered_application_rows_at(&application, WIDE, PRESS_HEIGHT);
     let marked = rows
@@ -6722,7 +6637,7 @@ fn an_unreachable_row_keeps_its_mark_and_login_offer_at_the_narrowest_sidebar_an
         ("studio", 24),
         ("the-studio-workstation-in-the-basement", 32),
     ] {
-        let mut application = everywhere_with_a_remote_needing_a_login(workspace.path(), name);
+        let mut application = listing_a_remote_needing_a_login(workspace.path(), name);
         invoke_sidebar_width(
             &mut application,
             SemanticCommandId::SidebarWidthSet { columns },
@@ -6759,7 +6674,7 @@ fn an_unreachable_row_whose_relay_accounts_differ_offers_review_however_narrow()
     };
     for columns in [24, 32] {
         let mut application =
-            everywhere_with_a_remote_unreachable_for(workspace.path(), "studio", accounts_differ());
+            listing_a_remote_unreachable_for(workspace.path(), "studio", accounts_differ());
         invoke_sidebar_width(
             &mut application,
             SemanticCommandId::SidebarWidthSet { columns },
@@ -6776,7 +6691,7 @@ fn an_unreachable_row_whose_relay_accounts_differ_offers_review_however_narrow()
     }
 
     let mut application =
-        everywhere_with_a_remote_unreachable_for(workspace.path(), "studio", accounts_differ());
+        listing_a_remote_unreachable_for(workspace.path(), "studio", accounts_differ());
     let anchor = open_menu_on(&mut application, "studio [unreachable]");
     let rows = rendered_application_rows_at(&application, WIDE, PRESS_HEIGHT);
     assert!(
@@ -6793,7 +6708,7 @@ fn an_unreachable_row_whose_relay_accounts_differ_offers_review_however_narrow()
 }
 
 #[test]
-fn everywhere_workspace_names_use_each_rows_origin_path_style() {
+fn workspace_names_use_each_rows_origin_path_style() {
     use shaman::protocol::{PathStyle, WorkspacePaths};
 
     let workspace = workspace_dir();
@@ -6814,7 +6729,7 @@ fn everywhere_workspace_names_use_each_rows_origin_path_style() {
             }),
         })
         .unwrap();
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -6844,7 +6759,7 @@ fn a_fresh_remote_snapshot_clears_its_unreachable_presentation() {
     let workspace = workspace_dir();
     let remote_session = SessionId::new();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -6915,7 +6830,7 @@ fn foreign_row_menu_actions_keep_the_rows_origin_and_delete_still_confirms() {
     let workspace = workspace_dir();
     let active = SessionId::new();
     let settled_id = SessionId::new();
-    let (mut application, _) = everywhere_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         Vec::new(),
         vec![
@@ -6975,7 +6890,7 @@ fn foreign_row_menu_actions_keep_the_rows_origin_and_delete_still_confirms() {
 fn a_terminal_background_remote_failure_removes_only_that_origin() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![
             remote("studio", RemoteStatus::Available),
@@ -7047,10 +6962,10 @@ fn a_terminal_background_remote_failure_removes_only_that_origin() {
 }
 
 #[test]
-fn everywhere_searches_one_flat_tagged_list_then_a_workspace_returns_to_the_outlook_alone() {
+fn a_search_is_one_flat_tagged_list_and_a_workspace_narrows_it_to_one_server() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -7099,19 +7014,19 @@ fn everywhere_searches_one_flat_tagged_list_then_a_workspace_returns_to_the_outl
     assert_eq!(
         selector_entries(&application),
         vec![
-            EVERYWHERE.to_owned(),
             ALL_WORKSPACES.to_owned(),
+            "This machine".to_owned(),
+            "studio".to_owned(),
             workspace_name(workspace.path()),
+            "studio › foreign-apart".to_owned(),
+            "studio › foreign-only".to_owned(),
         ],
-        "the selector never offers a foreign workspace"
+        "each machine, then the workspaces with work in them, a remote's under its name"
     );
     assert_eq!(
         choose_workspace(&mut application, &workspace_name(workspace.path())),
-        ApplicationTransition::ReconcileCatalogOrigins {
-            catalog_origins: std::collections::HashSet::new(),
-            requests: Vec::new(),
-        },
-        "narrowing uses the outlook listing already in hand and watches the local outlook alone"
+        ApplicationTransition::Continue,
+        "narrowing uses the listing already in hand and goes on watching every server"
     );
     let rows = rendered_application_rows_at(&application, WIDE, 20);
     assert!(drawn_in_sidebar(&rows, "Matching local"));
@@ -7119,12 +7034,12 @@ fn everywhere_searches_one_flat_tagged_list_then_a_workspace_returns_to_the_outl
 }
 
 #[test]
-fn reopening_everywhere_refreshes_the_remote_set_and_every_origin_listing() {
+fn reopening_the_sidebar_asks_every_origin_again() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing {
+    let PairedListing {
         requests: first, ..
-    } = choose_everywhere(
+    } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -7134,43 +7049,31 @@ fn reopening_everywhere_refreshes_the_remote_set_and_every_origin_listing() {
                 request,
                 sessions: Vec::new(),
             })
-            .expect("finish the first Everywhere listing");
+            .expect("finish the first listing");
     }
 
     assert_eq!(
         press_toggle(&mut application),
         ApplicationTransition::Continue
     );
-    let ApplicationTransition::ListSessions(hidden_refresh) = application
-        .handle_event(ApplicationEvent::OriginCatalog {
-            outlook: Origin::Remote("studio".to_owned()),
-            event: ManagedEvent::SessionCreated(SessionCreated {
-                session_id: SessionId::new(),
-            }),
-        })
-        .expect("keep the hidden Everywhere listing live")
-    else {
-        panic!("hiding the sidebar must not release or stop its Everywhere catalog interests");
-    };
     assert_eq!(
-        hidden_refresh.outlook(),
-        &Origin::Remote("studio".to_owned())
+        application
+            .handle_event(ApplicationEvent::OriginCatalog {
+                outlook: Origin::Remote("studio".to_owned()),
+                event: ManagedEvent::SessionCreated(SessionCreated {
+                    session_id: SessionId::new(),
+                }),
+            })
+            .expect("hear of a change while the sidebar is closed"),
+        ApplicationTransition::Continue,
+        "a sidebar nobody is looking at asks no server for a listing"
     );
-    let ApplicationTransition::ListEverywhereRemotes(request_id) = press_toggle(&mut application)
-    else {
-        panic!("the sidebar's ordinary reveal path starts Everywhere afresh");
-    };
     let ApplicationTransition::ReconcileCatalogOrigins {
         catalog_origins,
         requests: second,
-    } = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: request_id,
-            remotes: vec![remote("studio", RemoteStatus::Available)],
-        })
-        .expect("refresh the paired remote set")
+    } = press_toggle(&mut application)
     else {
-        panic!("the refreshed remote set should yield fresh origin listings");
+        panic!("the sidebar's ordinary reveal path asks every origin afresh");
     };
     assert_eq!(
         catalog_origins,
@@ -7184,10 +7087,10 @@ fn reopening_everywhere_refreshes_the_remote_set_and_every_origin_listing() {
 }
 
 #[test]
-fn a_remote_catalog_change_catches_up_only_its_origin_while_everywhere_is_chosen() {
+fn a_remote_catalog_change_catches_up_only_its_origin() {
     let workspace = workspace_dir();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -7197,7 +7100,7 @@ fn a_remote_catalog_change_catches_up_only_its_origin_while_everywhere_is_chosen
                 request,
                 sessions: Vec::new(),
             })
-            .expect("finish the first Everywhere listing");
+            .expect("finish the first listing");
     }
 
     let ApplicationTransition::ListSessions(request) = application
@@ -7223,7 +7126,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
     let workspace = workspace_dir();
     let shared_id = SessionId::new();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -7264,7 +7167,7 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
     let workspace = workspace_dir();
     let shared_id = SessionId::new();
     let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let EverywhereListing { requests, .. } = choose_everywhere(
+    let PairedListing { requests, .. } = list_with(
         &mut application,
         vec![remote("studio", RemoteStatus::Available)],
     );
@@ -7320,44 +7223,6 @@ fn a_remote_turn_outcome_lights_that_outlooks_row_in_place() {
     );
 }
 
-#[test]
-fn a_superseded_everywhere_discovery_cannot_replace_the_newer_remote_set() {
-    let workspace = workspace_dir();
-    let mut application = sidebar_focused(workspace.path(), Vec::new());
-    let ApplicationTransition::ListEverywhereRemotes(first) =
-        choose_workspace(&mut application, EVERYWHERE)
-    else {
-        panic!("the first Everywhere choice starts remote discovery");
-    };
-    choose_workspace(&mut application, ALL_WORKSPACES);
-    let ApplicationTransition::ListEverywhereRemotes(second) =
-        choose_workspace(&mut application, EVERYWHERE)
-    else {
-        panic!("choosing Everywhere again starts fresh remote discovery");
-    };
-    assert_ne!(first, second);
-
-    let current = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: second,
-            remotes: vec![remote("studio", RemoteStatus::Available)],
-        })
-        .expect("take the current discovery reply");
-    assert!(matches!(
-        current,
-        ApplicationTransition::ReconcileCatalogOrigins { .. }
-    ));
-    assert_eq!(
-        application
-            .handle_event(ApplicationEvent::EverywhereRemotesListed {
-                request: first,
-                remotes: vec![remote("stale", RemoteStatus::Available)],
-            })
-            .expect("ignore the superseded discovery reply"),
-        ApplicationTransition::Continue
-    );
-}
-
 /// The client and the server must never hold two spellings of the same
 /// directory: the selector's entries are read off the listing the server
 /// canonicalized, plus the Workspace the client itself runs in, and a launch
@@ -7374,11 +7239,7 @@ fn the_selector_lists_one_entry_for_the_launch_workspace_however_it_was_spelled(
 
     assert_eq!(
         selector_entries(&application),
-        vec![
-            EVERYWHERE.to_owned(),
-            ALL_WORKSPACES.to_owned(),
-            workspace_name(workspace.path()),
-        ],
+        vec![ALL_WORKSPACES.to_owned(), workspace_name(workspace.path()),],
         "the workspace the client runs in and the one the server lists its \
          sessions under are the same entry"
     );
@@ -7510,50 +7371,133 @@ fn the_initial_scope_setting_narrows_the_sidebar_a_tui_launches_with() {
     );
 }
 
+/// The scope launched with narrows to this machine only while a Remote is
+/// paired to tell it from, and the Remote's work is listed all the same.
 #[test]
-fn an_everywhere_initial_scope_launches_into_the_merged_listing() {
+fn a_this_machine_initial_scope_narrows_the_sidebar_once_a_remote_is_paired() {
     let workspace = workspace_dir();
-    let mut application = connected_application(workspace.path());
-    let ApplicationTransition::ListEverywhereRemotes(request_id) = deliver_sidebar_settings(
-        &mut application,
-        SidebarSettings {
-            initial_visibility: SidebarVisibility::Shown,
-            initial_scope: SidebarScope::Everywhere,
-            ..SidebarSettings::default()
-        },
-    ) else {
-        panic!("an Everywhere sidebar starts by discovering its paired remotes");
-    };
-    let ApplicationTransition::ReconcileCatalogOrigins { requests, .. } = application
-        .handle_event(ApplicationEvent::EverywhereRemotesListed {
-            request: request_id,
-            remotes: vec![remote("studio", RemoteStatus::Available)],
-        })
-        .expect("take the paired remotes into the starting listing")
-    else {
-        panic!("the starting scope should ask every origin for its sessions");
-    };
+    let mut application = sidebar_scoped(
+        workspace.path(),
+        SidebarScope::ThisMachine,
+        vec![listed("Local work", workspace.path(), 2, now())],
+    );
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert_eq!(selector_label(&rows), format!("▸ {ALL_WORKSPACES}"));
 
-    for request in requests {
-        let sessions = match request.outlook() {
-            Origin::Local => vec![listed("Local work", workspace.path(), 2, now())],
-            Origin::Remote(name) if name == "studio" => vec![listed(
-                "Studio work",
-                &workspace.path().join("studio"),
-                1,
-                minutes_ago(1),
-            )],
-            other => panic!("unexpected listing origin: {other:?}"),
-        };
-        application
-            .handle_event(ApplicationEvent::SessionsListed { request, sessions })
-            .expect("take one origin's listing into the starting sidebar");
-    }
+    pair_studio(
+        &mut application,
+        vec![listed(
+            "Studio work",
+            &workspace.path().join("studio"),
+            1,
+            minutes_ago(1),
+        )],
+    );
 
     let rows = rendered_application_rows_at(&application, WIDE, 20);
-    assert_eq!(selector_label(&rows), format!("▸ {EVERYWHERE}"));
+    assert_eq!(selector_label(&rows), "▸ This machine");
     assert!(drawn_in_sidebar(&rows, "Local work"));
-    assert!(drawn_in_sidebar(&rows, "Studio work"));
+    assert!(!drawn_in_sidebar(&rows, "Studio work"));
+
+    choose_workspace(&mut application, ALL_WORKSPACES);
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert!(drawn_in_sidebar(&rows, "Studio work"), "{rows:?}");
+}
+
+/// Pairs a Remote called studio and has it list `sessions`.
+fn pair_studio(application: &mut Application, sessions: Vec<SessionListItem>) {
+    let ApplicationTransition::ReconcileCatalogOrigins { requests, .. } =
+        hear_remotes(application, vec![remote("studio", RemoteStatus::Available)])
+    else {
+        panic!("a remote gained is followed and listed");
+    };
+    let [request] = requests.as_slice() else {
+        panic!("only the remote gained is asked: {requests:?}");
+    };
+    assert_eq!(request.outlook(), &Origin::Remote("studio".to_owned()));
+    application
+        .handle_event(ApplicationEvent::SessionsListed {
+            request: request.clone(),
+            sessions,
+        })
+        .expect("take the remote's listing");
+}
+
+/// What the reader narrowed the Sidebar to is theirs: opening a Session on
+/// another Server neither moves it nor asks any Server for its Sessions again,
+/// and leaves the selector as it stood.
+#[test]
+fn opening_a_session_on_another_server_leaves_the_scope_and_the_listing_alone() {
+    let workspace = workspace_dir();
+    let foreign = SessionId::new();
+    let (mut application, catalog_origins) = listing_with_studio(
+        workspace.path(),
+        vec![listed("Local work", workspace.path(), 1, minutes_ago(2))],
+        vec![listed_with_id_and_updated_at(
+            foreign,
+            "Studio work",
+            &workspace.path().join("studio-work"),
+            2,
+            minutes_ago(1),
+        )],
+    );
+    assert_eq!(
+        choose_workspace(&mut application, "studio"),
+        ApplicationTransition::Continue
+    );
+
+    assert_eq!(
+        press_line(&mut application, MouseButton::Left, "Studio work"),
+        ApplicationTransition::TurnOutlookAndViewAndAttach {
+            session: SessionReference::new(Origin::Remote("studio".to_owned()), foreign),
+            catalog_origins,
+        },
+        "nothing is asked for but the session itself"
+    );
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert_eq!(selector_label(&rows), "▸ studio");
+    assert!(!drawn_in_sidebar(&rows, "Local work"));
+
+    choose_workspace(&mut application, ALL_WORKSPACES);
+    let rows = rendered_application_rows_at(&application, WIDE, 20);
+    assert!(
+        drawn_in_sidebar(&rows, "Local work"),
+        "this machine's work was held throughout: {rows:?}"
+    );
+}
+
+/// A scope on a Remote ends with its pairing, whether the scope is the Remote
+/// itself or one of its Workspaces.
+#[test]
+fn a_scope_on_a_remote_unpaired_falls_back_to_all_workspaces() {
+    let workspace = workspace_dir();
+    for chosen in ["studio", "studio › studio-work"] {
+        let (mut application, _) = listing_with_studio(
+            workspace.path(),
+            vec![listed("Local work", workspace.path(), 1, minutes_ago(2))],
+            vec![listed(
+                "Studio work",
+                &workspace.path().join("studio-work"),
+                2,
+                minutes_ago(1),
+            )],
+        );
+        choose_workspace(&mut application, chosen);
+        let rows = rendered_application_rows_at(&application, WIDE, 20);
+        assert_eq!(selector_label(&rows), format!("▸ {chosen}"));
+
+        hear_remotes(&mut application, Vec::new());
+
+        let rows = rendered_application_rows_at(&application, WIDE, 20);
+        assert_eq!(selector_label(&rows), format!("▸ {ALL_WORKSPACES}"));
+        assert!(drawn_in_sidebar(&rows, "Local work"), "{rows:?}");
+        assert!(!drawn_in_sidebar(&rows, "Studio work"), "{rows:?}");
+        open_selector(&mut application);
+        assert!(
+            !selector_entries(&application).contains(&"This machine".to_owned()),
+            "with no remote left there is one machine and nothing to tell apart"
+        );
+    }
 }
 
 /// The reader's own choice is view state: it is not written back, and a later
@@ -7673,7 +7617,7 @@ fn a_press_on_the_selector_opens_it_and_a_press_on_an_entry_chooses_it() {
     );
     assert_eq!(
         selector_entries(&application).first(),
-        Some(&EVERYWHERE.to_owned()),
+        Some(&ALL_WORKSPACES.to_owned()),
         "the entries stand open under the selector"
     );
 
@@ -7717,7 +7661,7 @@ fn the_arrows_reach_the_selector_above_the_list() {
     press_sidebar_key(&mut application, KeyCode::Enter);
     assert_eq!(
         selector_entries(&application).first(),
-        Some(&EVERYWHERE.to_owned()),
+        Some(&ALL_WORKSPACES.to_owned()),
         "which Enter opens rather than attaching anything"
     );
 }
@@ -7992,23 +7936,15 @@ fn no_path_entry_opens_from_the_sidebar_by_any_key_or_press() {
 /// Sessions of that Remote listed.
 fn driving_the_sidebar_of_an_unreachable_studio() -> Application {
     let mut application = application_looking_at_studio();
-    let request = expect_sidebar_listing(
-        application
-            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-                SemanticCommandId::SidebarToggle,
-            )))
-            .expect("reveal the sidebar"),
-    );
     let studio = crate::tui_rendering::support::named_workspace_path("studio");
-    application
-        .handle_event(ApplicationEvent::SessionsListed {
-            request,
-            sessions: vec![
-                listed("Studio work", &studio, 2, now()),
-                listed("Studio notes", &studio, 1, now()),
-            ],
-        })
-        .expect("hydrate the sidebar");
+    crate::tui_rendering::support::reveal_sidebar_listing(
+        &mut application,
+        &Origin::Remote("studio".to_owned()),
+        vec![
+            listed("Studio work", &studio, 2, now()),
+            listed("Studio notes", &studio, 1, now()),
+        ],
+    );
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     application
 }
@@ -8157,7 +8093,6 @@ fn the_workspace_the_reader_moved_to_stands_among_the_selectors_entries() {
     assert_eq!(
         selector_entries(&application),
         vec![
-            EVERYWHERE.to_owned(),
             ALL_WORKSPACES.to_owned(),
             "notes".to_owned(),
             "shaman".to_owned(),
@@ -10166,7 +10101,7 @@ fn remote_checkout_line_keeps_its_origin_label_without_a_main_indicator() {
         }),
         availability: SourceControlAvailability::Available,
     });
-    let (application, _) = everywhere_with_studio(
+    let (application, _) = listing_with_studio(
         workspace.path(),
         vec![],
         vec![SessionListItem::Readable(summary)],
@@ -10340,7 +10275,7 @@ fn a_remote_workspaces_own_icon_survives_its_listing_into_the_sidebar() {
         unreachable!()
     };
     summary.session.workspace.icon = Some("dev-rust".to_owned());
-    let (mut application, _) = everywhere_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         vec![],
         vec![SessionListItem::Readable(summary)],
@@ -10362,7 +10297,7 @@ fn a_remote_workspaces_own_icon_survives_its_listing_into_the_sidebar() {
 fn active_remote_location_keeps_its_name_with_icons_off_and_in_workspace_scope() {
     let workspace = workspace_dir();
     let path = workspace.path().join("shaman");
-    let (mut application, _) = everywhere_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         vec![],
         vec![listed("Remote icons", &path, now(), now())],
@@ -10371,7 +10306,7 @@ fn active_remote_location_keeps_its_name_with_icons_off_and_in_workspace_scope()
         if workspace_scope {
             step_onto_the_list(&mut application);
             press_sidebar_key(&mut application, KeyCode::Enter);
-            choose_workspace(&mut application, "shaman");
+            choose_workspace(&mut application, "studio › shaman");
         }
         for show_icons in [false, true, false] {
             let mut settings = EffectiveSettings::default();
@@ -10917,7 +10852,7 @@ fn the_landing_after_opening_a_remote_row_names_its_branch() {
         }),
         availability: SourceControlAvailability::Available,
     });
-    let (mut application, _) = everywhere_with_studio(workspace.path(), Vec::new(), vec![row]);
+    let (mut application, _) = listing_with_studio(workspace.path(), Vec::new(), vec![row]);
     step_onto_the_list(&mut application);
     assert!(matches!(
         press_sidebar_key(&mut application, KeyCode::Enter),
@@ -11008,15 +10943,15 @@ fn hear_remotes(application: &mut Application, remotes: Vec<Remote>) -> Applicat
         .expect("take the Server's Remotes")
 }
 
-/// A Remote another Client pairs joins Everywhere with no relaunch and is
+/// A Remote another Client pairs joins the Sidebar with no relaunch and is
 /// asked for its Sessions, and one another Client removes takes its rows and
 /// its catalog stream with it; nothing is said of either, the Outlook being
 /// this machine's own.
 #[test]
-fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_everywhere_unsaid() {
+fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_the_sidebar_unsaid() {
     let workspace = workspace_dir();
     let foreign_workspace = workspace.path().join("studio-work");
-    let (mut application, _) = everywhere_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         Vec::new(),
         vec![listed("Studio work", &foreign_workspace, 2, now())],
@@ -11079,13 +11014,13 @@ fn a_remote_paired_or_removed_by_another_client_joins_or_leaves_everywhere_unsai
     assert!(!after.contains("was removed"), "nothing is said: {after}");
 }
 
-/// A Remote renamed while Everywhere lists it keeps its Sidebar rows in place
+/// A Remote renamed while the Sidebar lists it keeps its Sidebar rows in place
 /// under its new name and switches its catalog stream to the new name.
 #[test]
-fn a_remote_renamed_in_everywhere_rekeys_its_sidebar_rows_in_place() {
+fn a_remote_renamed_rekeys_its_sidebar_rows_in_place() {
     let workspace = workspace_dir();
     let foreign_workspace = workspace.path().join("studio-work");
-    let (mut application, _) = everywhere_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         Vec::new(),
         vec![listed("Studio work", &foreign_workspace, 2, now())],
@@ -11109,14 +11044,14 @@ fn a_remote_renamed_in_everywhere_rekeys_its_sidebar_rows_in_place() {
     assert!(!shown.contains("studio ·"), "{shown}");
 }
 
-/// A background Remote listed under Everywhere that emits `RemoteRemoved`
+/// A background Remote the Sidebar lists that emits `RemoteRemoved`
 /// before `ManagedEvent::Remotes` arrives has its event accepted and its
 /// Unreachable recovery state cleared immediately.
 #[test]
-fn a_background_everywhere_remote_removed_event_clears_recovery_before_remotes_push() {
+fn a_background_remote_removed_event_clears_recovery_before_remotes_push() {
     let workspace = workspace_dir();
     let foreign_workspace = workspace.path().join("studio-work");
-    let (mut application, _) = everywhere_with_studio(
+    let (mut application, _) = listing_with_studio(
         workspace.path(),
         Vec::new(),
         vec![listed("Studio work", &foreign_workspace, 2, now())],
@@ -11154,7 +11089,7 @@ fn a_background_everywhere_remote_removed_event_clears_recovery_before_remotes_p
         !rendered_application_rows_at(&application, WIDE, 24)
             .join("\n")
             .contains("unreachable"),
-        "RemoteRemoved on a background Everywhere Remote clears recovery before Remotes arrives"
+        "RemoteRemoved on a background Remote clears recovery before Remotes arrives"
     );
 }
 

@@ -105,6 +105,7 @@ fn connect_says_what_each_remote_lets_this_side_do() {
         remote_granting("studio", Some(PeerGrantPreset::Full.grant())),
         remote_granting("tower", Some(limited_to(PostureCeiling::Unknown))),
     ];
+    deliver_remotes(&mut application, remotes.clone());
     type_terminal_text(&mut application, "/connect");
     key(&mut application, KeyCode::Enter);
     application

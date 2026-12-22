@@ -787,7 +787,7 @@ impl Held {
     /// Asks for the Sessions listed.
     pub fn list(&mut self) -> Vec<TestAsk> {
         vec![Ask::Runtime(RuntimeRequest::ListSessions(
-            self.listing.refresh(),
+            self.listing.refresh_origin(shaman_protocol::Origin::Local),
         ))]
     }
 
@@ -796,7 +796,7 @@ impl Held {
     pub fn open(&mut self, session: SessionId) -> Vec<TestAsk> {
         let reference = self
             .listing
-            .sessions()
+            .sessions_for(&shaman_protocol::Origin::Local)
             .iter()
             .find(|listed| listed.reference().session_id == session)
             .expect("the Session is listed")
@@ -824,7 +824,7 @@ impl Held {
     pub fn settle(&mut self, session: SessionId, settled: bool) -> Vec<TestAsk> {
         let session = self
             .listing
-            .sessions()
+            .sessions_for(&shaman_protocol::Origin::Local)
             .iter()
             .find(|listed| listed.reference().session_id == session)
             .expect("the Session is listed")

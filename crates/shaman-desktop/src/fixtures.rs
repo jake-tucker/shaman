@@ -644,12 +644,19 @@ pub(crate) fn settings_snapshot_event(edit: impl FnOnce(&mut SettingsSnapshot)) 
     }
 }
 
-/// The listing the window's model holds is `sessions`, as their Server answered the window's ask for them.
+/// The listing the window's model holds is `sessions`, as the Server the reader is working on answered the window's ask
+/// for them, and none of any other's.
 pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
+    let there = window.model.outlook().clone();
     let sidebar = window.model.sidebar_mut();
     sidebar.ask_for_sessions();
     for request in sidebar.take_listing_requests() {
-        sidebar.load(&request, sessions.clone());
+        let held = if *request.outlook() == there {
+            sessions.clone()
+        } else {
+            Vec::new()
+        };
+        sidebar.load(&request, held);
     }
 }
 
@@ -720,9 +727,8 @@ pub(crate) fn reads_branch(
 /// The window's Outlook turned toward `outlook`, as the reader turning it does.
 pub(crate) fn turned(window: &mut Window, outlook: Origin) {
     let _ = window.model.apply(ClientEvent::Reader(
-        shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook.clone()),
+        shaman_client_model::entrance::ReaderAct::TurnOutlook(outlook),
     ));
-    window.model.sidebar_mut().turn_listing(outlook);
 }
 
 /// A paired Remote named `name`, keyed by `fingerprint`, standing at `status`.
@@ -799,8 +805,10 @@ pub(crate) fn peers(window: &mut Window, peers: Vec<shaman_protocol::Peer>) {
     });
 }
 
-/// Feeds `remotes` as the Server's pushed list of paired Remotes (`ManagedEvent::Remotes`).
+/// Feeds `remotes` as the Server's pushed list of paired Remotes (`ManagedEvent::Remotes`), each joining the Sidebar's
+/// listing with nothing read of it yet.
 pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>) {
+    let _ = window.model.sidebar_mut().take_remotes(&remotes);
     let _ = window.model.apply(ClientEvent::Lifecycle {
         event: Box::new(ManagedEvent::Remotes(remotes)),
         moment: std::time::Instant::now(),
@@ -823,21 +831,16 @@ pub(crate) fn identity_standing() -> ManagedEvent {
     })
 }
 
-/// Populates an Everywhere listing across `by_origin` (Local and paired Remotes) in `window`.
-pub(crate) fn everywhere_listing(
+/// Has the Sidebar list `by_origin` of this machine and each of the paired Remotes `remotes_list`.
+pub(crate) fn listing_across(
     window: &mut Window,
     remotes_list: Vec<shaman_protocol::Remote>,
     by_origin: Vec<(Origin, Vec<SessionListItem>)>,
 ) {
-    remotes(window, remotes_list.clone());
+    remotes(window, remotes_list);
     let sidebar = window.model.sidebar_mut();
-    sidebar.choose_scope(shaman_client_model::sidebar::SidebarListingScope::Everywhere);
     sidebar.ask_for_sessions();
-    let requests = sidebar
-        .take_everywhere_remote_request()
-        .and_then(|request| sidebar.load_everywhere_remotes(request, remotes_list))
-        .unwrap_or_default();
-    for request in requests {
+    for request in sidebar.take_listing_requests() {
         let sessions = by_origin
             .iter()
             .find(|(origin, _)| origin == request.outlook())

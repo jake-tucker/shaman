@@ -582,7 +582,10 @@ fn move_under_way_readings_composer_line_answers_failure_stop_and_band_update() 
     rt.update(|w, _| {
         w.model
             .sidebar_mut()
-            .choose_scope(SidebarListingScope::Workspace(old_workspace.clone()));
+            .choose_scope(SidebarListingScope::Workspace {
+                origin: shaman_protocol::Origin::Local,
+                workspace: old_workspace.clone(),
+            });
     });
     settle(&mut rt);
     let _ = asked(&mut replies);
@@ -803,7 +806,10 @@ fn move_under_way_readings_composer_line_answers_failure_stop_and_band_update() 
     );
     assert_eq!(
         *rt.state.model.sidebar().scope(),
-        SidebarListingScope::Workspace(new_workspace)
+        SidebarListingScope::Workspace {
+            origin: shaman_protocol::Origin::Local,
+            workspace: new_workspace,
+        }
     );
 }
 

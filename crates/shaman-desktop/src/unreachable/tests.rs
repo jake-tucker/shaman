@@ -72,7 +72,7 @@ fn open_remote_working_session() -> (
         move |w, _| {
             w.server = crate::whole_window::ServerStanding::Attached;
             let now = w.session_clock.now();
-            fixtures::everywhere_listing(
+            fixtures::listing_across(
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
                 vec![
@@ -129,7 +129,7 @@ fn mark_recovering(
 fn mark_recovered(rt: &mut Runtime<Window>, origin: &Origin) {
     let origin = origin.clone();
     rt.update(move |w, _| {
-        w.model.sidebar_mut().mark_origin_answering(&origin, true);
+        w.model.sidebar_mut().mark_origin_answering(&origin);
         let _ = w.apply(ClientEvent::Catalog {
             origin: origin.clone(),
             event: Box::new(ManagedEvent::RemoteRecovered),
@@ -428,7 +428,7 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
         move |w, _| {
             w.server = crate::whole_window::ServerStanding::Attached;
             let now = w.session_clock.now();
-            fixtures::everywhere_listing(
+            fixtures::listing_across(
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
                 vec![

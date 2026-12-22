@@ -1387,7 +1387,7 @@ fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploa
     );
 
     // 3. Re-pair `studio`, start an upload on Local's Landing, then open a `studio` Session directly
-    // (as opening from Everywhere does). That Outlook turn must abandon the Local Landing upload so a
+    // (as opening from the Sidebar does). That Outlook turn must abandon the Local Landing upload so a
     // late `AttachmentUploaded` cannot bind onto `studio`'s Landing!
     land(
         &mut rt,

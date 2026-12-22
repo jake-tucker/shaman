@@ -116,10 +116,9 @@ impl Settlement {
 
 impl SidebarListing {
     /// The rows the selector's scope draws, every Session its own: each one
-    /// the listing holds across every Origin the scope draws from, until the
-    /// reader narrows to a Workspace, which keeps those rooted there.
+    /// the listing holds across every Server, until the reader narrows it.
     pub fn in_scope(&self) -> impl Iterator<Item = &ListedSession> {
-        self.sessions_in_view()
+        self.sessions()
             .into_iter()
             .filter(|session| self.scope().holds(session))
     }
@@ -148,31 +147,43 @@ impl SidebarListing {
         rows
     }
 
-    /// The scopes the selector offers: Everywhere first, then every Workspace
-    /// on the Outlook collectively, then each such Workspace the listing has
-    /// work rooted in and the one this client itself runs in — which stands
-    /// whether or not there is work in it yet, being where the next Session
-    /// will be.
+    /// The scopes the selector offers: All workspaces first; then, once a
+    /// Remote is paired, this machine and each Remote; then each Workspace the
+    /// listing has work rooted in and the one this client itself runs in —
+    /// which stands whether or not there is work in it yet, being where the
+    /// next Session will be — this machine's before each Remote's.
     ///
     /// They are read off the whole listing rather than off the Sessions in
-    /// scope, so narrowing to one Workspace never takes the others off the
-    /// selector: a reader who narrowed has to be able to widen again, and to
-    /// step straight across to a third.
+    /// scope, so narrowing never takes the others off the selector: a reader
+    /// who narrowed has to be able to widen again, and to step straight across
+    /// to a third.
     pub fn scopes(&self) -> Vec<SidebarListingScope> {
-        let mut workspaces = self.listing().workspaces();
-        // Ordered by path, so the entries hold their places between one
-        // listing and the next. The Workspace Picker orders the same
-        // population by which held work most recently; the divergence is
-        // deliberate — a persistent list wants entries that stay put, a
-        // choose-and-dismiss picker wants the likeliest target near the top.
-        workspaces.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        [
-            SidebarListingScope::Everywhere,
-            SidebarListingScope::AllWorkspaces,
-        ]
-        .into_iter()
-        .chain(workspaces.into_iter().map(SidebarListingScope::Workspace))
-        .collect()
+        let machines = self
+            .origins()
+            .iter()
+            .filter(|_| self.origins().len() > 1)
+            .cloned()
+            .map(SidebarListingScope::Origin);
+        let workspaces = self.origins().iter().flat_map(|origin| {
+            let mut workspaces = self.listing().workspaces(origin);
+            // Ordered by path, so the entries hold their places between one
+            // listing and the next. The Workspace Picker orders the same
+            // population by which held work most recently; the divergence is
+            // deliberate — a persistent list wants entries that stay put, a
+            // choose-and-dismiss picker wants the likeliest target near the
+            // top.
+            workspaces.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            workspaces
+                .into_iter()
+                .map(|workspace| SidebarListingScope::Workspace {
+                    origin: origin.clone(),
+                    workspace,
+                })
+        });
+        std::iter::once(SidebarListingScope::AllWorkspaces)
+            .chain(machines)
+            .chain(workspaces)
+            .collect()
     }
 }
 

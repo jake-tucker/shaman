@@ -260,9 +260,9 @@ pub(crate) const SCENES: &[Scene] = &[
     ("sidebar-remote", |w| {
         sidebar_remote(w);
     }),
-    // The Sidebar's scope and Outlook selector open, ending in the "Look into" group with this machine, a reachable
-    // Remote, an Unreachable Remote marked, and the dimmed pairing hint.
-    ("sidebar-outlook-menu", |w| {
+    // The Sidebar's scope selector open: all workspaces, this machine, a reachable Remote and an Unreachable one marked,
+    // then the Workspaces.
+    ("sidebar-scope-menu", |w| {
         sidebar(w, SidebarRowDensity::Detailed);
         fixtures::remotes(
             w,
@@ -273,15 +273,15 @@ pub(crate) const SCENES: &[Scene] = &[
         );
         w.sidebar.choosing_scope = true;
     }),
-    // Everywhere: this machine's Sessions standing beside a paired Remote's, Remote rows carrying their Remote's name
+    // All workspaces: this machine's Sessions standing beside a paired Remote's, Remote rows carrying their Remote's name
     // and this machine's carrying nothing.
-    ("sidebar-everywhere", |w| {
-        sidebar_everywhere(w, false);
+    ("sidebar-machines", |w| {
+        sidebar_machines(w, false);
     }),
-    // An Unreachable Remote under Everywhere: its rows dimmed beside this machine's, and a slim `[unreachable]` row
+    // An Unreachable Remote among them: its rows dimmed beside this machine's, and a slim `[unreachable]` row
     // with "Try again" at the foot of the active list.
     ("sidebar-unreachable", |w| {
-        sidebar_everywhere(w, true);
+        sidebar_machines(w, true);
     }),
     // A Session open, a Turn of it streaming in at the foot.
     ("transcript", |w| {
@@ -2461,8 +2461,8 @@ pub(crate) const SCENES: &[Scene] = &[
         access::pose_paused_landing(w);
     }),
     // The Outlook selector saying what each Remote lets this side do.
-    ("access-outlook-menu", |w| {
-        access::pose_outlook_menu(w);
+    ("access-scope-menu", |w| {
+        access::pose_scope_menu(w);
     }),
     // A Session past this side's limit: why nothing may be sent, and one press that brings it down.
     ("access-above-ceiling", |w| {
@@ -2702,7 +2702,6 @@ pub(crate) const SCENES: &[Scene] = &[
                     working_since: Some(shaman_protocol::SessionTimestamp(10)),
                 },
             ),
-            true,
         );
     }),
     // Icon Picker open over the open Session with the full Icon Catalog grid in its two groups.
@@ -4774,9 +4773,9 @@ fn sidebar_remote(window: &mut Window) {
     fixtures::reads_branch(window, &studio, &association, "remote-work");
 }
 
-/// Attached under Everywhere, mixing this machine's Sessions with `studio`'s; when `studio_unreachable` is true,
+/// Attached, listing every machine: mixing this machine's Sessions with `studio`'s; when `studio_unreachable` is true,
 /// `studio` is recovering so its rows stand dimmed above its slim `[unreachable]` row.
-fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
+fn sidebar_machines(window: &mut Window, studio_unreachable: bool) {
     attached(window, Platform::current());
     let studio = Origin::Remote("studio".to_owned());
     let now = window.sidebar.clock.now();
@@ -4819,7 +4818,7 @@ fn sidebar_everywhere(window: &mut Window, studio_unreachable: bool) {
         now,
     );
 
-    fixtures::everywhere_listing(
+    fixtures::listing_across(
         window,
         vec![fixtures::remote(
             "studio",
@@ -5203,7 +5202,7 @@ fn pose_unreachable_remote_open(
     let local = fixtures::session();
     let studio_session = fixtures::session();
     let now = window.session_clock.now();
-    fixtures::everywhere_listing(
+    fixtures::listing_across(
         window,
         vec![fixtures::remote(
             "studio",

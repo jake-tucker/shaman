@@ -262,14 +262,10 @@ pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
             .collect();
     }
     let mut body = active.into_iter().map(Entry::Active).collect::<Vec<_>>();
-    // An Unreachable Remote stands at the foot of the active list whichever scope is chosen: Everywhere has one row
-    // per Unreachable Remote it ranges over, and a narrower scope has the Outlook's own.
-    if *listed.scope() == SidebarListingScope::Everywhere {
-        for origin in listed.everywhere_origins() {
-            body.extend(standing_for(window, origin));
-        }
-    } else {
-        body.extend(standing_for(window, listed.listing().outlook()));
+    // Each Remote in scope that does not answer, or does not let its Sessions be read, stands at the foot of the
+    // active list.
+    for origin in listed.origins_in_scope() {
+        body.extend(standing_for(window, origin));
     }
     if settled.is_empty() {
         return body;
@@ -315,14 +311,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .px(6.0)
         .pb(8.0)
         .gap(1.0);
-    // An Unreachable Remote already stands at the foot of the active list with "Try again", so suppress its listing
-    // error line while it is unreachable rather than duplicating the failure above the rows.
-    let error = window
-        .model
-        .sidebar()
-        .listing()
-        .error()
-        .filter(|_| !is_origin_unreachable(window, window.model.sidebar().listing().outlook()));
+    let error = window.model.sidebar().error();
     if let Some(error) = error {
         list = list.child(
             text(error.to_owned())
@@ -420,12 +409,11 @@ pub(crate) fn place(window: &Window, session: &ListedSession) -> String {
 
 /// What the selector calls `scope`, naming each Workspace as a row names it.
 pub(crate) fn scope_label(window: &Window, scope: &SidebarListingScope) -> String {
-    let origin = window.model.sidebar().listing().outlook().clone();
-    scope.label(&|path: &Path| {
+    scope.label(&|origin: &Origin, path: &Path| {
         window
             .model
             .checkouts_and_paths()
-            .workspace_name(&origin, path)
+            .workspace_name(origin, path)
     })
 }
 
@@ -556,31 +544,11 @@ impl Window {
     }
 
     /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since
-    /// how deep a reader walked into one Workspace's history says nothing about another's. Entering Everywhere lists
-    /// every Origin it ranges over afresh and opens their catalog streams; leaving Everywhere reconciles catalog
-    /// origins so unused Remote streams close.
+    /// how deep a reader walked into one Workspace's history says nothing about another's.
     pub(crate) fn choose_scope(&mut self, scope: SidebarListingScope) {
         self.leave_look_into();
-        let sidebar = self.model.sidebar_mut();
-        let was_everywhere = *sidebar.scope() == SidebarListingScope::Everywhere;
-        let entering_everywhere = scope == SidebarListingScope::Everywhere && !was_everywhere;
-        let leaving_everywhere = was_everywhere && scope != SidebarListingScope::Everywhere;
-        if !sidebar.choose_scope(scope) {
-            return;
-        }
-        self.sidebar.shelf.reset_depth();
-        if entering_everywhere {
-            self.model.sidebar_mut().ask_for_sessions();
-            let asks = self.listing_asks();
-            self.reply(asks);
-        } else if leaving_everywhere {
-            let catalog_origins = self.catalog_origins();
-            self.reply(vec![Ask::Runtime(
-                RuntimeRequest::ReconcileCatalogOrigins {
-                    catalog_origins,
-                    requests: Vec::new(),
-                },
-            )]);
+        if self.model.sidebar_mut().choose_scope(scope) {
+            self.sidebar.shelf.reset_depth();
         }
     }
 

@@ -424,7 +424,7 @@ pub(super) fn pose_read_only_landing(window: &mut Window) {
 }
 
 /// A Remote that paused this side while one of its Sessions was open: the Transcript as it was last read, and one
-/// slim row for its Sessions among this machine's under Everywhere.
+/// slim row for its Sessions among this machine's.
 pub(super) fn pose_paused(window: &mut Window) {
     attached(window, Platform::current());
     let (here, there) = (fixtures::session(), fixtures::session());
@@ -438,7 +438,7 @@ pub(super) fn pose_paused(window: &mut Window) {
             ),
         ]
     };
-    fixtures::everywhere_listing(
+    fixtures::listing_across(
         window,
         remotes(PeerGrantPreset::Full.grant()),
         vec![
@@ -462,7 +462,7 @@ pub(super) fn pose_paused_landing(window: &mut Window) {
 }
 
 /// The Sidebar's selector open, each Remote saying what it lets this side do but for one too old to.
-pub(super) fn pose_outlook_menu(window: &mut Window) {
+pub(super) fn pose_scope_menu(window: &mut Window) {
     toward_studio(window, PeerGrantPreset::Operate.grant());
     fixtures::remotes(
         window,

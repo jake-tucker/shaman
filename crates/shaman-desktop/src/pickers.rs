@@ -1094,9 +1094,10 @@ impl Window {
         };
         let workspace = snapshot.session.workspace.clone();
         let execution_directory = snapshot.session.execution_directory.clone();
+        let origin = self.model.outlook().clone();
         self.model
             .sidebar_mut()
-            .follow_move(left, workspace.clone());
+            .follow_move(&origin, left, workspace.clone());
         let request = ResolveWorkspaceRequest {
             checkout_id: None,
             remembered_execution_directory: Some(execution_directory),

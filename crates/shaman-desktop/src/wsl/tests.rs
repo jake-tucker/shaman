@@ -3,7 +3,6 @@ use std::time::Duration;
 use rune::{Key as RuneKey, KeyEvent, Mods, Runtime};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
-use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_client_model::wsl::{
     WSL_ESCAPE_HATCH_COPY, WSL_INSTALL_COMMAND, WSL_INSTALL_UBUNTU_COMMAND, WSL_UPDATE_COMMAND,
     WslAsk,
@@ -990,9 +989,6 @@ fn unreachable_sidebar_rows_surface_all_four_wsl_reasons_and_send_wake_intent_on
                 fixtures::remote("Ubuntu", "fp-ubuntu", RemoteStatus::Unavailable),
             ])),
         );
-        rt.update(|w, _| {
-            w.choose_scope(SidebarListingScope::Everywhere);
-        });
         rt.frame(0.0);
 
         let status = RecoveryStatus {

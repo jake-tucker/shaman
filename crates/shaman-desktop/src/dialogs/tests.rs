@@ -387,7 +387,6 @@ fn session_beginning_to_work_while_delete_dialog_stands_says_refusal_and_stays_o
                     session_id: target.session_id,
                     working_since: Some(SessionTimestamp(999)),
                 }),
-                true,
             );
         }
     });
@@ -409,7 +408,6 @@ fn session_beginning_to_work_while_delete_dialog_stands_says_refusal_and_stays_o
                     session_id: target.session_id,
                     working_since: None,
                 }),
-                true,
             );
             w.confirm_delete_dialog();
         }

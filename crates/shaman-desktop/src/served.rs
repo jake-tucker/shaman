@@ -1358,16 +1358,14 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
         rt.state.model.remotes().named("studio").map(|_| ())
     });
 
-    // Open the selector and turn the Outlook toward studio under "Look into".
+    // Narrow the Sidebar to studio, which turns nothing.
     press(&mut served.rt, "sidebar-scope");
-    served.until("studio appears under Look into", |rt| {
-        find(rt, "outlook-remote-studio")
+    served.until("studio stands in the selector", |rt| {
+        find(rt, "scope-remote-studio")
     });
-    press(&mut served.rt, "outlook-remote-studio");
-    assert_eq!(
-        text_of(&served.rt, "sidebar-scope-label"),
-        "studio › All workspaces"
-    );
+    press(&mut served.rt, "scope-remote-studio");
+    assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "studio");
+    assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
 
     // The Remote's Session is listed and opening it reads it live through this machine's Server.
     let remote_row =
@@ -1436,17 +1434,14 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     served.until("the band reflects the renamed Remote", |rt| {
         (crate::testing::said_by(rt, "band-remote").as_deref() == Some("desk")).then_some(())
     });
-    assert_eq!(
-        text_of(&served.rt, "sidebar-scope-label"),
-        "desk › All workspaces"
-    );
+    assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "desk");
 
-    // Turning back to this machine and opening the local Session names no machine in the header.
+    // Widening again and opening the local Session names no machine in the header.
     press(&mut served.rt, "sidebar-scope");
-    served.until("This machine stands under Look into", |rt| {
-        find(rt, "outlook-local")
+    served.until("All workspaces stands in the selector", |rt| {
+        find(rt, "scope-all-workspaces")
     });
-    press(&mut served.rt, "outlook-local");
+    press(&mut served.rt, "scope-all-workspaces");
     assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "All workspaces");
     served.until("the local Session returns to the Sidebar", |rt| {
         find(rt, &local_row)
@@ -1464,32 +1459,24 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
         "turned toward this machine nothing names a machine"
     );
 
-    // Switching to Everywhere lists both machines' Sessions together, and opening the Remote's Session turns the
-    // Outlook toward its Origin.
-    press(&mut served.rt, "sidebar-scope");
-    served.until("Everywhere stands in the selector menu", |rt| {
-        find(rt, "scope-everywhere")
+    // Both machines' Sessions stand together, and opening the Remote's turns the Outlook toward its Origin.
+    served.until("both local and Remote Sessions stand together", |rt| {
+        (find(rt, &local_row).is_some() && find(rt, &remote_row).is_some()).then_some(())
     });
-    press(&mut served.rt, "scope-everywhere");
-    assert_eq!(text_of(&served.rt, "sidebar-scope-label"), "Everywhere");
-    served.until(
-        "both local and Remote Sessions stand together under Everywhere",
-        |rt| (find(rt, &local_row).is_some() && find(rt, &remote_row).is_some()).then_some(()),
-    );
     assert!(
         text_of(&served.rt, &format!("{remote_row}-place-text")).starts_with("desk › "),
-        "Remote row names its Remote under Everywhere"
+        "Remote row names its Remote"
     );
     assert!(
         !text_of(&served.rt, &format!("{local_row}-place-text")).contains('›'),
-        "local row names no machine under Everywhere"
+        "local row names no machine"
     );
 
-    // Open the Remote's Session directly from Everywhere while the Outlook is Local.
+    // Open the Remote's Session directly while the Outlook is Local.
     assert_eq!(served.rt.state.model.outlook(), &Origin::Local);
     press(&mut served.rt, &remote_row);
     served.until(
-        "opening the Remote's Session from Everywhere turns the Outlook and reads it live",
+        "opening the Remote's Session turns the Outlook and reads it live",
         |rt| {
             let open = rt.state.model.open().reference()?;
             if open.origin == desk && open.session_id == remote_session {
@@ -1502,7 +1489,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     assert_eq!(served.rt.state.model.outlook(), &desk);
     assert_eq!(
         served.rt.state.model.sidebar().scope(),
-        &shaman_client_model::sidebar::SidebarListingScope::Everywhere
+        &shaman_client_model::sidebar::SidebarListingScope::AllWorkspaces
     );
     assert_eq!(text_of(&served.rt, "band-remote"), "desk");
 
@@ -2914,7 +2901,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     let local_ws = workspace(&holder);
     let studio_ws = workspace(&holder);
     let local_session_id = tokio.block_on(local.begin(&local_ws, "Local session stays open"));
-    let studio_session_id = tokio.block_on(studio.begin(&studio_ws, "Studio row in Everywhere"));
+    let studio_session_id = tokio.block_on(studio.begin(&studio_ws, "Studio row"));
 
     let (mut served, _local_holder) = on_its_landing(&local);
     let remote = shaman::protocol::Origin::Remote("studio".to_owned());
@@ -2925,13 +2912,10 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
         rt.state.model.remotes().named("studio").map(|_| ())
     });
 
-    // Open the Local Session and switch Sidebar scope to Everywhere so studio's row stands beside it.
-    served.rt.update(|w, _| {
-        w.choose_scope(shaman_client_model::sidebar::SidebarListingScope::Everywhere);
-    });
+    // Open the Local Session, studio's row standing beside it.
     let local_row = crate::sessions::key_of(&local_ref);
     let studio_row = crate::sessions::key_of(&studio_ref);
-    served.until("both Local and studio rows appear under Everywhere", |rt| {
+    served.until("both Local and studio rows appear", |rt| {
         (find(rt, &local_row).is_some() && find(rt, &studio_row).is_some()).then_some(())
     });
     press(&mut served.rt, &local_row);
@@ -2946,7 +2930,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     tokio
         .block_on(studio.user.remove_peer(&peers[0].id))
         .expect("revoke local Server on studio");
-    served.until("revoked studio row leaves Everywhere Sidebar", |rt| {
+    served.until("revoked studio row leaves the Sidebar", |rt| {
         find(rt, &studio_row).is_none().then_some(())
     });
     assert!(
@@ -2959,7 +2943,7 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
     );
     assert_eq!(served.rt.state.model.open().reference(), Some(&local_ref));
 
-    // Re-pair under `desk`, wait for its row under Everywhere, then remove from local Server:
+    // Re-pair under `desk`, wait for its row, then remove from local Server:
     // desk's row leaves and nothing is said.
     tokio.block_on(local.pair_with("desk", &studio, serving_addr));
     let desk_ref = SessionReference::new(
@@ -2967,13 +2951,11 @@ fn pairing_revoked_while_outlook_is_elsewhere_removes_rows_silently_on_two_serve
         studio_session_id,
     );
     let desk_row = crate::sessions::key_of(&desk_ref);
-    served.until("re-paired desk row appears under Everywhere", |rt| {
-        find(rt, &desk_row)
-    });
+    served.until("re-paired desk row appears", |rt| find(rt, &desk_row));
     tokio
         .block_on(local.user.remove_remote("desk"))
         .expect("remove desk from local Server");
-    served.until("removed desk row leaves Everywhere Sidebar", |rt| {
+    served.until("removed desk row leaves the Sidebar", |rt| {
         find(rt, &desk_row).is_none().then_some(())
     });
     assert!(

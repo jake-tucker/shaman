@@ -316,8 +316,8 @@ pub(super) struct SidebarScopeEntry {
     pub(super) focused: bool,
     /// The glyph this entry draws ahead of its label: a Workspace's own
     /// derived Icon, the plain folder glyph where it is narrowed to one with
-    /// none, and nothing at all for `Everywhere` or `AllWorkspaces`, or while
-    /// the reader keeps Icons off.
+    /// none, and nothing at all for a wider scope, or while the reader keeps
+    /// Icons off.
     pub(super) icon: Option<char>,
     /// The scope pressing this entry asks for.
     scope: SidebarListingScope,
@@ -557,10 +557,6 @@ pub(super) enum SidebarActivation {
     /// opened or narrowed, or the reader was already on the Session they asked
     /// for.
     Answered,
-    ListEverywhereRemotes,
-    /// Narrowing from Everywhere changes which catalog streams the Client
-    /// owns even though the listing already in hand needs no fresh request.
-    CatalogOriginsChanged,
     /// The reader asked to try an Unreachable Origin again from its row,
     /// which the Application answers as the banner's offer is answered.
     RetryOrigin(Origin),
@@ -1111,15 +1107,16 @@ impl Sidebar {
             // with Icons hidden would have nothing at all to offer — the same
             // reasoning `SidebarMenuItem::ChooseIcon` already follows for a
             // Session row, applied here to the entry's one and only item.
-            Some(SidebarTarget::Scope(SidebarListingScope::Workspace(workspace)))
+            Some(SidebarTarget::Scope(scope @ SidebarListingScope::Workspace { .. }))
                 if self.show_icons =>
             {
-                self.focus_on(SidebarTarget::Scope(SidebarListingScope::Workspace(
-                    workspace.clone(),
-                )));
+                self.focus_on(SidebarTarget::Scope(scope.clone()));
                 self.release_borrowed_focus();
+                let SidebarListingScope::Workspace { origin, workspace } = scope else {
+                    unreachable!("only a workspace entry is matched");
+                };
                 SidebarMenuSubject::Workspace {
-                    origin: listed.listing().outlook().clone(),
+                    origin,
                     workspace_id: workspace.id,
                 }
             }
@@ -1359,7 +1356,7 @@ impl Sidebar {
         // Where the reader stands is read first, as a retitle or a drop may
         // move them; it is nothing to read while the Sidebar has no row focus.
         let before = self.focus_order_before_change(listed);
-        match listed.take_catalog_event(outlook, event, self.column.is_revealed()) {
+        match listed.take_catalog_event(outlook, event) {
             // A Title is what a query is read against, so another client's
             // retitle can carry the row the keys are on out of the results
             // under them.
@@ -1429,7 +1426,7 @@ impl Sidebar {
     /// which is asked for here.
     pub(super) fn mark_origin_answering(&mut self, listed: &mut SidebarListing, outlook: &Origin) {
         let before = self.focus_order_before_change(listed);
-        listed.mark_origin_answering(outlook, self.column.is_revealed());
+        listed.mark_origin_answering(outlook);
         self.mark_unreachable_cleared(listed, outlook, &before);
     }
 
@@ -1443,7 +1440,7 @@ impl Sidebar {
         // Remote answers again after, as the column has always taken them.
         listed.mark_origin_catalog_current(outlook);
         let before = self.focus_order_before_change(listed);
-        listed.mark_origin_answering(outlook, self.column.is_revealed());
+        listed.mark_origin_answering(outlook);
         self.mark_unreachable_cleared(listed, outlook, &before);
     }
 
@@ -1483,14 +1480,20 @@ impl Sidebar {
     /// (which the model already purged before re-keying renamed Remotes).
     pub(super) fn forget_tui_origin(&mut self, outlook: &Origin) {
         self.logins_needed.remove(outlook);
-        if matches!(
-            &self.focus,
-            Some(SidebarFocus::Session(reference)) if reference.origin == *outlook
-        ) || matches!(
-            &self.focus,
-            Some(SidebarFocus::Unreachable(origin)) if origin == outlook
-        ) {
-            self.focus = None;
+        match &self.focus {
+            Some(SidebarFocus::Session(reference)) if reference.origin == *outlook => {
+                self.focus = None;
+            }
+            Some(SidebarFocus::Unreachable(origin) | SidebarFocus::Withheld(origin))
+                if origin == outlook =>
+            {
+                self.focus = None;
+            }
+            // The reader is choosing among the selector's entries still.
+            Some(SidebarFocus::Scope(scope)) if scope.origin() == Some(outlook) => {
+                self.focus = Some(SidebarFocus::Scope(SidebarListingScope::AllWorkspaces));
+            }
+            _ => {}
         }
         if self
             .attaching
@@ -1526,9 +1529,10 @@ impl Sidebar {
             Some(SidebarFocus::Session(reference)) => {
                 renames.apply_reference(reference);
             }
-            Some(SidebarFocus::Unreachable(origin)) => {
+            Some(SidebarFocus::Unreachable(origin) | SidebarFocus::Withheld(origin)) => {
                 renames.apply_origin(origin);
             }
+            Some(SidebarFocus::Scope(scope)) => scope.rename_origins(renames),
             _ => {}
         }
         if let Some(attaching) = &mut self.attaching {
@@ -1640,7 +1644,10 @@ impl Sidebar {
             SidebarFocus::Unreachable(outlook) => {
                 return SidebarActivation::RetryOrigin(outlook);
             }
-            SidebarFocus::Withheld(outlook) => return SidebarActivation::TurnOutlook(outlook),
+            SidebarFocus::Withheld(outlook) => {
+                self.hand_back_keys(listed);
+                return SidebarActivation::TurnOutlook(outlook);
+            }
             SidebarFocus::Heading => {
                 self.shelf.toggle();
                 self.reveal_shelf.set(self.shelf.expanded());
@@ -1655,18 +1662,7 @@ impl Sidebar {
                 return SidebarActivation::Answered;
             }
             SidebarFocus::Scope(scope) => {
-                let enters_everywhere = scope == SidebarListingScope::Everywhere
-                    && *listed.scope() != SidebarListingScope::Everywhere;
-                let leaves_everywhere = *listed.scope() == SidebarListingScope::Everywhere
-                    && scope != SidebarListingScope::Everywhere;
                 self.choose_scope(listed, scope);
-                if enters_everywhere {
-                    listed.ask_for_sessions();
-                    return SidebarActivation::ListEverywhereRemotes;
-                }
-                if leaves_everywhere {
-                    return SidebarActivation::CatalogOriginsChanged;
-                }
                 return SidebarActivation::Answered;
             }
             // Nothing here moves yet: `/new` may be refused, and a refusal
@@ -1699,8 +1695,8 @@ impl Sidebar {
     }
 
     /// Narrows the column to `to` where it was narrowed to `left`, the
-    /// Workspace the Session being viewed has Moved out of, so that Session
-    /// stays in view. A column scoped any other way is the reader's own
+    /// Workspace of `origin` the Session being viewed has Moved out of, so that
+    /// Session stays in view. A column scoped any other way is the reader's own
     /// choice and is left as it stands.
     ///
     /// Only the scope moves here: the row itself is regrouped under `to` by
@@ -1709,6 +1705,7 @@ impl Sidebar {
     pub(super) fn follow_move(
         &mut self,
         listed: &mut SidebarListing,
+        origin: &Origin,
         left: &crate::protocol::WorkspaceId,
         to: crate::protocol::Workspace,
     ) {
@@ -1716,59 +1713,15 @@ impl Sidebar {
         // selector the reader has open; narrowed to another, it is put away.
         let narrowed_to_left = matches!(
             listed.scope(),
-            SidebarListingScope::Workspace(narrowed) if narrowed.id == *left
+            SidebarListingScope::Workspace { origin: on, workspace }
+                if on == origin && workspace.id == *left
         );
         if narrowed_to_left && to.id != *left {
             self.close_selector();
         }
-        if listed.follow_move(left, to) {
+        if listed.follow_move(origin, left, to) {
             self.scope_moved();
         }
-    }
-
-    /// Turns the column toward another Outlook. The rows it already holds for
-    /// that Origin stand while it asks again, so a reader returning to a
-    /// Remote sees the listing they left rather than a blank column that
-    /// refills; only an Origin the Everywhere view has never included needs
-    /// the paired Remotes listed afresh before it can be shown at all.
-    pub(super) fn adopt_outlook(&mut self, listed: &mut SidebarListing, outlook: Origin) {
-        self.query.clear();
-        self.focus = None;
-        self.window.open();
-        self.attaching = None;
-        self.deleting = None;
-        self.menu = None;
-        if listed.listing().outlook() != &outlook {
-            self.shelf.reset_depth();
-        }
-        listed.adopt_outlook(outlook, self.column.is_revealed());
-    }
-
-    /// Turns the listing after a cross-Origin Session row was chosen. An
-    /// Everywhere Sidebar supplied that row itself, so its merged view already
-    /// describes the new Outlook and remains untouched. A row chosen in
-    /// another surface leaves this Sidebar's own scope intact while refreshing
-    /// that scope against the new Outlook.
-    pub(super) fn adopt_outlook_from_row(&mut self, listed: &mut SidebarListing, outlook: Origin) {
-        if *listed.scope() == SidebarListingScope::Everywhere {
-            listed.turn_listing(outlook);
-        } else {
-            self.adopt_outlook(listed, outlook);
-        }
-    }
-
-    /// Re-asks after a newly chosen Outlook has named its canonical Workspace.
-    /// The first ask may have used the temporary `.` reading while the Remote
-    /// resolved it, so a visible Sidebar must replace that answer — with its
-    /// rows standing, since the first answer may already be on screen. An
-    /// Everywhere Sidebar lists every Workspace and needs nothing from the
-    /// resolution.
-    pub(super) fn refresh_after_outlook_workspace(&mut self, listed: &mut SidebarListing) {
-        if !self.column.is_revealed() || *listed.scope() == SidebarListingScope::Everywhere {
-            return;
-        }
-        self.shelf.reset_depth();
-        listed.revisit_origin_on_show();
     }
 
     /// Whether the shelf is expanded, only while its heading holds row focus.
@@ -1817,7 +1770,8 @@ impl Sidebar {
         self.window.open();
     }
 
-    /// Narrows the Sidebar to one Workspace, or widens it to all of them.
+    /// Narrows the Sidebar to one machine or one Workspace, or widens it to
+    /// everything.
     ///
     /// Nothing is asked of the server: the listing is the whole body of work
     /// either way, and the scope decides which of it the shelves draw. The
@@ -1843,7 +1797,7 @@ impl Sidebar {
     pub(super) fn selector(
         &self,
         listed: &SidebarListing,
-        name: &dyn Fn(&Path) -> String,
+        name: &dyn Fn(&Origin, &Path) -> String,
     ) -> SidebarSelectorView {
         SidebarSelectorView {
             label: listed
@@ -1876,9 +1830,7 @@ impl Sidebar {
     /// The client left the Session the Sidebar was opening, for the Landing or
     /// for another Workspace. The attach behind it has been let go of, so
     /// the Sidebar stops waiting on an answer that is never coming, without
-    /// reporting a refusal that never happened. Turning toward another Outlook
-    /// leaves it through [`Self::adopt_outlook`], which puts the whole column
-    /// down rather than only what it was opening.
+    /// reporting a refusal that never happened.
     pub(super) fn abandon_attach(&mut self) {
         self.attaching = None;
     }
@@ -1914,7 +1866,7 @@ impl Sidebar {
         listed: &'a SidebarListing,
         capacity: usize,
         open: Option<&SessionReference>,
-        name: &dyn Fn(&Path) -> String,
+        name: &dyn Fn(&Origin, &Path) -> String,
     ) -> Vec<SidebarEntry<'a>> {
         let entries = self.entries(listed, open, name);
         let measured = entries
@@ -1972,7 +1924,7 @@ impl Sidebar {
         &'a self,
         listed: &'a SidebarListing,
         open: Option<&SessionReference>,
-        name: &dyn Fn(&Path) -> String,
+        name: &dyn Fn(&Origin, &Path) -> String,
     ) -> Vec<SidebarEntry<'a>> {
         self.body(listed, open)
             .into_iter()
@@ -2005,15 +1957,16 @@ impl Sidebar {
                     icon: self
                         .show_icons
                         .then(|| match &scope {
-                            SidebarListingScope::Workspace(workspace) => Some(
+                            SidebarListingScope::Workspace { workspace, .. } => Some(
                                 workspace
                                     .icon
                                     .as_deref()
                                     .and_then(shaman_icons::glyph)
                                     .unwrap_or(shaman_icons::FOLDER),
                             ),
-                            SidebarListingScope::Everywhere
-                            | SidebarListingScope::AllWorkspaces => None,
+                            SidebarListingScope::AllWorkspaces | SidebarListingScope::Origin(_) => {
+                                None
+                            }
                         })
                         .flatten(),
                     scope,
@@ -2087,10 +2040,9 @@ impl Sidebar {
             return self.results(listed, settlement);
         }
         let mut body = active_session_entries(listed.active(settlement), self.row_density);
-        // A Remote that has stopped answering stands at the foot of the active
-        // list whichever scope is chosen: Everywhere has one such row per
-        // Remote it ranges over, and a narrower scope has the Outlook's own. So
-        // does one that answers and does not let its Sessions be read.
+        // Each Remote in scope that has stopped answering stands at the foot of
+        // the active list, and so does one that answers and does not let its
+        // Sessions be read.
         let in_place_of_sessions = |outlook| {
             if listed.is_recovering(outlook) {
                 Some(BodyEntry::Unreachable(outlook))
@@ -2098,12 +2050,7 @@ impl Sidebar {
                 (!listed.access_on(outlook).reads()).then_some(BodyEntry::Withheld(outlook))
             }
         };
-        if *listed.scope() == SidebarListingScope::Everywhere {
-            let origins = listed.everywhere_origins().iter();
-            body.extend(origins.filter_map(in_place_of_sessions));
-        } else {
-            body.extend(in_place_of_sessions(listed.listing().outlook()));
-        }
+        body.extend(listed.origins_in_scope().filter_map(in_place_of_sessions));
         let shelf = self.shelf.project(listed.settled(settlement), |row| {
             Some(row.reference()) == open || (self.shelf.expanded() &&
                 matches!(&self.focus, Some(SidebarFocus::Session(reference)) if reference == row.reference()))
@@ -2173,11 +2120,12 @@ impl Sidebar {
                 .and_then(shaman_icons::glyph),
             title: session.title(),
             title_pending: session.title_pending(),
-            remote: if *listed.scope() == SidebarListingScope::Everywhere {
-                session.reference().origin.remote_name()
-            } else {
-                None
-            },
+            // A live row says where it works however narrow the scope; one
+            // line of history says it only among every machine's.
+            remote: (matches!(shelf, SidebarShelf::Active { .. })
+                || *listed.scope() == SidebarListingScope::AllWorkspaces)
+                .then(|| session.reference().origin.remote_name())
+                .flatten(),
             open,
             focused: self.focus.as_ref()
                 == Some(&SidebarFocus::Session(session.reference().clone())),
@@ -2572,10 +2520,11 @@ mod tests {
         let reference = SessionReference::new(studio.clone(), session_id);
         let local_twin = SessionReference::new(Origin::Local, session_id);
         let (mut sidebar, _) = driven();
-        sidebar.ui.adopt_outlook(&mut sidebar.listed, studio);
         let request = sidebar
-            .take_listing_request()
-            .expect("turning the visible sidebar asks its new origin");
+            .listed
+            .take_remotes(&[paired("studio")])
+            .pop()
+            .expect("a remote gained is asked for its sessions");
         sidebar.ui.load(
             &mut sidebar.listed,
             &request,
@@ -2585,7 +2534,7 @@ mod tests {
 
         let local_entry = sidebar
             .ui
-            .entries(&sidebar.listed, Some(&local_twin), &workspace_name);
+            .entries(&sidebar.listed, Some(&local_twin), &named);
         let local_row = local_entry
             .iter()
             .find_map(|entry| match entry {
@@ -2599,7 +2548,7 @@ mod tests {
         );
         let remote_entry = sidebar
             .ui
-            .entries(&sidebar.listed, Some(&reference), &workspace_name);
+            .entries(&sidebar.listed, Some(&reference), &named);
         let remote_row = remote_entry
             .iter()
             .find_map(|entry| match entry {
@@ -2607,7 +2556,7 @@ mod tests {
                 _ => None,
             })
             .expect("the listing holds its session row");
-        assert!(remote_row.open && remote_row.remote.is_none());
+        assert!(remote_row.open && remote_row.remote == Some("studio"));
 
         sidebar.record_geometry(
             0..32,
@@ -3196,21 +3145,6 @@ mod tests {
     }
 
     #[test]
-    fn changing_the_outlook_while_hidden_resets_only_the_depth() {
-        let mut sidebar = browsing(set_aside_shelf(12));
-        sidebar.ui.focus_previous(&sidebar.listed);
-        let _ = sidebar.ui.activate(&mut sidebar.listed, None);
-        assert_eq!(drawn(&sidebar).len(), 13);
-        sidebar.ui.toggle(&mut sidebar.listed, None);
-        sidebar
-            .ui
-            .adopt_outlook(&mut sidebar.listed, Origin::Remote("studio".into()));
-        let page = sidebar.ui.shelf.project((0..12).collect(), |_| false);
-        assert_eq!(page.rows.len(), 10);
-        assert_eq!(page.more, Some(2));
-    }
-
-    #[test]
     fn a_sidebar_asked_for_afresh_keeps_the_shelf_depth() {
         let mut sidebar = browsing(set_aside_shelf(12));
         // Up off the selector wraps to the affordance at the shelf's foot.
@@ -3722,8 +3656,8 @@ mod tests {
         let entries = drawn(&sidebar);
         assert_eq!(
             entries.len(),
-            11,
-            "Everywhere, all workspaces, the one the client runs in, and each of the eight"
+            10,
+            "All workspaces, the one the client runs in, and each of the eight"
         );
         assert_eq!(drawn_within(&sidebar, 4), entries[..4]);
 
@@ -3907,89 +3841,36 @@ mod tests {
     /// reconciling live updates is answered through: a listing already
     /// answered cannot be answered twice.
     fn caught_up(sidebar: &mut Held) -> SessionListRequest {
-        sidebar
-            .listed
-            .catch_up_origin(Origin::Local, sidebar.ui.is_revealed());
+        sidebar.listed.catch_up_origin(Origin::Local);
         sidebar
             .take_listing_request()
             .expect("a revealed sidebar catching up asks again")
+    }
+
+    fn named(_: &Origin, path: &std::path::Path) -> String {
+        workspace_name(path)
+    }
+
+    /// A Remote that answers, as the reader's own Server lists it.
+    fn paired(name: &str) -> crate::protocol::Remote {
+        crate::protocol::Remote {
+            edit_revision: Default::default(),
+            name: name.to_owned(),
+            fingerprint: format!("{name}-fingerprint"),
+            ways: Vec::new(),
+            status: crate::protocol::RemoteStatus::Available,
+            icon: None,
+            capabilities: None,
+            posture_ceiling: None,
+            identity: None,
+            network_sharing: Default::default(),
+        }
     }
 
     /// A Sidebar the reader opened themselves, with the listing it asked for
     /// on opening still to be answered. It is the reader's own opening that
     /// gives the Sidebar the keys, and so the row focus every question about
     /// the arrows is asked of.
-    #[test]
-    fn turning_toward_an_origin_keeps_the_rows_it_holds_until_the_answer_lands() {
-        let studio = Origin::Remote("studio".to_owned());
-        let (mut sidebar, request) = driven();
-        sidebar.ui.load(
-            &mut sidebar.listed,
-            &request,
-            vec![summary("Local work", 1, 1)],
-            None,
-        );
-
-        sidebar
-            .ui
-            .adopt_outlook(&mut sidebar.listed, studio.clone());
-        assert!(
-            sidebar.listed.is_loading(),
-            "an origin the reader has never visited says it is loading"
-        );
-        let request = sidebar
-            .take_listing_request()
-            .expect("turning the visible sidebar asks its new origin");
-        sidebar.ui.load(
-            &mut sidebar.listed,
-            &request,
-            vec![summary("Remote work", 2, 2)],
-            None,
-        );
-        assert_eq!(drawn(&sidebar), vec![BLANK, "Remote work", BLANK]);
-
-        sidebar.ui.adopt_outlook(&mut sidebar.listed, Origin::Local);
-        let request = sidebar
-            .take_listing_request()
-            .expect("turning back asks the origin again");
-        assert_eq!(
-            drawn(&sidebar),
-            vec![BLANK, "Local work", BLANK],
-            "the rows held for the origin stand while it is asked again"
-        );
-        assert!(!sidebar.listed.is_loading());
-        sidebar.ui.load(
-            &mut sidebar.listed,
-            &request,
-            vec![summary("Local work", 1, 1), summary("Newer", 3, 3)],
-            None,
-        );
-        assert_eq!(
-            drawn(&sidebar),
-            vec![BLANK, "Newer", BLANK, "Local work", BLANK]
-        );
-
-        sidebar.ui.adopt_outlook(&mut sidebar.listed, studio);
-        sidebar
-            .ui
-            .refresh_after_outlook_workspace(&mut sidebar.listed);
-        let request = sidebar
-            .take_listing_request()
-            .expect("the resolved workspace asks again");
-        assert_eq!(
-            drawn(&sidebar),
-            vec![BLANK, "Remote work", BLANK],
-            "the workspace resolving does not blank the column either"
-        );
-        sidebar.ui.load(
-            &mut sidebar.listed,
-            &request,
-            vec![summary("Remote work", 2, 2)],
-            None,
-        );
-        assert_eq!(drawn(&sidebar), vec![BLANK, "Remote work", BLANK]);
-    }
-
     fn driven() -> (Held, SessionListRequest) {
         let mut sidebar = Held::new(root());
         let settings = settling_nothing();
@@ -4006,7 +3887,7 @@ mod tests {
     /// The Sidebar's whole body, top to bottom, as the Titles it draws — and,
     /// for the rows standing for no Session, what they say instead.
     fn drawn(sidebar: &Held) -> Vec<String> {
-        entry_titles(sidebar.ui.entries(&sidebar.listed, None, &workspace_name))
+        entry_titles(sidebar.ui.entries(&sidebar.listed, None, &named))
     }
 
     /// The Sidebar's body as a column `capacity` lines tall shows it.
@@ -4014,7 +3895,7 @@ mod tests {
         entry_titles(
             sidebar
                 .ui
-                .visible_entries(&sidebar.listed, capacity, None, &workspace_name),
+                .visible_entries(&sidebar.listed, capacity, None, &named),
         )
     }
 
@@ -4042,12 +3923,11 @@ mod tests {
 
     /// The same, beside a main view with `open` open.
     fn drawn_opening_on(sidebar: &Held, capacity: usize, open: &SessionReference) -> Vec<String> {
-        entry_titles(sidebar.ui.visible_entries(
-            &sidebar.listed,
-            capacity,
-            Some(open),
-            &workspace_name,
-        ))
+        entry_titles(
+            sidebar
+                .ui
+                .visible_entries(&sidebar.listed, capacity, Some(open), &named),
+        )
     }
 
     fn entry_titles(entries: Vec<SidebarEntry<'_>>) -> Vec<String> {
@@ -4073,7 +3953,7 @@ mod tests {
     fn focused(sidebar: &Held) -> Option<&str> {
         sidebar
             .ui
-            .entries(&sidebar.listed, None, &workspace_name)
+            .entries(&sidebar.listed, None, &named)
             .into_iter()
             .find_map(|entry| match entry {
                 SidebarEntry::Row(row) if row.focused => Some(row.title),

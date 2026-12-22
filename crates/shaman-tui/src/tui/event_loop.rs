@@ -1100,7 +1100,6 @@ impl RunLoop {
         match self.application.take_session_listing_transition() {
             listing @ (ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }
-            | ApplicationTransition::ListEverywhereRemotes(_)
             | ApplicationTransition::Continue) => self.asks_for(listing, asks),
             other => unreachable!(
                 "a sidebar pending after an outlook turn only lists sessions: {other:?}"
@@ -2113,7 +2112,6 @@ impl RunLoop {
             | ApplicationTransition::ResolveWorkspace { .. }
             | ApplicationTransition::ListSessions(_)
             | ApplicationTransition::ReconcileCatalogOrigins { .. }
-            | ApplicationTransition::ListEverywhereRemotes(_)
             // The Remotes listed anew may have taken away, or renamed, the
             // one the Outlook was turned toward.
             | ApplicationTransition::TurnOutlook { .. }
@@ -2294,13 +2292,7 @@ impl RunLoop {
         result: PairingResult,
         asks: &mut Vec<TuiAsk>,
     ) -> Result<()> {
-        self.needs_redraw |= match &result {
-            PairingResult::EverywhereRemotesListed { request, .. }
-            | PairingResult::EverywhereRemoteListingFailed { request, .. } => {
-                self.application.accepts_everywhere_remotes(*request)
-            }
-            _ => true,
-        };
+        self.needs_redraw = true;
         let event = match result {
             PairingResult::Prepared {
                 request,
@@ -2330,12 +2322,6 @@ impl RunLoop {
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
             PairingResult::RemoteListingFailed(error) => {
                 ApplicationEvent::RemoteListingFailed(error)
-            }
-            PairingResult::EverywhereRemotesListed { request, remotes } => {
-                ApplicationEvent::EverywhereRemotesListed { request, remotes }
-            }
-            PairingResult::EverywhereRemoteListingFailed { request, error } => {
-                ApplicationEvent::EverywhereRemoteListingFailed { request, error }
             }
             PairingResult::InvitePreviewed {
                 request,
@@ -3022,33 +3008,17 @@ mod tests {
         assert!(application.first_frame_ready());
     }
 
-    /// A Session picker ranging Everywhere, though no Sidebar does, takes
-    /// the reachability of each Remote it ranges over: a Remote stopping
+    /// The reachability of each Remote the listings range over is taken
+    /// whichever Server the reader is working on: a Remote stopping
     /// answering, and answering again, is what keeps its rows from being
     /// carried as current.
     #[test]
-    fn a_picker_alone_everywhere_takes_a_remotes_reachability() {
-        use crate::tui::{ApplicationTransition, CommandId, SemanticCommandId};
+    fn every_paired_remotes_reachability_is_taken() {
         let studio = Origin::Remote("studio".to_owned());
         let mut application = Application::default();
         application
-            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-                SemanticCommandId::SessionList,
-            )))
-            .expect("open the session picker");
-        let mut discovery = None;
-        for _ in 0..2 {
-            if let ApplicationTransition::ListEverywhereRemotes(request) = application
-                .handle_event(ApplicationEvent::Command(CommandId::ToggleSessionScope))
-                .expect("widen the session picker")
-            {
-                discovery = Some(request);
-            }
-        }
-        application
-            .handle_event(ApplicationEvent::EverywhereRemotesListed {
-                request: discovery.expect("Everywhere discovers its remotes"),
-                remotes: vec![crate::protocol::Remote {
+            .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
+                crate::protocol::Remote {
                     edit_revision: Default::default(),
                     name: "studio".to_owned(),
                     fingerprint: "studio-fingerprint".to_owned(),
@@ -3059,9 +3029,9 @@ mod tests {
                     posture_ceiling: None,
                     identity: None,
                     network_sharing: Default::default(),
-                }],
-            })
-            .expect("discover the remote");
+                },
+            ])))
+            .expect("the remote is paired");
 
         for event in [
             ManagedEvent::Recovering(crate::managed_client::RecoveryStatus {

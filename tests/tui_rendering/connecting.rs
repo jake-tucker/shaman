@@ -427,7 +427,7 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
             outlook: Origin::Local,
-            catalog_origins: HashSet::new(),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
 
@@ -507,7 +507,7 @@ fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
             outlook: Origin::Local,
-            catalog_origins: HashSet::new(),
+            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
     );
     application
@@ -526,21 +526,11 @@ fn equal_session_ids_in_different_outlooks_keep_separate_drafts() {
 fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
     let mut application = super::support::access_application();
     turn_to_studio(&mut application);
-    let ApplicationTransition::ListSessions(initial) = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            SemanticCommandId::SidebarToggle,
-        )))
-        .unwrap()
-    else {
-        panic!("revealing the remote sidebar asks for its sessions");
-    };
-    assert_eq!(initial.outlook(), &Origin::Remote("studio".to_owned()));
-    application
-        .handle_event(ApplicationEvent::SessionsListed {
-            request: initial,
-            sessions: Vec::new(),
-        })
-        .unwrap();
+    super::support::reveal_sidebar_listing(
+        &mut application,
+        &Origin::Remote("studio".to_owned()),
+        Vec::new(),
+    );
 
     let ApplicationTransition::ListSessions(refresh) = application
         .handle_event(ApplicationEvent::OriginCatalog {
@@ -551,7 +541,7 @@ fn a_remote_catalog_change_refreshes_the_remote_sidebar() {
         })
         .unwrap()
     else {
-        panic!("a remote catalog change refreshes its visible sidebar");
+        panic!("a remote catalog change refreshes the visible sidebar");
     };
     assert_eq!(refresh.outlook(), &Origin::Remote("studio".to_owned()));
 }
@@ -628,36 +618,7 @@ fn a_fresh_landing_lets_go_of_a_remote_workspace_still_resolving() {
 #[test]
 fn a_remote_session_row_carries_its_origin_into_its_attach() {
     let mut application = super::support::access_application();
-    type_terminal_text(&mut application, "/connect");
-    press(&mut application, KeyCode::Enter);
-    application
-        .handle_event(ApplicationEvent::RemotesListed(vec![Remote {
-            edit_revision: Default::default(),
-            name: "studio".to_owned(),
-            fingerprint: "studio-fingerprint".to_owned(),
-            ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
-            status: RemoteStatus::Available,
-            icon: None,
-            capabilities: None,
-            posture_ceiling: None,
-            identity: None,
-            network_sharing: Default::default(),
-        }]))
-        .unwrap();
-    application
-        .handle_event(ApplicationEvent::RemoteProbed {
-            name: "studio".to_owned(),
-            result: Ok(RemoteHealth {
-                protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
-                status: RemoteStatus::Available,
-                unreachable: None,
-                wrong_pin: false,
-                host: None,
-            }),
-        })
-        .unwrap();
-    press(&mut application, KeyCode::Down);
-    press(&mut application, KeyCode::Enter);
+    turn_to_studio(&mut application);
 
     let ApplicationTransition::ListSessions(request) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -792,6 +753,7 @@ fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition 
 
 fn application_looking_at_studio() -> Application {
     let mut application = super::support::access_application();
+    hear_remotes(&mut application, vec![studio_remote()]);
     type_terminal_text(&mut application, "/connect");
     press(&mut application, KeyCode::Enter);
     application
@@ -847,6 +809,7 @@ pub(super) fn turn_to_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
     }
+    hear_remotes(application, vec![studio_remote()]);
     open_connect(application);
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
@@ -2489,7 +2452,10 @@ fn an_open_connect_overlay_refreshes_when_remotes_change() {
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::TurnOutlook {
             outlook: Origin::Remote("desk".to_owned()),
-            catalog_origins: HashSet::from([Origin::Remote("desk".to_owned())]),
+            catalog_origins: HashSet::from([
+                Origin::Remote("desk".to_owned()),
+                Origin::Remote("laptop".to_owned()),
+            ]),
         }
     );
 
@@ -2644,7 +2610,10 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
             press(&mut application, KeyCode::Enter),
             ApplicationTransition::TurnOutlook {
                 outlook: Origin::Remote("studio".to_owned()),
-                catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
+                catalog_origins: HashSet::from([
+                    Origin::Remote("studio".to_owned()),
+                    Origin::Remote("laptop".to_owned())
+                ]),
             }
         );
 
@@ -2653,7 +2622,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
             transition,
             ApplicationTransition::TurnOutlook {
                 outlook: Origin::Local,
-                catalog_origins: HashSet::new(),
+                catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
             },
             "Outlook on removed studio returns to Local Landing"
         );

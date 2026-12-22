@@ -388,7 +388,7 @@ mod tests {
             assert_eq!(open(&opened.panes), (true, true), "both panes show");
             assert_eq!(opened.panes.sidebar.width(), SIDEBAR.opens_at);
             assert_eq!(opened.panes.aside.width(), ASIDE.opens_at);
-            assert_eq!(opened.scope, SidebarScope::AllWorkspaces);
+            assert_eq!(opened.scope, SidebarScope::Everywhere);
             assert_eq!(opened.pinned, None, "it paints in the OS's form");
             assert_eq!(
                 opened,
@@ -427,9 +427,9 @@ mod tests {
     #[test]
     fn each_setting_of_scope_is_the_scope_the_sidebar_opens_on() {
         for scope in [
-            SidebarScope::AllWorkspaces,
-            SidebarScope::CurrentWorkspace,
             SidebarScope::Everywhere,
+            SidebarScope::ThisMachine,
+            SidebarScope::CurrentWorkspace,
         ] {
             let opened = under(|settings| settings.sidebar.initial_scope = scope);
             assert_eq!(opened.scope, scope);

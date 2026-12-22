@@ -536,7 +536,7 @@ fn real_schema_lists_all_nine_groups_and_all_desktop_fixed_client_and_server_set
         );
     }
 
-    // Config Document spelling -> words (e.g. `all_workspaces` -> "All workspaces").
+    // Config Document spelling -> words (e.g. `current_workspace` -> "Current workspace"), and plain words where the schema has them.
     press(&mut rt, &nav_key(SettingGroup::General));
     let control_text = text_of(&rt, &row_control_key("sidebar.initialScope"));
     assert!(
@@ -548,8 +548,38 @@ fn real_schema_lists_all_nine_groups_and_all_desktop_fixed_client_and_server_set
         "expected 'Current workspace' in {control_text:?}"
     );
     assert!(
-        control_text.contains("Everywhere"),
-        "expected 'Everywhere' in {control_text:?}"
+        !control_text.contains("This machine"),
+        "one machine is nothing to choose with no remote paired: {control_text:?}"
+    );
+
+    let row = group_rows(rt.state.settings.schema, SettingGroup::General)
+        .iter()
+        .position(|descriptor| descriptor.key == "sidebar.initialScope")
+        .expect("the sidebar scope is a general setting");
+    rt.update(move |window, tx| window.step_setting_value(row, 1, tx));
+    settled(&mut rt);
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        a11y_node(&tree, &row_key("sidebar.initialScope")).expect("the row")["value"],
+        "Current workspace, 2 of 2",
+        "a step passes over what is not offered"
+    );
+
+    rt.update(|window, _| {
+        fixtures::remotes(
+            window,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+    });
+    settled(&mut rt);
+    let control_text = text_of(&rt, &row_control_key("sidebar.initialScope"));
+    assert!(
+        control_text.contains("This machine"),
+        "expected 'This machine' in {control_text:?}"
     );
 }
 
@@ -1318,6 +1348,9 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
         std::path::PathBuf::from("settings.toml"),
     );
     land(&mut rt, server(ManagedEvent::SettingsSnapshot(snapshot)));
+    // Every choice is on offer once a Remote is paired.
+    let studio = fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available);
+    land(&mut rt, server(ManagedEvent::Remotes(vec![studio])));
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
     let _ = asked(&mut replies);

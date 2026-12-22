@@ -15,7 +15,6 @@ use crate::{
     events::ManagedEvent,
     remotes::RemoteLeftReason,
     session::AttachFailure,
-    sidebar::SidebarListingScope,
     submission::{ClaimState, RemoteRetryAsk},
 };
 
@@ -391,23 +390,15 @@ impl ClientModel {
     }
 
     /// The Remotes whose catalog streams this Client follows as things stand:
-    /// under Everywhere, every Remote taking part, and otherwise the
-    /// Outlook's own where it is a Remote. A Client may follow more for a
-    /// surface of its own, which only makes this ask too little of them.
+    /// every Remote its listing ranges over, and the Outlook's own. A Client
+    /// may follow more for a surface of its own, which only makes this ask too
+    /// little of them.
     fn remotes_followed_now(&self) -> HashSet<Origin> {
-        if *self.sidebar.scope() == SidebarListingScope::Everywhere {
-            return self
-                .sidebar
-                .everywhere_origins()
-                .iter()
-                .filter(|origin| matches!(origin, Origin::Remote(_)))
-                .cloned()
-                .collect();
+        let mut followed = self.sidebar.catalog_origins();
+        if matches!(self.outlook, Origin::Remote(_)) {
+            followed.insert(self.outlook.clone());
         }
-        match &self.outlook {
-            Origin::Local => HashSet::new(),
-            remote @ Origin::Remote(_) => HashSet::from([remote.clone()]),
-        }
+        followed
     }
 
     /// Notes each Remote whose catalog stream this Client has stopped
@@ -416,8 +407,8 @@ impl ClientModel {
     /// its Sessions judges what this Client holds waiting there as after a
     /// loss. That may give back to its writer a Prompt another Client
     /// cancelled meanwhile, as well as to whoever cancelled it, but never
-    /// sends one again. A Remote followed throughout, as Everywhere follows
-    /// every one, is marked by its own stream instead.
+    /// sends one again. A Remote followed throughout, as every one
+    /// listed is, is marked by its own stream instead.
     pub(crate) fn note_remotes_no_longer_followed(&mut self) {
         let followed = self.remotes_followed_now();
         for remote in self.remotes_followed.difference(&followed) {

@@ -940,60 +940,37 @@ fn the_banners_try_again_invokes_the_command_the_sidebar_row_invokes() {
 }
 
 #[test]
-fn an_unreachable_remote_is_marked_and_dimmed_outside_everywhere() {
+fn an_unreachable_remote_is_marked_and_dimmed_in_the_sidebar() {
     let mut application = application_looking_at_studio();
-    let ApplicationTransition::ListSessions(request) = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            SemanticCommandId::SidebarToggle,
-        )))
-        .expect("reveal the sidebar")
-    else {
-        panic!("revealing the sidebar asks its origin for sessions");
-    };
-    assert_eq!(
-        request.scope(),
-        &shaman::tui::SessionListScope::AllWorkspaces,
-        "the sidebar opens on a scope narrower than Everywhere"
+    crate::tui_rendering::support::reveal_sidebar_listing(
+        &mut application,
+        &studio(),
+        vec![listed("Studio work")],
     );
-    application
-        .handle_event(ApplicationEvent::SessionsListed {
-            request,
-            sessions: vec![listed("Studio work")],
-        })
-        .expect("hydrate the sidebar");
 
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     let buffer = crate::tui_rendering::support::rendered_application_buffer(&application, 120, 20);
     let rows = crate::tui_rendering::support::buffer_rows(&buffer);
     assert!(
         rows.iter().any(|row| row.contains("studio [unreachable]")),
-        "the unreachable row stands in every scope, not only Everywhere: {rows:?}"
+        "the unreachable row stands: {rows:?}"
     );
     let work = crate::tui_rendering::support::text_position(&buffer, "Studio work");
     assert_eq!(
         buffer.cell(work).expect("draw the Studio row").fg,
         PANDA.muted,
-        "the remote's cached rows are dimmed in every scope"
+        "the remote's cached rows are dimmed"
     );
 }
 
 #[test]
 fn the_sidebar_still_walks_and_reads_while_its_remote_is_unreachable() {
     let mut application = application_looking_at_studio();
-    let ApplicationTransition::ListSessions(request) = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            SemanticCommandId::SidebarToggle,
-        )))
-        .expect("reveal the sidebar")
-    else {
-        panic!("revealing the sidebar asks its origin for sessions");
-    };
-    application
-        .handle_event(ApplicationEvent::SessionsListed {
-            request,
-            sessions: vec![listed("Studio work")],
-        })
-        .expect("hydrate the sidebar");
+    crate::tui_rendering::support::reveal_sidebar_listing(
+        &mut application,
+        &studio(),
+        vec![listed("Studio work")],
+    );
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     grace_elapses(&mut application, studio());
 
@@ -1601,22 +1578,9 @@ fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_re
 #[test]
 fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_it_answers() {
     let mut application = application_looking_at_studio();
-    let ApplicationTransition::ListSessions(request) = application
-        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
-            SemanticCommandId::SidebarToggle,
-        )))
-        .expect("reveal the sidebar")
-    else {
-        panic!("revealing the sidebar asks its origin for sessions");
-    };
     let row = listed("Studio work");
     let target = shaman::protocol::SessionReference::new(studio(), row.id());
-    application
-        .handle_event(ApplicationEvent::SessionsListed {
-            request,
-            sessions: vec![row],
-        })
-        .expect("hydrate the sidebar");
+    crate::tui_rendering::support::reveal_sidebar_listing(&mut application, &studio(), vec![row]);
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
 
     // Open the unheld Session from the Sidebar while studio is Unreachable.

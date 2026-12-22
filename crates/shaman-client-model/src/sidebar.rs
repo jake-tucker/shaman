@@ -16,10 +16,11 @@ use shaman_protocol::{
 use crate::{
     events::ManagedEvent,
     listing::{
-        EverywhereListRequest, ListedSession, ListingChange, SessionListRequest, SessionListScope,
-        SessionListSurface, SessionListing, everywhere_origins, rooted_at,
+        ListedOrigins, ListedSession, ListingChange, SessionListRequest, SessionListScope,
+        SessionListSurface, SessionListing, rooted_at,
     },
     remote_access::{AccessMoved, KnownAccess, RemoteAccess},
+    remotes::machine_label,
 };
 
 pub mod shelves;
@@ -27,90 +28,118 @@ pub mod shelves;
 mod tests;
 pub mod words;
 
-/// What the selector calls every Workspace on the current Outlook, as distinct
-/// from Everywhere's wider set of Origin servers.
+/// What the selector calls the widest scope, whether or not a Remote is
+/// paired.
 const ALL_WORKSPACES: &str = "All workspaces";
-const EVERYWHERE: &str = "Everywhere";
 
-/// The population the Sidebar draws: every reachable Origin, every Workspace
-/// on the Outlook, or one Workspace on it.
+/// What a listing of Sessions is narrowed to: every Workspace of every
+/// reachable Server, one Server, or one Workspace of one.
 ///
 /// This is the reader's own view of their work rather than a question for the
 /// server, which is why it is not the [`SessionListScope`] a listing asks with:
-/// the Sidebar asks for the whole body of work however narrow the scope,
-/// because the selector's entries are read off that listing and would otherwise
-/// vanish the moment the reader narrowed to one of them. The two must not be
-/// the same type, or a later hand would be free to send this one — and the
-/// selector would empty itself the first time it was used. The initial-scope
-/// Setting seeds it and the selector moves it; nothing writes it back.
+/// the Sidebar asks every Server for its whole body of work however narrow the
+/// scope, because the selector's entries are read off that listing and would
+/// otherwise vanish the moment the reader narrowed to one of them. The two must
+/// not be the same type, or a later hand would be free to send this one — and
+/// the selector would empty itself the first time it was used. The
+/// initial-scope Setting seeds it and the selector moves it; nothing writes it
+/// back, and nothing the reader opens or chooses elsewhere moves it.
 #[derive(Clone, Debug, Eq)]
 pub enum SidebarListingScope {
-    Everywhere,
     AllWorkspaces,
-    Workspace(Workspace),
+    Origin(Origin),
+    /// A Workspace on the Server it lives on, since a Workspace's id is unique
+    /// only within one.
+    Workspace {
+        origin: Origin,
+        workspace: Workspace,
+    },
 }
 
 impl PartialEq for SidebarListingScope {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Workspace(left), Self::Workspace(right)) => left.id == right.id,
-            (Self::Everywhere, Self::Everywhere) | (Self::AllWorkspaces, Self::AllWorkspaces) => {
-                true
-            }
+            (Self::AllWorkspaces, Self::AllWorkspaces) => true,
+            (Self::Origin(left), Self::Origin(right)) => left == right,
+            (
+                Self::Workspace { origin, workspace },
+                Self::Workspace {
+                    origin: other_origin,
+                    workspace: other,
+                },
+            ) => origin == other_origin && workspace.id == other.id,
             _ => false,
         }
     }
 }
 
 impl SidebarListingScope {
-    /// What the selector calls this scope: the Workspace by the name a row
-    /// gives it, or the words for all of them.
-    pub fn label(&self, name: &dyn Fn(&Path) -> String) -> String {
+    /// The one Server this scope is narrowed to, where it is.
+    pub fn origin(&self) -> Option<&Origin> {
         match self {
-            Self::Everywhere => EVERYWHERE.to_owned(),
+            Self::AllWorkspaces => None,
+            Self::Origin(origin) | Self::Workspace { origin, .. } => Some(origin),
+        }
+    }
+
+    /// What the selector calls this scope: a Server by its name, and a
+    /// Workspace by the name a row gives it, after its Remote's where it is on
+    /// one.
+    pub fn label(&self, name: &dyn Fn(&Origin, &Path) -> String) -> String {
+        match self {
             Self::AllWorkspaces => ALL_WORKSPACES.to_owned(),
-            Self::Workspace(workspace) => {
-                let name = name(&workspace.path);
-                if workspace.main_unknown() {
-                    format!("{name} (main checkout unknown)")
-                } else {
-                    name
+            Self::Origin(origin) => machine_label(origin).to_owned(),
+            Self::Workspace { origin, workspace } => {
+                let mut label = name(origin, &workspace.path);
+                if let Some(remote) = origin.remote_name() {
+                    label = format!("{remote} › {label}");
                 }
+                if workspace.main_unknown() {
+                    label.push_str(" (main checkout unknown)");
+                }
+                label
             }
         }
     }
 
-    /// Whether this Session's work is rooted at the Workspace this scope names.
-    /// At it rather than under it: a Workspace is where work is rooted, so a
-    /// Session in a directory beneath one belongs to its own Workspace and not
-    /// to the one above.
+    /// Whether this Session is on the Server this scope names, and its work
+    /// rooted at the Workspace it names. At it rather than under it: a
+    /// Workspace is where work is rooted, so a Session in a directory beneath
+    /// one belongs to its own Workspace and not to the one above.
     ///
-    /// A Session whose Workspace Shaman could not read stands wherever the
-    /// listing stands, narrowed or not. This is the reading the server gives a
+    /// A Session whose Workspace Shaman could not read stands however narrow
+    /// the listing of its Server. This is the reading the server gives a
     /// listing it narrows, and the two must agree: a Session nobody can place
     /// is one narrowing must not be the thing that hides.
-    pub fn holds(&self, session: &SessionListItem) -> bool {
-        match self {
-            Self::Everywhere | Self::AllWorkspaces => true,
-            Self::Workspace(workspace) => rooted_at(session, workspace),
+    pub fn holds(&self, session: &ListedSession) -> bool {
+        self.origin()
+            .is_none_or(|origin| *origin == session.reference().origin)
+            && match self {
+                Self::AllWorkspaces | Self::Origin(_) => true,
+                Self::Workspace { workspace, .. } => rooted_at(session, workspace),
+            }
+    }
+
+    pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
+        if let Self::Origin(origin) | Self::Workspace { origin, .. } = self {
+            renames.apply_origin(origin);
         }
     }
 }
 
 /// The listing the Sidebar draws, and what it asks for to keep it true.
 ///
-/// Whether the Sidebar is shown is the Client's to say, and is said to each
-/// act that asks: a Sidebar the reader closed asks for nothing, because
-/// revealing it asks anyway.
+/// It ranges over every Server the Client can reach, whatever the scope and
+/// whether or not the Sidebar is shown, so it is as true as its Servers the
+/// moment it is shown.
 #[derive(Clone, Debug)]
 pub struct SidebarListing {
     /// The Session population the Sidebar draws, seeded once from the
     /// initial-scope Setting and moved by the selector afterwards.
     scope: SidebarListingScope,
     listing: SessionListing,
-    /// The Origins participating in Everywhere, local first and followed by
-    /// each paired non-terminal Remote in the order the local Server named it.
-    everywhere_origins: Vec<Origin>,
+    /// The Servers taking part.
+    origins: ListedOrigins,
     /// Participating Remotes whose catalog streams are waiting for a fresh
     /// snapshot. Their last rows remain visible but stale in the meantime.
     recovering_origins: HashSet<Origin>,
@@ -132,22 +161,14 @@ pub struct SidebarListing {
     /// did — the initial-visibility Setting reveals it too — so the request
     /// waits here for the next caller able to carry it.
     awaiting_dispatch: Vec<SessionListRequest>,
-    /// Sequence used to supersede paired-Remote discovery when Everywhere is
-    /// chosen again before an older answer lands.
-    everywhere_remote_sequence: u64,
-    /// Whether the current discovery request still needs handing to the run
-    /// loop. Its identity remains in `pending_everywhere_remotes` afterwards
-    /// so only that request's answer can alter the merged listing.
-    everywhere_remote_dispatch_pending: bool,
-    pending_everywhere_remotes: Option<u64>,
 }
 
 /// How a listing the Sidebar was waiting on landed, where it is one the
 /// Sidebar draws.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ListingLanded {
-    /// The reader asked for it by opening the Sidebar or turning it toward
-    /// another Origin: it is them looking again.
+    /// The reader asked for it by opening the Sidebar: it is them looking
+    /// again.
     AskedAfresh,
     /// The Sidebar asked for it on its own, to catch up with a catalog that
     /// moved: the reader stays where they are.
@@ -165,20 +186,23 @@ impl SidebarListing {
                 current_workspace,
                 SessionListScope::AllWorkspaces,
             ),
-            everywhere_origins: Vec::new(),
+            origins: ListedOrigins::default(),
             recovering_origins: HashSet::new(),
             unrefreshed_origins: HashSet::new(),
             access: KnownAccess::default(),
             asked_afresh: false,
             awaiting_dispatch: Vec::new(),
-            everywhere_remote_sequence: 0,
-            everywhere_remote_dispatch_pending: false,
-            pending_everywhere_remotes: None,
         }
     }
 
-    /// The population the Sidebar draws.
+    /// What the Sidebar is narrowed to. This machine alone is every Workspace
+    /// there is until a Remote is paired, and reads as such until then.
     pub fn scope(&self) -> &SidebarListingScope {
+        if self.scope == SidebarListingScope::Origin(Origin::Local)
+            && self.origins.remotes().is_empty()
+        {
+            return &SidebarListingScope::AllWorkspaces;
+        }
         &self.scope
     }
 
@@ -201,9 +225,17 @@ impl SidebarListing {
         self.listing.clear_working(origin);
     }
 
-    /// The Origins participating in Everywhere.
-    pub fn everywhere_origins(&self) -> &[Origin] {
-        &self.everywhere_origins
+    /// The Servers taking part, this machine's own first.
+    pub fn origins(&self) -> &[Origin] {
+        self.origins.as_slice()
+    }
+
+    /// The Servers taking part that the scope draws from.
+    pub fn origins_in_scope(&self) -> impl Iterator<Item = &Origin> {
+        let only = self.scope().origin();
+        self.origins()
+            .iter()
+            .filter(move |origin| only.is_none_or(|only| only == *origin))
     }
 
     /// Whether this Origin's catalog stream is waiting on a fresh snapshot,
@@ -212,27 +244,23 @@ impl SidebarListing {
         self.recovering_origins.contains(origin)
     }
 
-    /// Whether the Sidebar is answering for one Workspace rather than for the
-    /// reader's whole body of work.
-    pub fn is_narrowed(&self) -> bool {
-        matches!(self.scope, SidebarListingScope::Workspace(_))
-    }
-
     /// Seeds the population from the initial-scope Setting, which has its say
     /// once and is then the reader's to overrule.
     pub fn seed_scope(&mut self, initial: InitialSidebarScope) {
         self.scope = match initial {
-            InitialSidebarScope::Everywhere => SidebarListingScope::Everywhere,
-            InitialSidebarScope::AllWorkspaces => SidebarListingScope::AllWorkspaces,
-            InitialSidebarScope::CurrentWorkspace => {
-                SidebarListingScope::Workspace(self.listing.current_workspace().to_owned())
-            }
+            InitialSidebarScope::Everywhere => SidebarListingScope::AllWorkspaces,
+            InitialSidebarScope::ThisMachine => SidebarListingScope::Origin(Origin::Local),
+            InitialSidebarScope::CurrentWorkspace => self.current_workspace_scope(),
         };
     }
 
-    /// Asks the server for the Sessions in scope and leaves the request for
-    /// whoever can dispatch it; under Everywhere, for the paired Remotes
-    /// first, each of which is then listed.
+    fn current_workspace_scope(&self) -> SidebarListingScope {
+        let (origin, workspace) = self.listing.current_workspace().clone();
+        SidebarListingScope::Workspace { origin, workspace }
+    }
+
+    /// Asks every reachable Server for its Sessions and leaves the requests for
+    /// whoever can dispatch them.
     ///
     /// The scope is not part of the ask: the Sidebar always asks for the whole
     /// body of work, because the selector's entries are read off what comes
@@ -240,73 +268,38 @@ impl SidebarListing {
     /// selector along with their Sessions.
     pub fn ask_for_sessions(&mut self) {
         self.asked_afresh = true;
-        if self.scope == SidebarListingScope::Everywhere {
-            self.awaiting_dispatch.clear();
-            self.everywhere_remote_sequence = self.everywhere_remote_sequence.wrapping_add(1);
-            self.pending_everywhere_remotes = Some(self.everywhere_remote_sequence);
-            self.everywhere_remote_dispatch_pending = true;
-            return;
-        }
-        self.everywhere_remote_dispatch_pending = false;
-        self.pending_everywhere_remotes = None;
-        self.awaiting_dispatch = vec![self.listing.refresh()];
+        self.origins.rejoin();
+        self.awaiting_dispatch = self.listing.refresh_origins(self.origins.as_slice());
     }
 
-    /// The Sessions the population on show ranges over, before it is
-    /// narrowed to a Workspace or presented.
-    pub fn sessions_in_view(&self) -> Vec<&ListedSession> {
-        if self.scope == SidebarListingScope::Everywhere {
-            self.listing.sessions_across(&self.everywhere_origins)
-        } else {
-            self.listing.sessions().iter().collect()
-        }
+    /// The Sessions of every Server taking part, before the scope narrows
+    /// them.
+    pub fn sessions(&self) -> Vec<&ListedSession> {
+        self.listing.sessions_across(self.origins())
     }
 
-    /// The listed Session `reference` names, wherever the population on show
-    /// holds it.
+    /// The listed Session `reference` names, in scope or not.
     pub fn listed_session(&self, reference: &SessionReference) -> Option<&ListedSession> {
-        if self.scope == SidebarListingScope::Everywhere {
-            return self
-                .listing
-                .sessions_across(&self.everywhere_origins)
-                .into_iter()
-                .find(|session| session.reference() == reference);
-        }
-        self.listing
-            .sessions()
-            .iter()
+        self.sessions()
+            .into_iter()
             .find(|session| session.reference() == reference)
     }
 
     /// Asks for one Origin's Sessions again because its session-catalog
-    /// stream reported the body of work moving under this client.
-    ///
-    /// A Sidebar the reader has closed asks for nothing, because revealing it
-    /// asks anyway — while one the frame merely has no columns for goes on
-    /// asking, so that the columns coming back bring a Sidebar that is true. A
-    /// catch-up is not the reader looking again either, so the rows stand
-    /// until the answer arrives. Everywhere owns its interest independently
-    /// of whether the Sidebar is shown, so a hidden Sidebar keeps the merged
-    /// listing warm.
-    pub fn catch_up_origin(&mut self, outlook: Origin, shown: bool) {
-        let participates = if self.scope == SidebarListingScope::Everywhere {
-            self.everywhere_origins.contains(&outlook)
-        } else {
-            outlook == *self.listing.outlook()
-        };
-        if !self.access.on(&outlook).reads() {
-            return;
-        }
-        if !participates || (!shown && self.scope != SidebarListingScope::Everywhere) {
+    /// stream reported the body of work moving under this client. A catch-up
+    /// is not the reader looking again, so the rows stand until the answer
+    /// arrives.
+    pub fn catch_up_origin(&mut self, origin: Origin) {
+        if !self.access.on(&origin).reads() || !self.origins.contains(&origin) {
             return;
         }
         self.asked_afresh = false;
         // Another Origin's ask may still wait to be dispatched beside this
         // one.
         self.awaiting_dispatch
-            .retain(|request| request.outlook() != &outlook);
+            .retain(|request| request.outlook() != &origin);
         self.awaiting_dispatch
-            .push(self.listing.catch_up_origin(outlook));
+            .push(self.listing.catch_up_origin(origin));
     }
 
     /// Takes what an event of `outlook`'s Session catalog says of the rows
@@ -314,27 +307,18 @@ impl SidebarListing {
     /// server for that Origin's listing again, for everything the change does
     /// not say; what it does say is taken in place, so the frame is right
     /// before the answer lands. Says what it did to the rows.
-    pub fn take_catalog_event(
-        &mut self,
-        outlook: &Origin,
-        event: &ManagedEvent,
-        shown: bool,
-    ) -> ListingChange {
+    pub fn take_catalog_event(&mut self, outlook: &Origin, event: &ManagedEvent) -> ListingChange {
         if !event.moves_the_session_catalog() {
             return ListingChange::Unmoved;
         }
-        self.catch_up_origin(outlook.clone(), shown);
+        self.catch_up_origin(outlook.clone());
         self.listing.take_catalog_event(outlook, event)
     }
 
     /// Whether a listing the server answered with would move anything the
     /// Sidebar draws, per [`SessionListing::would_move`].
     pub fn would_move(&self, request: &SessionListRequest, sessions: &[SessionListItem]) -> bool {
-        if self.scope == SidebarListingScope::Everywhere {
-            self.listing.would_move_across(request, sessions)
-        } else {
-            self.listing.would_move(request, sessions)
-        }
+        self.listing.would_move(request, sessions)
     }
 
     /// The listings the Sidebar is waiting on, handed over exactly once so the
@@ -362,7 +346,7 @@ impl SidebarListing {
             self.listing.remove_origin_catalog(origin);
         }
         for origin in &moved.readable {
-            self.catch_up_origin(origin.clone(), true);
+            self.catch_up_origin(origin.clone());
         }
     }
 
@@ -381,120 +365,30 @@ impl SidebarListing {
         readable
     }
 
-    /// The paired-Remote listing Everywhere waits on, handed over exactly
-    /// once.
-    pub fn take_everywhere_remote_request(&mut self) -> Option<EverywhereListRequest> {
-        std::mem::take(&mut self.everywhere_remote_dispatch_pending).then_some(
-            EverywhereListRequest::new(
-                SessionListSurface::Sidebar,
-                self.pending_everywhere_remotes?,
-            ),
-        )
-    }
-
-    /// Whether a paired-Remote reply still belongs to the scope on show.
-    pub fn accepts_everywhere_remotes(&self, request: EverywhereListRequest) -> bool {
-        request.surface() == SessionListSurface::Sidebar
-            && self.scope == SidebarListingScope::Everywhere
-            && self.pending_everywhere_remotes == Some(request.id())
-    }
-
-    /// Begins one fresh listing per reachable Origin from the durable Remote
-    /// list returned by the local Server. Revoked and incompatible Pairings
-    /// are terminal and contribute neither requests nor stale rows.
-    pub fn load_everywhere_remotes(
-        &mut self,
-        request: EverywhereListRequest,
-        remotes: Vec<Remote>,
-    ) -> Option<Vec<SessionListRequest>> {
-        if !self.accepts_everywhere_remotes(request) {
-            return None;
-        }
-        self.pending_everywhere_remotes = None;
-        self.listing.clear_listing_error();
-        let origins = everywhere_origins(remotes);
-        self.listing.retain_origins(&origins);
-        self.recovering_origins
-            .retain(|outlook| origins.contains(outlook));
-        self.unrefreshed_origins
-            .retain(|outlook| origins.contains(outlook));
-        self.everywhere_origins = origins;
-        let requests = self.listing.refresh_origins(&self.everywhere_origins);
-        Some(self.let_go_of_unreadable(requests))
-    }
-
     /// Takes the Client's own Server's listing of its Remotes, pushed as one
-    /// is gained, renamed or removed: under Everywhere, each it lists that is
-    /// not yet taking part joins, and the listings to ask of them are
-    /// answered. Where Everywhere's initial read of the paired Remotes is
-    /// still on its way, this authoritative listing supersedes it so no
-    /// pushed update is lost behind a stale reply. One no longer listed leaves
-    /// by [`Self::end_origin`], as a Pairing ending takes it. Nothing is asked
-    /// outside Everywhere.
+    /// is gained, renamed or removed: each it lists that is not yet taking part
+    /// joins, and the listings to ask of them are answered. One no longer
+    /// listed leaves by [`Self::end_origin`], as a Pairing ending takes it.
     pub fn take_remotes(&mut self, remotes: &[Remote]) -> Vec<SessionListRequest> {
-        if self.scope != SidebarListingScope::Everywhere {
-            return Vec::new();
-        }
-        if self.pending_everywhere_remotes.take().is_some() {
-            self.listing.clear_listing_error();
-            let origins = everywhere_origins(remotes.to_vec());
-            self.everywhere_remote_dispatch_pending = false;
-            self.listing.retain_origins(&origins);
-            self.recovering_origins
-                .retain(|outlook| origins.contains(outlook));
-            self.unrefreshed_origins
-                .retain(|outlook| origins.contains(outlook));
-            self.everywhere_origins = origins;
-            let requests = self.listing.refresh_origins(&self.everywhere_origins);
-            return self.let_go_of_unreadable(requests);
-        }
-        let gained: Vec<Origin> = remotes
-            .iter()
-            .filter(|remote| {
-                matches!(
-                    remote.status,
-                    shaman_protocol::RemoteStatus::Available
-                        | shaman_protocol::RemoteStatus::Unavailable
-                )
-            })
-            .map(|remote| Origin::Remote(remote.name.clone()))
-            .filter(|origin| !self.everywhere_origins.contains(origin))
-            .collect();
-        self.everywhere_origins.extend(gained.iter().cloned());
+        let gained = self.origins.take_remotes(remotes);
         let requests = self.listing.refresh_origins(&gained);
         self.let_go_of_unreadable(requests)
     }
 
-    /// Re-keys renamed Remotes in one atomic pass across the listing,
-    /// Everywhere membership, and recovery tracking, keeping their rows in
-    /// place.
+    /// Re-keys renamed Remotes in one atomic pass across the listing, the
+    /// scope, the Servers taking part, and recovery tracking, keeping their
+    /// rows in place.
     pub(crate) fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
         }
         self.listing.rename_origins(renames);
-        for origin in &mut self.everywhere_origins {
-            renames.apply_origin(origin);
-        }
+        self.scope.rename_origins(renames);
+        self.origins.rename(renames);
         renames.rekey_origin_set(&mut self.recovering_origins);
         renames.rekey_origin_set(&mut self.unrefreshed_origins);
         self.awaiting_dispatch
             .retain(|request| renames.renamed_origin(request.outlook()).is_none());
-    }
-
-    /// Takes the local Server's refusal to list the paired Remotes, where the
-    /// scope on show still waits on it.
-    pub fn fail_everywhere_remotes(
-        &mut self,
-        request: EverywhereListRequest,
-        error: String,
-    ) -> bool {
-        if !self.accepts_everywhere_remotes(request) {
-            return false;
-        }
-        self.pending_everywhere_remotes = None;
-        self.listing.report_listing_error(error);
-        true
     }
 
     /// Keeps a Remote's last catalog visible but marks it stale while its
@@ -509,10 +403,10 @@ impl SidebarListing {
     /// A Remote answering again is no longer recovering, but what it last
     /// said stands as no more than that until it is read afresh, which is
     /// asked for here.
-    pub fn mark_origin_answering(&mut self, outlook: &Origin, shown: bool) {
+    pub fn mark_origin_answering(&mut self, outlook: &Origin) {
         self.recovering_origins.remove(outlook);
         if self.unrefreshed_origins.contains(outlook) {
-            self.catch_up_origin(outlook.clone(), shown);
+            self.catch_up_origin(outlook.clone());
         }
     }
 
@@ -533,8 +427,16 @@ impl SidebarListing {
     }
 
     /// Ends one Remote's participation and removes every cached row it owned.
+    /// A scope narrowed to it, or to this machine where no Remote is left to
+    /// tell it from, widens to every Workspace.
     pub fn end_origin(&mut self, outlook: &Origin) {
-        self.everywhere_origins.retain(|origin| origin != outlook);
+        self.origins.end(outlook);
+        if self.scope.origin() == Some(outlook)
+            || (self.scope == SidebarListingScope::Origin(Origin::Local)
+                && self.origins.remotes().is_empty())
+        {
+            self.scope = SidebarListingScope::AllWorkspaces;
+        }
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
         self.listing.remove_origin_catalog(outlook);
@@ -544,42 +446,24 @@ impl SidebarListing {
     /// in place until the replacement stream supplies a fresh snapshot.
     pub fn retry_origin(&mut self, outlook: Origin) -> SessionListRequest {
         self.asked_afresh = false;
-        self.listing.clear_origin_error(&outlook);
         self.listing.clear_error();
         self.listing.catch_up_origin(outlook)
     }
 
-    /// Remote streams the runtime must keep for the chosen scope. The local
+    /// Remote streams the runtime must keep for the listing. The local
     /// Server's catalog is already carried by the managed Client itself.
     pub fn catalog_origins(&self) -> HashSet<Origin> {
-        if self.scope == SidebarListingScope::Everywhere {
-            return self
-                .everywhere_origins
-                .iter()
-                .filter(|outlook| matches!(outlook, Origin::Remote(_)))
-                .cloned()
-                .collect();
-        }
-        match self.listing.outlook() {
-            Origin::Local => HashSet::new(),
-            outlook @ Origin::Remote(_) => HashSet::from([outlook.clone()]),
-        }
+        self.origins.remotes().iter().cloned().collect()
     }
 
-    /// Whether this Origin's rows are part of the listing on show. Everywhere
-    /// ranges over every Server the Client can reach; every narrower scope
-    /// ranges over the Outlook's own — which is still an Origin that can stop
-    /// answering.
+    /// Whether this Origin's rows are part of the listing.
     pub fn includes_origin(&self, outlook: &Origin) -> bool {
-        if self.scope == SidebarListingScope::Everywhere {
-            return self.everywhere_origins.contains(outlook);
-        }
-        self.listing.outlook() == outlook
+        self.origins.contains(outlook)
     }
 
     /// Takes the Sessions the server answered with, and says how the answer
-    /// landed where it is one the Sidebar was waiting on and draws; `None`
-    /// where it is not, and nothing a reader is looking at moved.
+    /// landed where it is one the Sidebar was waiting on; `None` where it is
+    /// not, and nothing moved.
     pub fn load(
         &mut self,
         request: &SessionListRequest,
@@ -588,17 +472,13 @@ impl SidebarListing {
         if !self.access.on(request.outlook()).reads() {
             return None;
         }
-        let awaited = self.listing.awaits(request);
-        let shown = self.scope == SidebarListingScope::Everywhere
-            || request.outlook() == self.listing.outlook();
-        self.listing.load(request, sessions);
+        if !self.listing.load(request, sessions) {
+            return None;
+        }
         // An answer to an ask made after the Remote answered again is what it
         // holds now.
-        if awaited && !self.recovering_origins.contains(request.outlook()) {
+        if !self.recovering_origins.contains(request.outlook()) {
             self.unrefreshed_origins.remove(request.outlook());
-        }
-        if !awaited || !shown {
-            return None;
         }
         Some(if std::mem::take(&mut self.asked_afresh) {
             ListingLanded::AskedAfresh
@@ -626,50 +506,59 @@ impl SidebarListing {
         self.listing.report_error(error);
     }
 
+    /// What went wrong in the listing on show. A Remote that does not answer
+    /// says so in a row of its own rather than here.
+    pub fn error(&self) -> Option<&str> {
+        self.listing.error(
+            self.origins_in_scope()
+                .filter(|origin| !self.is_recovering(origin)),
+        )
+    }
+
     /// Whether the listing on show is still on its way.
     pub fn is_loading(&self) -> bool {
-        if self.scope == SidebarListingScope::Everywhere {
-            self.pending_everywhere_remotes.is_some()
-                || self.listing.is_loading_across(&self.everywhere_origins)
-        } else {
-            self.listing.is_loading()
-        }
+        self.listing.is_loading(self.origins_in_scope())
     }
 
     /// What the Sidebar says in place of a list it has nothing to draw in,
     /// where `searching` says whether the reader's search box holds a query:
     /// that it is still asking, that the search matched nothing, or that there
-    /// is no work yet, in the one Workspace it is narrowed to where it is. An
+    /// is no work yet, in what it is narrowed to where it is. An
     /// error already said is its own account of an empty list, and says none:
     /// a listing that failed has told nothing of whether a search matches.
     pub fn empty_reading(&self, searching: bool) -> Option<&'static str> {
         if self.is_loading() {
             return Some(words::LOADING);
         }
-        if self.listing.error().is_some() {
+        if self.error().is_some() {
             return None;
         }
         // Its one row says why it has none.
-        if self.scope != SidebarListingScope::Everywhere
-            && !self.access.on(self.listing.outlook()).reads()
+        if self
+            .scope()
+            .origin()
+            .is_some_and(|origin| !self.access.on(origin).reads())
         {
             return None;
         }
-        Some(match (searching, self.is_narrowed()) {
-            (true, _) => words::NO_MATCH,
-            // A reader who narrowed to one Workspace is told that Workspace is
-            // empty rather than that they have no work, which would be a lie
-            // about the rest of it.
-            (false, true) => words::NONE_IN_WORKSPACE,
-            (false, false) => words::NONE_YET,
+        if searching {
+            return Some(words::NO_MATCH);
+        }
+        // A reader who narrowed is told what they narrowed to is empty rather
+        // than that they have no work, which would be a lie about the rest of
+        // it.
+        Some(match self.scope() {
+            SidebarListingScope::AllWorkspaces => words::NONE_YET,
+            SidebarListingScope::Origin(_) => words::NONE_HERE,
+            SidebarListingScope::Workspace { .. } => words::NONE_IN_WORKSPACE,
         })
     }
 
     /// Takes the Workspace this client has moved to, however it moved. Only
     /// what "where I am" means moves with it; the scope the reader chose is
     /// left exactly where they put it.
-    pub fn adopt_workspace(&mut self, workspace: impl Into<Workspace>) {
-        self.listing.adopt_current_workspace(workspace.into());
+    pub fn adopt_workspace(&mut self, origin: Origin, workspace: impl Into<Workspace>) {
+        self.listing.adopt_current_workspace(origin, workspace);
     }
 
     /// Takes the Workspace a Client with no directory of its own opened in,
@@ -678,87 +567,42 @@ impl SidebarListing {
     /// where the Client stood while it waited, which was never where the
     /// reader is, so it is narrowed to `workspace` instead; any other
     /// population is left as it stands.
-    pub fn adopt_opening_workspace(&mut self, workspace: impl Into<Workspace>) {
-        let workspace = workspace.into();
-        let stood_in = SidebarListingScope::Workspace(self.listing.current_workspace().to_owned());
-        self.adopt_workspace(workspace.clone());
+    pub fn adopt_opening_workspace(&mut self, origin: Origin, workspace: impl Into<Workspace>) {
+        let stood_in = self.current_workspace_scope();
+        self.adopt_workspace(origin, workspace);
         if self.scope == stood_in {
-            self.choose_scope(SidebarListingScope::Workspace(workspace));
+            self.scope = self.current_workspace_scope();
         }
     }
 
-    /// Narrows the population to one Workspace, or widens it, and answers
-    /// whether it moved. Nothing is asked of the server: the listing is the
-    /// whole body of work either way, and the scope decides which of it is
-    /// drawn.
+    /// Narrows what is drawn to `scope`, or widens it, and answers whether it
+    /// moved. Nothing is asked of any Server: the listing is the whole body of
+    /// work either way, and the scope decides which of it is drawn.
     pub fn choose_scope(&mut self, scope: SidebarListingScope) -> bool {
-        if self.scope == scope {
-            return false;
-        }
+        let moved = *self.scope() != scope;
         self.scope = scope;
-        if self.scope != SidebarListingScope::Everywhere {
-            self.everywhere_remote_dispatch_pending = false;
-            self.pending_everywhere_remotes = None;
-        }
-        true
+        moved
     }
 
     /// Narrows the population to `to` where it was narrowed to `left`, the
-    /// Workspace the Session being viewed has Moved out of, so that Session
-    /// stays in view, and answers whether the population is now another
+    /// Workspace of `origin` the Session being viewed has Moved out of, so that
+    /// Session stays in view, and answers whether the population is now another
     /// Workspace's. A population chosen any other way is the reader's own
     /// choice and is left as it stands.
-    pub fn follow_move(&mut self, left: &WorkspaceId, to: Workspace) -> bool {
-        let SidebarListingScope::Workspace(narrowed) = &mut self.scope else {
+    pub fn follow_move(&mut self, origin: &Origin, left: &WorkspaceId, to: Workspace) -> bool {
+        let SidebarListingScope::Workspace {
+            origin: on,
+            workspace: narrowed,
+        } = &mut self.scope
+        else {
             return false;
         };
-        if narrowed.id != *left {
+        if on != origin || narrowed.id != *left {
             return false;
         }
         // Within one Workspace the population stands as it was.
-        if to.id == *left {
-            *narrowed = to;
-            return false;
-        }
-        self.choose_scope(SidebarListingScope::Workspace(to))
-    }
-
-    /// Turns the listing toward another Outlook and gives up the asks owed to
-    /// the one it turns from. A shown Sidebar asks the new Origin again with
-    /// its rows standing, so a reader returning to a Remote sees the listing
-    /// they left rather than a blank column that refills; only an Origin
-    /// Everywhere has never included needs the paired Remotes listed afresh
-    /// before it can be shown at all. Answers whether it asked, which is the
-    /// reader looking again.
-    pub fn adopt_outlook(&mut self, outlook: Origin, shown: bool) -> bool {
-        self.listing.adopt_outlook(outlook.clone());
-        self.awaiting_dispatch.clear();
-        self.everywhere_remote_dispatch_pending = false;
-        self.pending_everywhere_remotes = None;
-        if !shown {
-            return false;
-        }
-        if self.scope == SidebarListingScope::Everywhere
-            && !self.everywhere_origins.contains(&outlook)
-        {
-            self.ask_for_sessions();
-            return true;
-        }
-        self.revisit_origin_on_show();
-        true
-    }
-
-    /// Turns the listing toward another Outlook and nothing more, which is
-    /// all Everywhere needs where it supplied the row that turned it.
-    pub fn turn_listing(&mut self, outlook: Origin) {
-        self.listing.adopt_outlook(outlook);
-    }
-
-    /// Asks the Origin on show again with its rows standing, as the reader
-    /// looking again; see [`Self::adopt_outlook`].
-    pub fn revisit_origin_on_show(&mut self) {
-        self.asked_afresh = true;
-        let outlook = self.listing.outlook().clone();
-        self.awaiting_dispatch = vec![self.listing.revisit_origin(outlook)];
+        let moved = to.id != *left;
+        *narrowed = to;
+        moved
     }
 }

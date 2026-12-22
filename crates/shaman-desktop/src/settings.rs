@@ -496,8 +496,8 @@ pub(crate) fn control_kind(choices: &[SettingChoice]) -> ControlKind {
     ControlKind::Segments
 }
 
-/// Converts a Config Document spelling (such as `"all_workspaces"` or `"detailed"`) into plain sentence-cased words
-/// (`"All workspaces"`, `"Detailed"`).
+/// Converts a Config Document spelling (such as `"this_machine"` or `"detailed"`) into plain sentence-cased words
+/// (`"This machine"`, `"Detailed"`).
 pub(crate) fn words_from_spelling(spelling: &str) -> String {
     let replaced = spelling.replace(['_', '-'], " ");
     let mut out = String::with_capacity(replaced.len());
@@ -1181,6 +1181,7 @@ impl SettingsView {
         descriptor: &SettingDescriptor,
         control: RowControl,
         settings: &EffectiveSettings,
+        remote_paired: bool,
         model_picker: &ModelPicker,
     ) -> String {
         let current_index = self.displayed_choice_index(descriptor, settings);
@@ -1192,7 +1193,11 @@ impl SettingsView {
                     "Off".to_owned()
                 }
             }
-            RowControl::Segments { choices } => format_segment_value(choices, current_index),
+            RowControl::Segments { choices } => format_offered_value(
+                choices,
+                &offered_choices(descriptor, settings, remote_paired),
+                current_index,
+            ),
             RowControl::PureNumeric { numeric } => {
                 self.displayed_numeric_spelled(descriptor, numeric, settings)
             }
@@ -1314,11 +1319,44 @@ fn default_choice_index(descriptor: &SettingDescriptor) -> usize {
         .unwrap_or(0)
 }
 
+/// The places in the schema of the choices `descriptor`'s segments stand for: those a settings panel offers as things
+/// stand (`SettingDescriptor::offers`).
+fn offered_choices(
+    descriptor: &SettingDescriptor,
+    settings: &EffectiveSettings,
+    remote_paired: bool,
+) -> Vec<usize> {
+    descriptor
+        .values
+        .named()
+        .iter()
+        .enumerate()
+        .filter(|(_, choice)| descriptor.offers(choice, settings, remote_paired))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// Formats an active segmented choice's accessible value as `"<Words>, <pos> of <len>"`.
 fn format_segment_value(choices: &[SettingChoice], current_index: Option<usize>) -> String {
-    match current_index.and_then(|idx| Some((idx, choices.get(idx)?))) {
-        Some((idx, choice)) => {
-            format!("{}, {} of {}", choice_words(choice), idx + 1, choices.len())
+    let offered = (0..choices.len()).collect::<Vec<_>>();
+    format_offered_value(choices, &offered, current_index)
+}
+
+/// The same, counting among the choices `offered` alone.
+fn format_offered_value(
+    choices: &[SettingChoice],
+    offered: &[usize],
+    current_index: Option<usize>,
+) -> String {
+    let current = current_index.and_then(|index| {
+        Some((
+            offered.iter().position(|&at| at == index)?,
+            choices.get(index)?,
+        ))
+    });
+    match current {
+        Some((at, choice)) => {
+            format!("{}, {} of {}", choice_words(choice), at + 1, offered.len())
         }
         None => String::new(),
     }
@@ -1853,6 +1891,14 @@ impl Window {
         );
     }
 
+    fn offered_choices(&self, descriptor: &SettingDescriptor) -> Vec<usize> {
+        offered_choices(
+            descriptor,
+            self.model.settings(),
+            self.model.remotes().any_paired(),
+        )
+    }
+
     /// Picks named `choice_index` for `descriptor`, updating optimistically and asking the Server to pin it.
     pub(crate) fn apply_descriptor_choice(
         &mut self,
@@ -2016,13 +2062,15 @@ impl Window {
                 };
                 self.apply_descriptor_choice(descriptor, target);
             }
-            RowControl::Segments { choices } => {
+            RowControl::Segments { .. } => {
                 let current = self
                     .settings
                     .displayed_choice_index(descriptor, self.model.settings())
                     .unwrap_or_else(|| default_choice_index(descriptor));
-                if let Some(next) = step_clamped(current, choices.len(), delta) {
-                    self.apply_descriptor_choice(descriptor, next);
+                let offered = self.offered_choices(descriptor);
+                let at = offered.iter().position(|&index| index == current);
+                if let Some(next) = step_clamped(at.unwrap_or(0), offered.len(), delta) {
+                    self.apply_descriptor_choice(descriptor, offered[next]);
                 }
             }
             RowControl::PureNumeric { .. }
@@ -2126,12 +2174,15 @@ impl Window {
                 };
                 self.apply_descriptor_choice(descriptor, target);
             }
-            RowControl::Segments { choices } => {
+            RowControl::Segments { .. } => {
                 let current = self
                     .settings
                     .displayed_choice_index(descriptor, self.model.settings())
                     .unwrap_or_else(|| default_choice_index(descriptor));
-                self.apply_descriptor_choice(descriptor, (current + 1) % choices.len());
+                let offered = self.offered_choices(descriptor);
+                let at = offered.iter().position(|&index| index == current);
+                let next = at.map_or(0, |at| (at + 1) % offered.len());
+                self.apply_descriptor_choice(descriptor, offered[next]);
             }
             RowControl::PureNumeric { .. }
             | RowControl::TextList { .. }
@@ -4275,6 +4326,7 @@ pub(crate) fn setting_row(
             descriptor,
             shape,
             settings,
+            window.model.remotes().any_paired(),
             window.model.model_picker(),
         ),
         None => match descriptor.values {
@@ -4443,15 +4495,23 @@ pub(crate) fn setting_row(
                     .child(Switch::new(is_on).build(kit).inert())
             }
             Some(RowControl::Segments { choices }) => {
-                let labels = choices.iter().map(choice_words).collect();
+                let offered = window.offered_choices(descriptor);
+                let labels = offered
+                    .iter()
+                    .map(|&index| choice_words(&choices[index]))
+                    .collect();
                 segmented_track(
                     descriptor.key,
                     labels,
-                    current_index,
+                    offered
+                        .iter()
+                        .position(|&index| Some(index) == current_index),
                     false,
-                    move |window, choice_idx, tx| {
+                    move |window, segment, tx| {
                         focus_row_for_context(window, context, descriptor, tx);
-                        window.apply_descriptor_choice(descriptor, choice_idx);
+                        if let Some(&choice) = window.offered_choices(descriptor).get(segment) {
+                            window.apply_descriptor_choice(descriptor, choice);
+                        }
                     },
                     kit,
                 )

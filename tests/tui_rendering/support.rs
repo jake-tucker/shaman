@@ -475,6 +475,37 @@ pub fn deliver_remotes(
         .expect("receive the remotes paired")
 }
 
+/// Reveals a Sidebar the reader has closed, `origin` answering what it is
+/// asked for with `sessions` and every other Server with none.
+#[track_caller]
+pub fn reveal_sidebar_listing(
+    application: &mut Application,
+    origin: &shaman::protocol::Origin,
+    mut sessions: Vec<shaman::protocol::SessionListItem>,
+) {
+    let requests = match application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::SidebarToggle,
+        )))
+        .expect("reveal the sidebar")
+    {
+        ApplicationTransition::ListSessions(request) => vec![request],
+        ApplicationTransition::ReconcileCatalogOrigins { requests, .. } => requests,
+        other => panic!("revealing the sidebar asks for its sessions, not {other:?}"),
+    };
+    assert!(requests.iter().any(|request| request.outlook() == origin));
+    for request in requests {
+        let sessions = if request.outlook() == origin {
+            std::mem::take(&mut sessions)
+        } else {
+            Vec::new()
+        };
+        application
+            .handle_event(ApplicationEvent::SessionsListed { request, sessions })
+            .expect("hydrate the sidebar");
+    }
+}
+
 /// A Remote called `name` that answers and lets this side do what `grant`
 /// says; one older than Grants says nothing of it.
 pub fn remote_granting(
@@ -1214,25 +1245,18 @@ pub fn listed_session(
 /// `studio`, reached the way they reach it: through the Connect picker.
 pub fn application_looking_at_studio() -> Application {
     let mut application = super::support::access_application();
+    let studio = shaman::protocol::Remote {
+        fingerprint: "studio-fingerprint".to_owned(),
+        ways: vec![shaman::protocol::Way::Direct(
+            "10.0.0.8:7777".parse().expect("parse the remote address"),
+        )],
+        ..remote_granting("studio", None)
+    };
+    deliver_remotes(&mut application, vec![studio.clone()]);
     type_terminal_text(&mut application, "/connect");
     key(&mut application, KeyCode::Enter);
     application
-        .handle_event(ApplicationEvent::RemotesListed(vec![
-            shaman::protocol::Remote {
-                edit_revision: Default::default(),
-                name: "studio".to_owned(),
-                fingerprint: "studio-fingerprint".to_owned(),
-                ways: vec![shaman::protocol::Way::Direct(
-                    "10.0.0.8:7777".parse().expect("parse the remote address"),
-                )],
-                status: shaman::protocol::RemoteStatus::Available,
-                icon: None,
-                capabilities: None,
-                posture_ceiling: None,
-                identity: None,
-                network_sharing: Default::default(),
-            },
-        ]))
+        .handle_event(ApplicationEvent::RemotesListed(vec![studio]))
         .expect("list the paired remotes");
     application
         .handle_event(ApplicationEvent::RemoteProbed {

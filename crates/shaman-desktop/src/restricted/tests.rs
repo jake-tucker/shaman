@@ -501,8 +501,8 @@ fn metrics_open_as_they_are_disallowed_say_so_and_are_read_once_they_are_allowed
 }
 
 #[test]
-fn each_remote_to_look_into_says_what_it_lets_this_side_do() {
-    let rt = posed("access-outlook-menu");
+fn each_remote_the_selector_offers_says_what_it_lets_this_side_do() {
+    let rt = posed("access-scope-menu");
     for (remote, says) in [
         ("studio", "studio, Operate · routine"),
         ("desk", "desk, Full"),
@@ -510,7 +510,7 @@ fn each_remote_to_look_into_says_what_it_lets_this_side_do() {
         ("attic", "attic"),
     ] {
         let tree = rt.accessibility_json();
-        let node = a11y_node(&tree, &format!("outlook-remote-{remote}")).unwrap();
+        let node = a11y_node(&tree, &format!("scope-remote-{remote}")).unwrap();
         assert_eq!(node["name"].as_str(), Some(says));
     }
 }
@@ -565,8 +565,8 @@ fn a_subagent_whose_remote_pauses_this_side_keeps_its_transcript_and_offers_no_s
     assert!(disabled(&mut rt, stop));
     assert!(rt.state.model.open().snapshot().is_some());
     assert!(
-        find(&rt, &crate::sessions::withheld_key("studio")).is_none(),
-        "the Sidebar answers for this machine still"
+        find(&rt, &crate::sessions::withheld_key("studio")).is_some(),
+        "the Sidebar says why it lists none of studio's"
     );
 }
 

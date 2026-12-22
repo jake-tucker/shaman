@@ -894,7 +894,8 @@ impl Window {
     pub(crate) fn adopt_resolved_landing(&mut self, resolved: ResolvedWorkspace) {
         self.model.adopt_landing(resolved);
         let workspace = self.model.landing().workspace().clone();
-        self.model.sidebar_mut().adopt_workspace(workspace);
+        let origin = self.model.outlook().clone();
+        self.model.sidebar_mut().adopt_workspace(origin, workspace);
     }
 
     /// Stands the Landing in `resolved`, where its Server says the window opens, and has the Sidebar take that as
@@ -902,7 +903,10 @@ impl Window {
     fn adopt_opening_place(&mut self, resolved: ResolvedWorkspace) {
         self.model.adopt_landing(resolved);
         let workspace = self.model.landing().workspace().clone();
-        self.model.sidebar_mut().adopt_opening_workspace(workspace);
+        let origin = self.model.outlook().clone();
+        self.model
+            .sidebar_mut()
+            .adopt_opening_workspace(origin, workspace);
     }
 
     /// What a resolution of a Workspace came to, across every surface the desktop window asks for.
@@ -926,14 +930,6 @@ impl Window {
                         self.adopt_opening_place(resolved);
                     } else {
                         self.adopt_resolved_landing(resolved);
-                    }
-                    // After turning toward a Remote, refresh the Sidebar once its canonical Workspace is known
-                    // (replacing the temporary `.` fallback), with rows already shown standing.
-                    if *self.model.outlook() != Origin::Local
-                        && *self.model.sidebar().scope()
-                            != shaman_client_model::sidebar::SidebarListingScope::Everywhere
-                    {
-                        self.model.sidebar_mut().revisit_origin_on_show();
                     }
                 }
                 Err(error) => {
