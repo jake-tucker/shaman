@@ -10552,8 +10552,7 @@ pub struct Health {
     /// or the one last confirmed here, where its Provider is still hosted and
     /// enabled; or the first enabled, available Provider's default. None where
     /// that is none, as where no Provider can serve or the Model Catalog is
-    /// not known yet — and where the Server is one too old to say, which
-    /// [`Health::new_session_agent`] tells apart.
+    /// not known yet. [`Health::new_session_agent`] reads it.
     pub new_session_agent_selection: Option<AgentSelection>,
     /// Whether a Client has taken this Server's Onboarding, finishing it or
     /// leaving it. A Server's own fact, kept in its storage rather than any

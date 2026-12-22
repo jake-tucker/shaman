@@ -8,7 +8,7 @@ A client used to hold one outlook: the server it was looking into. It decided wh
 
 The client's own server remembers the machine, the last workspace on each machine, and one agent selection for all of them, saved as they are chosen on the landing. Clients read them only as they open, so a choice in one never moves a landing already open in another. Changing the model in an open session changes that session alone. It used to overwrite its server's remembered selection too, so work on a remote could change what that remote's own user was offered next. The approval posture is not remembered, because one permissive session would loosen every later one.
 
-Launching the TUI in a directory opens the landing there, on this machine, without changing what is remembered.
+Launching the TUI in a directory opens the landing there, on this machine, without changing what is remembered. Starting from an issue or pull request isn't remembered either, nor is a workspace picked because the issue belongs to none: the reader chose the issue, not where to work next.
 
 This covers thin clients too, whose windows each hold a landing with its own origin. Earlier ADRs that mention the outlook mean the landing's origin where they speak of beginning work, and the open session's origin where they speak of reading it.
 
@@ -16,8 +16,8 @@ This covers thin clients too, whose windows each hold a landing with its own ori
 
 - **Keep the outlook and stop opening a session from turning it.** Rejected: the sidebar and the landing would still share one value, so looking through another machine's sessions would still move where work begins.
 - **Begin `/new` on the open session's machine.** Rejected: that is the surprise being removed. The landing always says where it stands, and changing it is one choice.
-- **Remember a model for each machine.** Rejected: the reader's latest choice of model is theirs, not the machine's. Where a machine doesn't offer it, the landing shows that server's default and keeps what was remembered.
-- **Fall back to this machine when the remembered remote is unreachable.** Rejected: work could begin on the wrong machine unnoticed. The landing falls back, with an error, only when the pairing ends or one side is too old to speak with.
+- **Remember a model for each machine.** Rejected: the reader's latest choice of model is theirs, not the machine's. Where a machine doesn't offer it, the session is asked for with no agent, that server chooses, and the landing shows what the server says it gives. A client never works that out for itself, since its copy of the server's rule could name an agent the session doesn't get. What was remembered is kept.
+- **Fall back to this machine when the remembered remote is unreachable.** Rejected: work could begin on the wrong machine unnoticed. The landing falls back, with an error, only when the pairing ends or one side is too old to speak with. A machine whose pairing ended is also forgotten, so a later launch doesn't repeat the error; one that is too old stays remembered, because an update brings it back.
 
 ## Consequences
 
