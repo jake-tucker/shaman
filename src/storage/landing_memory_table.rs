@@ -70,7 +70,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_remembered_reads_back_and_a_damaged_record_counts_as_nothing() {
         let directory = tempfile::tempdir().unwrap();
-        let repository = StorageRepository::open(&directory.path()).await.unwrap();
+        let repository = StorageRepository::open(directory.path()).await.unwrap();
         assert_eq!(
             repository.landing_memory().await.unwrap(),
             LandingMemory::default()

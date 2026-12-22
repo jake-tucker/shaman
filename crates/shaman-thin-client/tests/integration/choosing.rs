@@ -1062,9 +1062,11 @@ async fn the_servers_own_agent_at_another_effort_names_none_of_its_mode_below_un
     let (phone, _holder) = choosing_modes_on(&desk).await;
     choose_model(&phone, "Thorough").await;
     set(&phone, "mode", "yolo").expect("set");
-    begun_on(&desk, &phone, "Map the workspace").await;
-
+    let reading = phone.begin("Map the workspace");
+    begun(&reading).await;
     // Its own from now on, mode and all, which the phone gets without it.
+    desk.begin_as_session_does(session_id(&reading.session.reference()))
+        .await;
     limited(&desk, &phone).await;
     let phone = phone.relaunched();
     let landing = phone

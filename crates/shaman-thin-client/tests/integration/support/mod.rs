@@ -685,6 +685,15 @@ impl ServingServer {
             .id
     }
 
+    /// Has the Sessions begun here naming no Agent run as `session` does, as a Client telling this Server so would.
+    pub async fn begin_as_session_does(&self, session: SessionId) {
+        let held = self.read(session).await;
+        self.client
+            .confirm_landing_agent_selection(held.session.agent_selection.expect("an Agent"))
+            .await
+            .expect("take the Agent");
+    }
+
     /// Has its Provider refuse its Skills while `refusing`, so a Worktree
     /// prepared meanwhile is made and kept, not ready, to be resumed.
     pub fn refuse_skills(&self, refusing: bool) {
