@@ -346,7 +346,7 @@ fn a_landing_moved_before_the_window_opened_anywhere_comes_back_by_the_rule() {
 fn a_workspace_still_being_read_survives_a_session_opened_and_not_beginning_anew_there() {
     let (mut rt, mut replies, _) = apart(&Origin::Local);
     rt.update(|window, _| {
-        window.resolution.begin_workspace_choice(
+        window.model.choose_landing_workspace(
             fixtures::session().workspace,
             shaman_client_model::landing::LandedBy::Choice,
         );
@@ -368,12 +368,12 @@ fn a_workspace_still_being_read_survives_a_session_opened_and_not_beginning_anew
     rt.update(|window, _| window.new_session());
     settle(&mut rt);
     assert!(!lets_go(&mut replies), "coming back finds the choice");
-    assert!(rt.state.resolution.resolving_workspace().is_some());
+    assert!(rt.state.model.resolving_workspace().is_some());
 
     rt.update(|window, _| window.new_session());
     settle(&mut rt);
     assert!(lets_go(&mut replies), "beginning anew there lets go of it");
-    assert!(rt.state.resolution.resolving_workspace().is_none());
+    assert!(rt.state.model.resolving_workspace().is_none());
 }
 
 #[test]

@@ -409,7 +409,9 @@ pub(crate) fn chose_on(
         .adopt_landing(shaman_protocol::ResolvedWorkspace::directory(
             directory.to_path_buf(),
         ));
-    let _ = window.apply(ClientEvent::Reader(ReaderAct::RememberLandingWorkspace));
+    let _ = window.apply(ClientEvent::Reader(ReaderAct::LandedIn(
+        shaman_client_model::landing::LandedBy::Choice,
+    )));
     let _ = window.apply(ClientEvent::Reader(ReaderAct::MoveLanding(stands_on)));
     window.model.adopt_landing(stands_in);
 }
@@ -448,7 +450,8 @@ pub(crate) fn nothing_is_there(rt: &mut Runtime<Window>) {
 pub(crate) fn asked_where_it_opens(rt: &Runtime<Window>) -> u64 {
     assert!(rt.state.model.landing().is_opening());
     rt.state
-        .resolution
+        .model
+        .resolutions()
         .awaited(shaman_client_model::workspaces::WorkspaceResolutionSurface::Landing)
         .expect("the window asked where it opens, and waits on the answer")
 }

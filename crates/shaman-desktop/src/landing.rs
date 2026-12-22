@@ -27,8 +27,6 @@
 //!
 //! [`ComposerAct::Retry`]: shaman_client_model::keys::ComposerAct::Retry
 
-use std::collections::HashMap;
-
 use rune::{Cursor, El, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, Spinner,
@@ -38,7 +36,9 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
-use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy, LandingReading, LandingStep};
+use shaman_client_model::landing::{
+    CHOOSE_WORKSPACE, LandedBy, LandingReading, LandingStep, Resolved,
+};
 use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
     creation_stopped_answering,
@@ -48,7 +48,7 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::{LettingGo, WorkspaceResolutionSurface};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot, Workspace, WorkspacePaths,
+    Origin, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot, WorkspacePaths,
 };
 
 use crate::machine_choice::{BEGIN_ON, with_access_entries, with_machines};
@@ -90,134 +90,6 @@ pub(crate) const RETRY_HINT: &str =
 /// How far the Landing's column stands at least from the pane's sides, in points: little enough that the composer
 /// stands its whole [`WIDTH`] in the main view a window has at the size it opens at beside both panes.
 const SIDES: f32 = 6.0;
-
-/// A Workspace the Landing was put in, while its Server resolves it.
-#[derive(Clone, Debug)]
-pub(crate) struct ChosenWorkspace {
-    request_id: u64,
-    pub(crate) workspace: Workspace,
-    pub(crate) landed_by: LandedBy,
-}
-
-/// The window's pending workspace resolutions across surfaces, plus the Workspace chosen in a picker while its Server
-/// resolves it so the Landing can name it beside a Spinner and keep Send waiting.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Resolution {
-    asked: u64,
-    pending: HashMap<WorkspaceResolutionSurface, u64>,
-    chosen_workspace: Option<ChosenWorkspace>,
-}
-
-impl Resolution {
-    /// Numbers a new ask for `surface`, superseding any older ask on the same surface and what
-    /// [`WorkspaceResolutionSurface::let_go_by`] says gives way to it.
-    pub(crate) fn begin(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
-        self.asked += 1;
-        self.let_go(LettingGo::AskedAfter(surface));
-        self.pending.insert(surface, self.asked);
-        self.asked
-    }
-
-    /// Whether a resolution ask is currently in flight for `surface`.
-    pub(crate) fn is_pending(&self, surface: WorkspaceResolutionSurface) -> bool {
-        self.pending.contains_key(&surface)
-    }
-
-    /// The number of the ask awaited for `surface`.
-    #[cfg(test)]
-    pub(crate) fn awaited(&self, surface: WorkspaceResolutionSurface) -> Option<u64> {
-        self.pending.get(&surface).copied()
-    }
-
-    /// Whether the reader's own choice of where to begin is still to be answered.
-    pub(crate) fn awaits_a_choice(&self) -> bool {
-        self.pending
-            .keys()
-            .any(|surface| surface.chooses_where_to_begin())
-    }
-
-    /// Numbers a Workspace-choice resolution, remembering `workspace` so the Landing names it beside a Spinner until
-    /// its Server answers.
-    pub(crate) fn begin_workspace_choice(
-        &mut self,
-        workspace: Workspace,
-        landed_by: LandedBy,
-    ) -> u64 {
-        let id = self.begin(WorkspaceResolutionSurface::WorkspacePicker);
-        self.chosen_workspace = Some(ChosenWorkspace {
-            request_id: id,
-            workspace,
-            landed_by,
-        });
-        id
-    }
-
-    /// Whether the answer numbered `request_id` is the one awaited for `surface`, which it no longer is once answered.
-    pub(crate) fn accept(&mut self, surface: WorkspaceResolutionSurface, request_id: u64) -> bool {
-        if self.pending.get(&surface) == Some(&request_id) {
-            self.pending.remove(&surface);
-            return true;
-        }
-        false
-    }
-
-    /// Takes the chosen Workspace remembered for `request_id`, where it matches.
-    pub(crate) fn take_chosen_workspace(&mut self, request_id: u64) -> Option<ChosenWorkspace> {
-        if self
-            .chosen_workspace
-            .as_ref()
-            .is_some_and(|chosen| chosen.request_id == request_id)
-        {
-            self.chosen_workspace.take()
-        } else {
-            None
-        }
-    }
-
-    /// The Workspace chosen in a picker whose Server has not answered yet, if any.
-    pub(crate) fn resolving_workspace(&self) -> Option<&Workspace> {
-        let chosen = self.chosen_workspace.as_ref()?;
-        (self
-            .pending
-            .get(&WorkspaceResolutionSurface::WorkspacePicker)
-            == Some(&chosen.request_id))
-        .then_some(&chosen.workspace)
-    }
-
-    /// Drops any pending ask for `surface`, answering whether one was awaited.
-    pub(crate) fn cancel(&mut self, surface: WorkspaceResolutionSurface) -> bool {
-        if surface == WorkspaceResolutionSurface::WorkspacePicker {
-            self.chosen_workspace = None;
-        }
-        self.pending.remove(&surface).is_some()
-    }
-
-    /// Drops every pending ask `by` lets go of and returns the surfaces dropped so the runtime can abort them.
-    pub(crate) fn let_go(&mut self, by: LettingGo) -> Vec<WorkspaceResolutionSurface> {
-        let dropped = self
-            .pending
-            .keys()
-            .copied()
-            .filter(|surface| surface.let_go_by(by))
-            .collect::<Vec<_>>();
-        for surface in &dropped {
-            self.cancel(*surface);
-        }
-        dropped
-    }
-
-    /// Drops every pending ask of the Landing's as it moves to another Server, answering the surfaces dropped so the
-    /// runtime can abort them; what the open Session might Move to is asked of its own Server still.
-    pub(crate) fn landing_moved(&mut self) -> Vec<WorkspaceResolutionSurface> {
-        self.let_go(LettingGo::LandingMoved)
-    }
-
-    /// A place the reader chose for the Landing is where it stands now, so where it stood before answers nothing any
-    /// longer.
-    pub(crate) fn landed(&mut self) {
-        self.pending.remove(&WorkspaceResolutionSurface::Landing);
-    }
-}
 
 /// One reading of the line beneath the Landing's composer, keyed, with the glyph it leads with and the command a press
 /// opens, if any: the model's reading in the window's hand.
@@ -312,7 +184,7 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .is_none();
     window
         .model
-        .landing_readings(window.workspace_landed_in())
+        .landing_readings()
         .into_iter()
         .map(|reading| Reading::of(window, reading, paths.as_ref()))
         .map(|mut reading| {
@@ -784,69 +656,49 @@ impl Window {
     /// "Try again" on a refused Provisional Session's row: the refused Prompt asked for again, whatever the composer
     /// holds, which stays where it is.
     pub(crate) fn try_again(&mut self) {
-        let landing = self.model.landing_place(self.workspace_landed_in());
+        let landing = self.model.landing_place();
         self.apply_and_reply(ClientEvent::Reader(ReaderAct::RetryClaim { landing }));
         self.show_draft();
     }
 
-    /// The Workspace chosen for the Landing that its Server has yet to resolve. A Prompt written to an open Session
-    /// waits on nothing of the Landing's.
-    pub(crate) fn workspace_landed_in(&self) -> Option<&Workspace> {
-        if self.model.open().route().is_some() {
-            return None;
-        }
-        self.resolution.resolving_workspace()
-    }
-
-    /// Whether the Landing, in view, is still to stand somewhere a Session may begin.
-    pub(crate) fn landing_is_resolving(&self) -> bool {
-        self.workspace_landed_in().is_some()
-            || (self.model.open().route().is_none() && self.model.landing_is_being_found())
-    }
-
     /// Drops every resolution `by` lets go of and returns the runtime asks to abort them.
     pub(crate) fn let_go_of_resolutions(&mut self, by: LettingGo) -> Vec<Ask> {
-        self.resolution
+        self.model
+            .resolutions_mut()
             .let_go(by)
             .into_iter()
             .map(|surface| Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(surface)))
             .collect()
     }
 
-    /// Takes the next step toward a Landing that stands somewhere on its machine, by the model's rule, where nothing
-    /// asked is still to be answered. A place the reader chose comes first, and is where it stands once it is
-    /// resolved; what a Server that stopped answering was asked is let go of, to be asked again as it answers.
+    /// Takes the next step toward a Landing that stands somewhere on its machine, by the model's rule, answering what
+    /// it asks.
     pub(crate) fn find_where_the_landing_stands(&mut self) -> Vec<Ask> {
-        let mut asks = Vec::new();
-        let surface = WorkspaceResolutionSurface::Landing;
-        if !self.model.landing_server_answers() && self.resolution.cancel(surface) {
-            asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
-                surface,
-            )));
-        }
-        if self.resolution.is_pending(surface) || self.resolution.awaits_a_choice() {
-            return asks;
-        }
         match self.model.next_landing_step() {
-            Some(LandingStep::Stand(place)) => self.adopt_found_landing(*place),
-            Some(LandingStep::Resolve(request)) => {
-                asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                    origin: self.model.landing_origin().clone(),
-                    surface,
-                    request_id: self.resolution.begin(surface),
-                    request,
-                }));
+            Some(LandingStep::Stand(place)) => {
+                self.adopt_found_landing(*place);
+                Vec::new()
             }
-            Some(LandingStep::Recent(request)) => {
-                asks.push(Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
-                    request_id: self.resolution.begin(surface),
-                    request,
-                }));
-            }
+            Some(LandingStep::Resolve {
+                request_id,
+                request,
+            }) => vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                origin: self.model.landing_origin().clone(),
+                surface: WorkspaceResolutionSurface::Landing,
+                request_id,
+                request,
+            })],
+            Some(LandingStep::Recent {
+                request_id,
+                request,
+            }) => vec![Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
+                request_id,
+                request,
+            })],
+            None if self.model.awaits_where_to_stand() => Vec::new(),
             // It may wait on the Sessions there.
-            None => asks.extend(self.listing_asks()),
+            None => self.listing_asks(),
         }
-        asks
     }
 
     /// Stands the Landing in `resolved` and updates the Sidebar's current Workspace to match.
@@ -857,14 +709,9 @@ impl Window {
         self.model.sidebar_mut().adopt_workspace(origin, workspace);
     }
 
-    /// Has this window's own Server remember the Workspace the Landing now stands in, where the reader chose it.
-    pub(crate) fn remember_landed(&mut self, landed_by: LandedBy) -> Vec<Ask> {
-        match landed_by {
-            LandedBy::Choice => {
-                owed::owed(self.apply(ClientEvent::Reader(ReaderAct::RememberLandingWorkspace)))
-            }
-            LandedBy::Beginning => Vec::new(),
-        }
+    /// Says what put the Landing where it now stands, for this window's own Server to remember where the reader chose it.
+    pub(crate) fn landed_in(&mut self, landed_by: LandedBy) -> Vec<Ask> {
+        owed::owed(self.apply(ClientEvent::Reader(ReaderAct::LandedIn(landed_by))))
     }
 
     /// Stands the Landing in `resolved`, where it was found to stand. Where the window has yet to open anywhere, the
@@ -883,49 +730,32 @@ impl Window {
             .adopt_opening_workspace(origin, workspace);
     }
 
-    /// What a resolution of a Workspace came to, across every surface the desktop window asks for.
+    /// What `origin`'s Server resolved a Workspace as, across every surface the desktop window asks for.
     pub(crate) fn take_resolution(
         &mut self,
+        origin: &Origin,
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
     ) -> Vec<Ask> {
-        if !self.resolution.accept(surface, request_id) {
+        let Some(Resolved { result, landed_by }) = self
+            .model
+            .take_resolution(origin, surface, request_id, result)
+        else {
             return Vec::new();
-        }
-        if result.is_ok() && surface.chooses_where_to_begin() {
-            self.resolution.landed();
-        }
+        };
         match surface {
-            WorkspaceResolutionSurface::Landing => match self.model.answer_landing_step(result) {
-                Some(Ok(resolved)) => self.adopt_found_landing(resolved),
-                Some(Err(error)) => self.model.say_at_landing(error),
-                None => {}
+            WorkspaceResolutionSurface::Landing => match result {
+                Ok(resolved) => self.adopt_found_landing(resolved),
+                Err(error) => self.model.say_at_landing(error),
             },
-            WorkspaceResolutionSurface::WorkspacePicker => {
-                let chosen = self.resolution.take_chosen_workspace(request_id);
-                match result {
-                    Ok(resolved) => {
-                        self.adopt_resolved_landing(resolved);
-                        if let Some(chosen) = chosen {
-                            return self.remember_landed(chosen.landed_by);
-                        }
-                    }
-                    Err(error) => {
-                        let name = chosen.map(|chosen| {
-                            self.model
-                                .checkouts_and_paths()
-                                .workspace_name(self.model.landing_origin(), &chosen.workspace.path)
-                        });
-                        match name {
-                            Some(name) => self.model.say_at_landing(format!(
-                                "Could not open the {name} workspace: {error}"
-                            )),
-                            None => self.model.say_at_landing(error),
-                        }
-                    }
+            WorkspaceResolutionSurface::WorkspacePicker => match result {
+                Ok(resolved) => {
+                    self.adopt_resolved_landing(resolved);
+                    return landed_by.map_or_else(Vec::new, |by| self.landed_in(by));
                 }
-            }
+                Err(error) => self.model.say_at_landing(error),
+            },
             WorkspaceResolutionSurface::WorktreeList => match result {
                 Ok(resolved) => {
                     self.adopt_resolved_landing(resolved.clone());
@@ -949,7 +779,7 @@ impl Window {
                     self.adopt_resolved_landing(resolved);
                     self.show_draft();
                     self.composer.focused = true;
-                    return self.remember_landed(LandedBy::Choice);
+                    return landed_by.map_or_else(Vec::new, |by| self.landed_in(by));
                 }
                 Err(error) => self.model.say(error),
             },

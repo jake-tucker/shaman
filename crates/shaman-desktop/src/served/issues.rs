@@ -293,7 +293,7 @@ fn an_issue_is_listed_read_with_its_image_commented_on_and_a_session_begun_from_
     served.until("the Landing stands in the issue's Repository", |rt| {
         (said_by(rt, "landing-issue-words").as_deref() == Some("#7 Menu 7 wobbles")
             && rt.state.model.landing().new_worktree().is_none()
-            && !rt.state.landing_is_resolving())
+            && !rt.state.model.landing_is_resolving())
         .then_some(())
     });
     served.rt.key(KeyEvent {

@@ -310,7 +310,7 @@ fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stan
     let (mut rt, mut replies) = landed_in(fixtures::in_a_repository(&root, &root, "main"));
     let studio = Origin::Remote("studio".to_owned());
     rt.update(move |window, _| {
-        window.remember_landed(LandedBy::Choice);
+        window.landed_in(LandedBy::Choice);
         fixtures::remotes(
             window,
             vec![fixtures::remote(

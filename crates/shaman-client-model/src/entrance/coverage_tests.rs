@@ -568,7 +568,7 @@ fn renaming_a_remote_rekeys_open_session_draft_and_inflight_prompt_in_place() {
 #[track_caller]
 fn found_place(model: &mut ClientModel) -> std::path::PathBuf {
     match model.next_landing_step() {
-        Some(crate::landing::LandingStep::Resolve(request)) => request.path,
+        Some(crate::landing::LandingStep::Resolve { request, .. }) => request.path,
         other => panic!("its Server is asked, not {other:?}"),
     }
 }
@@ -619,7 +619,10 @@ fn coalesced_remote_rename_chains_and_swaps_rekey_atomically_without_clobbering(
     model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
         fp1_path.clone(),
     ));
-    act(&mut model, ReaderAct::RememberLandingWorkspace);
+    act(
+        &mut model,
+        ReaderAct::LandedIn(crate::landing::LandedBy::Choice),
+    );
     act(&mut model, ReaderAct::MoveLanding(b.clone()));
     model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(fp2_path));
 
@@ -829,7 +832,10 @@ fn coalesced_remove_and_rename_onto_removed_name_preserves_the_surviving_remote(
         model.stand_landing_in(shaman_protocol::ResolvedWorkspace::directory(
             fp2_path.clone(),
         ));
-        act(&mut model, ReaderAct::RememberLandingWorkspace);
+        act(
+            &mut model,
+            ReaderAct::LandedIn(crate::landing::LandedBy::Choice),
+        );
         model
             .drafts_mut()
             .draft_mut(DraftKey::Session(SessionReference::new(

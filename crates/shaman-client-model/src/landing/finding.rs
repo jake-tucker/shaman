@@ -18,9 +18,9 @@
 //! reach, and the first place the Landing is stood in, found or chosen, ends
 //! it: whatever is answered after that moves nothing.
 //!
-//! The rule is here. A Client asks for the next step whenever it waits on none
+//! The rule is here. A Client asks for the next step after each thing it hears
 //! ([`ClientModel::next_landing_step`]), carries it out, and hands back the
-//! answer ([`ClientModel::answer_landing_step`]).
+//! answer ([`ClientModel::take_resolution`]).
 //!
 //! [`CHOOSE_WORKSPACE`]: super::CHOOSE_WORKSPACE
 
@@ -34,7 +34,10 @@ use shaman_protocol::{
     ResolvedWorkspace, Workspace, WorkspaceId,
 };
 
-use crate::{client::ClientModel, repository_address::RepositoryAddress};
+use crate::{
+    client::ClientModel, repository_address::RepositoryAddress,
+    workspaces::WorkspaceResolutionSurface,
+};
 
 /// The Landing finding where it stands on its machine.
 #[derive(Clone, Debug)]
@@ -73,10 +76,17 @@ enum Trying {
 /// What a Client is to do next for the Landing to come to stand somewhere.
 #[derive(Clone, Debug)]
 pub enum LandingStep {
-    /// Ask the Landing's Server to resolve this.
-    Resolve(ResolveWorkspaceRequest),
-    /// Ask this machine's Server where work was last.
-    Recent(RecentWorkspaceRequest),
+    /// Ask the Landing's Server to resolve this, for
+    /// [`WorkspaceResolutionSurface::Landing`].
+    Resolve {
+        request_id: u64,
+        request: ResolveWorkspaceRequest,
+    },
+    /// Ask this machine's Server where work was last, for the same.
+    Recent {
+        request_id: u64,
+        request: RecentWorkspaceRequest,
+    },
     /// Stand the Landing here: its Server isn't to be asked.
     Stand(Box<ResolvedWorkspace>),
 }
@@ -164,18 +174,20 @@ impl ClientModel {
     }
 
     /// What to do next for the Landing to come to stand somewhere, where there
-    /// is anything: asked by a Client waiting on no answer to the last, nor on
-    /// a choice of the reader's.
+    /// is anything. A place the reader chose comes first, so nothing is while
+    /// that is awaited, nor while the last step is.
     pub fn next_landing_step(&mut self) -> Option<LandingStep> {
         let answers = self.landing_server_answers();
         let finding = self.landing.finding.as_mut()?;
         if !answers {
             finding.begin_again();
+            self.resolutions.cancel(WorkspaceResolutionSurface::Landing);
             return None;
         }
-        if finding.nowhere {
+        if finding.nowhere || self.awaits_where_to_stand() {
             return None;
         }
+        let begin = |model: &mut Self| model.resolutions.begin(WorkspaceResolutionSurface::Landing);
         let (trying, step) = match self.find_landing_place() {
             Found::NotYet => return None,
             Found::Nothing => {
@@ -197,15 +209,25 @@ impl ClientModel {
                     id: workspace.id,
                     by_directory: request.remembered_execution_directory.is_some(),
                 };
-                (trying, LandingStep::Resolve(request))
+                (
+                    trying,
+                    LandingStep::Resolve {
+                        request_id: begin(self),
+                        request,
+                    },
+                )
             }
             Found::WhereItStands => (
                 Trying::WhereItStands,
                 match self.landing.opens_in.clone() {
-                    Some(fallback) => LandingStep::Recent(RecentWorkspaceRequest { fallback }),
-                    None => {
-                        LandingStep::Resolve(self.landing.current_request(self.landing_origin()))
-                    }
+                    Some(fallback) => LandingStep::Recent {
+                        request_id: begin(self),
+                        request: RecentWorkspaceRequest { fallback },
+                    },
+                    None => LandingStep::Resolve {
+                        request_id: begin(self),
+                        request: self.landing.current_request(self.landing_origin()),
+                    },
                 },
             ),
         };
@@ -217,7 +239,7 @@ impl ClientModel {
     /// Landing has come to stand somewhere since, or the Workspace asked about
     /// is passed over for the next. Otherwise where the Landing is to stand,
     /// or why it stays where it was, to be said.
-    pub fn answer_landing_step(
+    pub(super) fn answer_landing_step(
         &mut self,
         answer: Result<ResolvedWorkspace, String>,
     ) -> Option<Result<ResolvedWorkspace, String>> {

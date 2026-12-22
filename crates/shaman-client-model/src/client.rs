@@ -197,6 +197,8 @@ pub struct ClientModel {
     opening_loading_delay: Duration,
     /// Where the Landing stands, on its Origin and on each it has left.
     pub(crate) landing: crate::landing::Landing,
+    /// What the Client awaits of a Server about where to work.
+    pub(crate) resolutions: crate::landing::Resolutions,
     /// File Change diffs fetched for the open Session, kept for as long as
     /// the Client holds it.
     file_diffs: FileDiffStore,
@@ -324,6 +326,7 @@ impl ClientModel {
         let current_workspace = current_workspace.into();
         Self {
             landing: crate::landing::Landing::at(current_workspace.path.clone()),
+            resolutions: Default::default(),
             workspace_picker: WorkspacePicker::new(current_workspace.clone()),
             worktree_picker: WorktreePicker::default(),
             directory_browser: DirectoryBrowser::default(),

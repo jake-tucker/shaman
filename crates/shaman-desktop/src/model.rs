@@ -180,7 +180,9 @@ impl Window {
         self.model.reset_pairing();
         self.close_invite();
         self.replier = None;
-        self.resolution.cancel(WorkspaceResolutionSurface::Landing);
+        self.model
+            .resolutions_mut()
+            .cancel(WorkspaceResolutionSurface::Landing);
         self.restart.clear();
         self.update.surface = crate::update::Surface::Closed;
         self.close_wsl_quietly();
@@ -370,11 +372,7 @@ impl Window {
                 request_id,
                 result,
             } => {
-                let mut asks = if origin == *self.model.resolution_origin(surface) {
-                    self.take_resolution(surface, request_id, result)
-                } else {
-                    Vec::new()
-                };
+                let mut asks = self.take_resolution(&origin, surface, request_id, result);
                 asks.extend(self.listing_asks());
                 return asks;
             }
@@ -1261,11 +1259,7 @@ impl Window {
         if !self.model.workspace_picker().is_open() {
             self.pickers.workspace_menu = None;
         }
-        self.resolution
-            .landing_moved()
-            .into_iter()
-            .map(|surface| Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(surface)))
-            .collect()
+        self.let_go_of_resolutions(LettingGo::LandingMoved)
     }
 
     /// The listings the Sidebar and the notification tracker wait on, handed over once.
@@ -1729,7 +1723,7 @@ impl Window {
         self.sync_composer_skills_and_completion();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
-            landing: self.model.landing_place(self.workspace_landed_in()),
+            landing: self.model.landing_place(),
         }));
         let submitted = applied.submitted;
         let mut asks = owed::owed(applied);

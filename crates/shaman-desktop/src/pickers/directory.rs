@@ -139,7 +139,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         );
     }
     if window
-        .resolution
+        .model
+        .resolutions()
         .is_pending(WorkspaceResolutionSurface::MoveWorkspace)
     {
         body.push(
@@ -677,7 +678,8 @@ impl Window {
     /// `TextList` `Browse…` button when opened from one, or closes back to the composer otherwise.
     pub(crate) fn escape_directory_browser(&mut self, tx: &mut Tx) {
         if self
-            .resolution
+            .model
+            .resolutions_mut()
             .cancel(WorkspaceResolutionSurface::MoveWorkspace)
         {
             self.reply(vec![Ask::Runtime(

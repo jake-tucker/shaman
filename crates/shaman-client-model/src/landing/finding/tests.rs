@@ -122,14 +122,27 @@ fn choose_machine(model: &mut ClientModel, origin: Origin) {
 /// The reader chooses `workspace`, on the machine the Landing stands on.
 fn choose_workspace(model: &mut ClientModel, workspace: Workspace) {
     stand(model, workspace);
-    act(model, ReaderAct::RememberLandingWorkspace);
+    act(model, ReaderAct::LandedIn(crate::landing::LandedBy::Choice));
+}
+
+/// What the last step's Server answers comes to.
+fn answer(
+    model: &mut ClientModel,
+    answer: Result<ResolvedWorkspace, String>,
+) -> Option<Result<ResolvedWorkspace, String>> {
+    let surface = WorkspaceResolutionSurface::Landing;
+    let asked = model.resolutions().awaited(surface)?;
+    let origin = model.landing_origin().clone();
+    model
+        .take_resolution(&origin, surface, asked, answer)
+        .map(|resolved| resolved.result)
 }
 
 /// The directory the next step asks the Landing's Server to resolve.
 #[track_caller]
 fn asks(model: &mut ClientModel) -> PathBuf {
     match model.next_landing_step() {
-        Some(LandingStep::Resolve(request)) => request.path,
+        Some(LandingStep::Resolve { request, .. }) => request.path,
         other => panic!("its Server is asked, not {other:?}"),
     }
 }
@@ -137,8 +150,7 @@ fn asks(model: &mut ClientModel) -> PathBuf {
 #[track_caller]
 fn finds(model: &mut ClientModel, workspace: &Workspace) {
     assert_eq!(asks(model), workspace.path);
-    let found = model
-        .answer_landing_step(Ok(resolved(workspace.clone())))
+    let found = answer(model, Ok(resolved(workspace.clone())))
         .expect("the Landing stands there")
         .expect("it is no refusal");
     model.adopt_landing(found);
@@ -301,7 +313,7 @@ fn one_gone_or_refused_is_passed_over_for_the_next() {
     );
     list_sessions(&mut model, &studio(), vec!["stale", "atlas"]);
     assert_eq!(asks(&mut model), refused.path);
-    assert!(model.answer_landing_step(Err("no".to_owned())).is_none());
+    assert!(answer(&mut model, Err("no".to_owned())).is_none());
 
     assert_eq!(asks(&mut model), stale.path);
     let mut unavailable = resolved(stale);
@@ -310,7 +322,7 @@ fn one_gone_or_refused_is_passed_over_for_the_next() {
     };
     // It was worked in here before, so the directory asked for may be what is
     // gone, and it is stood in as the picker would stand it.
-    let answered = model.answer_landing_step(Ok(unavailable));
+    let answered = answer(&mut model, Ok(unavailable));
     assert!(answered.is_some());
 
     // Never worked in by this Client, it is the Workspace that is gone.
@@ -323,7 +335,7 @@ fn one_gone_or_refused_is_passed_over_for_the_next() {
     unavailable.execution_status = ExecutionDirectoryStatus::Unavailable {
         reason: "gone".to_owned(),
     };
-    assert!(model.answer_landing_step(Ok(unavailable)).is_none());
+    assert!(answer(&mut model, Ok(unavailable)).is_none());
     finds(&mut model, &atlas);
 }
 
@@ -335,7 +347,7 @@ fn a_machine_out_of_reach_settles_once_it_answers_whatever_it_said_before() {
     list(&mut model, &studio(), vec![there.clone()]);
     asks(&mut model);
     // Refused with the connection, before its loss is known.
-    assert!(model.answer_landing_step(Err("lost".to_owned())).is_none());
+    assert!(answer(&mut model, Err("lost".to_owned())).is_none());
     catalog(
         &mut model,
         &studio(),
@@ -352,14 +364,14 @@ fn a_machine_out_of_reach_settles_once_it_answers_whatever_it_said_before() {
 fn nothing_is_begun_until_it_is_found_and_a_choice_meanwhile_wins() {
     let mut model = standing_in(cloned("widget", WIDGET));
     choose_machine(&mut model, studio());
-    assert!(model.landing_place(None).resolving.is_some());
+    assert!(model.landing_place().resolving.is_some());
     let there = cloned("there", WIDGET);
     list(&mut model, &studio(), vec![there.clone()]);
     asks(&mut model);
 
     stand(&mut model, directory("chosen"));
-    assert!(model.landing_place(None).resolving.is_none());
-    assert!(model.answer_landing_step(Ok(resolved(there))).is_none());
+    assert!(model.landing_place().resolving.is_none());
+    assert!(answer(&mut model, Ok(resolved(there))).is_none());
     assert_eq!(model.landing().workspace().path, root().join("chosen"));
     assert!(model.next_landing_step().is_none());
 }
@@ -516,7 +528,7 @@ fn on_studio() -> LandingMachine {
 fn opens_where_work_was(model: &mut ClientModel) {
     assert!(model.landing().is_opening());
     assert_eq!(*model.landing_origin(), Origin::Local);
-    let Some(LandingStep::Recent(request)) = model.next_landing_step() else {
+    let Some(LandingStep::Recent { request, .. }) = model.next_landing_step() else {
         panic!("this machine's Server says where work was last");
     };
     assert_eq!(request.fallback, root());
@@ -527,7 +539,7 @@ fn a_client_with_no_directory_of_its_own_opens_where_work_was_last() {
     let (mut model, moved) = opening(Vec::new(), LandingMachine::ThisMachine, &[]);
     assert!(!moved);
     opens_where_work_was(&mut model);
-    let found = model.answer_landing_step(Ok(resolved(directory("atlas"))));
+    let found = answer(&mut model, Ok(resolved(directory("atlas"))));
     model.adopt_landing(found.expect("it opens there").expect("it is no refusal"));
     assert!(!model.landing().is_opening());
 
@@ -535,13 +547,11 @@ fn a_client_with_no_directory_of_its_own_opens_where_work_was_last() {
     let (mut model, _) = opening(Vec::new(), LandingMachine::ThisMachine, &[]);
     opens_where_work_was(&mut model);
     assert_eq!(
-        model
-            .answer_landing_step(Err("no".to_owned()))
-            .map(Result::err),
+        answer(&mut model, Err("no".to_owned())).map(Result::err),
         Some(Some("no".to_owned()))
     );
     assert_eq!(model.landing().execution_directory(), Some(root()));
-    assert!(model.landing_place(None).resolving.is_none());
+    assert!(model.landing_place().resolving.is_none());
 }
 
 #[test]
@@ -555,7 +565,7 @@ fn a_client_opens_on_this_machine_in_the_workspace_last_chosen_there_or_where_wo
     // It is gone, which is no error.
     let (mut model, _) = opening(Vec::new(), LandingMachine::ThisMachine, &chosen);
     asks(&mut model);
-    assert!(model.answer_landing_step(Err("gone".to_owned())).is_none());
+    assert!(answer(&mut model, Err("gone".to_owned())).is_none());
     opens_where_work_was(&mut model);
     assert_eq!(model.composer_line(), None);
 }
@@ -580,7 +590,7 @@ fn a_client_opens_on_the_remote_last_chosen_whatever_it_is_called_now() {
     // Its Workspace gone, or none chosen there, it goes on by the rule.
     let (mut model, _) = opening(vec![paired("studio", &key("studio"))], on_studio(), &chosen);
     asks(&mut model);
-    assert!(model.answer_landing_step(Err("gone".to_owned())).is_none());
+    assert!(answer(&mut model, Err("gone".to_owned())).is_none());
     list(&mut model, &studio(), Vec::new());
     list_sessions(&mut model, &studio(), vec!["atlas"]);
     finds(&mut model, &directory("atlas"));

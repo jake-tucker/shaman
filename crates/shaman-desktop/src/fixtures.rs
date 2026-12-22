@@ -923,7 +923,8 @@ pub(crate) fn landing_in_repository(window: &mut Window) {
 /// The window's Landing stands in the Worktree at `root`, on `branch`, as its Server resolved it.
 pub(crate) fn landing_in(window: &mut Window, root: &std::path::Path, branch: &str) {
     window
-        .resolution
+        .model
+        .resolutions_mut()
         .cancel(shaman_client_model::workspaces::WorkspaceResolutionSurface::Landing);
     window
         .model

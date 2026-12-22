@@ -21,7 +21,7 @@ use shaman_client_model::entrance::{
     SemanticSessionCommand,
 };
 use shaman_client_model::keys::FocusedSurface;
-use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy};
+use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy, LandingChosen};
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
@@ -368,7 +368,8 @@ impl Window {
                         .unwrap_or_else(|| landing.workspace().path.clone()),
                 };
                 let request_id = self
-                    .resolution
+                    .model
+                    .resolutions_mut()
                     .begin(WorkspaceResolutionSurface::WorktreeList);
                 self.model.worktree_picker_mut().error = None;
                 self.model.worktree_picker_mut().loading = true;
@@ -455,7 +456,7 @@ impl Window {
             WorkspaceResolutionSurface::MovePicker,
             WorkspaceResolutionSurface::MoveWorkspace,
         ] {
-            if self.resolution.cancel(surface) {
+            if self.model.resolutions_mut().cancel(surface) {
                 asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
                     surface,
                 )));
@@ -492,7 +493,7 @@ impl Window {
             WorkspaceResolutionSurface::MovePicker,
             WorkspaceResolutionSurface::MoveWorkspace,
         ] {
-            if self.resolution.cancel(surface) {
+            if self.model.resolutions_mut().cancel(surface) {
                 asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
                     surface,
                 )));
@@ -545,7 +546,8 @@ impl Window {
                     self.model.worktree_picker_mut().close();
                 }
                 if self
-                    .resolution
+                    .model
+                    .resolutions_mut()
                     .cancel(WorkspaceResolutionSurface::MoveWorkspace)
                 {
                     asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
@@ -607,7 +609,7 @@ impl Window {
                 .say("Start a new session before choosing a worktree".to_owned());
             return;
         }
-        if self.landing_is_resolving() {
+        if self.model.landing_is_resolving() {
             return;
         }
         if self.model.landing_stands_nowhere() {
@@ -637,7 +639,8 @@ impl Window {
                 .unwrap_or_else(|| landing.workspace().path.clone()),
         };
         let request_id = self
-            .resolution
+            .model
+            .resolutions_mut()
             .begin(WorkspaceResolutionSurface::WorktreeList);
         self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             origin: self.model.landing_origin().clone(),
@@ -655,7 +658,10 @@ impl Window {
         self.close_pickers_and_focus_composer();
         self.close_issues_quietly();
         let mut asks = self.leave_for_landing();
-        let request_id = self.resolution.begin(WorkspaceResolutionSurface::Sidekick);
+        let request_id = self
+            .model
+            .resolutions_mut()
+            .begin(WorkspaceResolutionSurface::Sidekick);
         asks.push(Ask::Runtime(RuntimeRequest::ResolveSidekickWorkspace {
             origin: self.model.landing_origin().clone(),
             request_id,
@@ -684,19 +690,17 @@ impl Window {
     ) {
         self.close_pickers_and_focus_composer();
         let mut asks = self.leave_for_landing();
-        let origin = self.model.landing_origin().clone();
-        if self.model.why_browsing_not_allowed(&origin).is_some() {
-            // Its Server is not to be asked what stands there: the Workspace is stood in as it lists it.
-            self.reply(asks);
-            let place = self.model.workspace_as_listed(workspace);
-            self.resolution.landed();
-            self.adopt_resolved_landing(place);
-            let asks = self.remember_landed(landed_by);
-            self.reply(asks);
-            self.show_draft();
-            return;
-        }
-        let request_id = self.resolution.begin_workspace_choice(workspace, landed_by);
+        let request_id = match self.model.choose_landing_workspace(workspace, landed_by) {
+            LandingChosen::Stand(place) => {
+                self.reply(asks);
+                self.adopt_resolved_landing(*place);
+                let asks = self.landed_in(landed_by);
+                self.reply(asks);
+                self.show_draft();
+                return;
+            }
+            LandingChosen::Resolve { request_id } => request_id,
+        };
         asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             origin: self.model.landing_origin().clone(),
             surface: WorkspaceResolutionSurface::WorkspacePicker,
@@ -763,7 +767,8 @@ impl Window {
                 };
                 self.model.worktree_picker_mut().loading = true;
                 let request_id = self
-                    .resolution
+                    .model
+                    .resolutions_mut()
                     .begin(WorkspaceResolutionSurface::WorktreeSelection);
                 self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
                     origin: self.model.landing_origin().clone(),
@@ -864,7 +869,7 @@ impl Window {
             WorkspaceResolutionSurface::MovePicker,
             WorkspaceResolutionSurface::MoveWorkspace,
         ] {
-            if self.resolution.cancel(surface) {
+            if self.model.resolutions_mut().cancel(surface) {
                 asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
                     surface,
                 )));
@@ -892,7 +897,7 @@ impl Window {
             path: snapshot.session.workspace.path.clone(),
         };
         let surface = WorkspaceResolutionSurface::MovePicker;
-        let request_id = self.resolution.begin(surface);
+        let request_id = self.model.resolutions_mut().begin(surface);
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             origin,
             surface,
@@ -919,7 +924,7 @@ impl Window {
             WorkspaceResolutionSurface::MovePicker,
             WorkspaceResolutionSurface::MoveWorkspace,
         ] {
-            if self.resolution.cancel(surface) {
+            if self.model.resolutions_mut().cancel(surface) {
                 asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
                     surface,
                 )));
@@ -1012,7 +1017,7 @@ impl Window {
         request: ResolveWorkspaceRequest,
     ) {
         let surface = WorkspaceResolutionSurface::MoveWorkspace;
-        let request_id = self.resolution.begin(surface);
+        let request_id = self.model.resolutions_mut().begin(surface);
         self.reply(vec![Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             origin,
             surface,

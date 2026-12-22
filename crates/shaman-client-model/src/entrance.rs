@@ -350,10 +350,9 @@ pub enum ReaderAct {
     /// The machine the Landing stands on is the one the reader just chose in
     /// a list of machines, which its own Server is to remember.
     RememberLandingMachine,
-    /// The Workspace the Landing stands in is the one the reader just chose
-    /// ([`LandedBy::Choice`](crate::landing::LandedBy::Choice)), which its own
-    /// Server is to remember.
-    RememberLandingWorkspace,
+    /// The Landing has come to stand in the Workspace this put it in, which
+    /// its own Server is to remember where the reader chose it.
+    LandedIn(crate::landing::LandedBy),
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works.
     LeaveWorktreeIntent,
@@ -1321,9 +1320,10 @@ impl ClientModel {
             ReaderAct::RememberLandingMachine => {
                 Applied::remembering(self.remember_landing_machine())
             }
-            ReaderAct::RememberLandingWorkspace => {
+            ReaderAct::LandedIn(crate::landing::LandedBy::Choice) => {
                 Applied::remembering(self.remember_landing_workspace())
             }
+            ReaderAct::LandedIn(crate::landing::LandedBy::Beginning) => Applied::default(),
             ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
             ReaderAct::MoveTo {
                 session,

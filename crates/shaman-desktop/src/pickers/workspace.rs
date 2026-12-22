@@ -231,7 +231,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         );
     }
     if window
-        .resolution
+        .model
+        .resolutions()
         .is_pending(WorkspaceResolutionSurface::MoveWorkspace)
     {
         body.push(
@@ -651,7 +652,8 @@ impl Window {
             self.model.workspace_picker_mut().close();
             self.pickers.workspace_search.focused = false;
             if self
-                .resolution
+                .model
+                .resolutions_mut()
                 .cancel(WorkspaceResolutionSurface::MoveWorkspace)
             {
                 self.reply(vec![Ask::Runtime(

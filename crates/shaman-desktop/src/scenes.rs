@@ -87,8 +87,8 @@ pub(crate) const SCENES: &[Scene] = &[
         listed(w);
         fixtures::landing_in_repository(w);
         let chosen = shaman_protocol::Workspace::directory(fixtures::workspace().join("api"));
-        w.resolution
-            .begin_workspace_choice(chosen, shaman_client_model::landing::LandedBy::Choice);
+        w.model
+            .choose_landing_workspace(chosen, shaman_client_model::landing::LandedBy::Choice);
     }),
     // A window just attached, its Server yet to say where it opens: no Workspace to name, the Spinner alone.
     ("landing-opening", |w| {

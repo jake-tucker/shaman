@@ -8586,7 +8586,7 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
     let mut machine = None;
     let mut workspace = None;
     let mut trailing = Vec::new();
-    for reading in state.model.landing_readings(state.resolving_workspace()) {
+    for reading in state.model.landing_readings() {
         let press = reading.press();
         let said = |text: String| match press {
             Some(press) => ExecutionReading::pressable(text, press),
@@ -8930,7 +8930,7 @@ fn render_landing(
     record_readings(state, execution_row, panel.x, presses);
     // The Spinner that line carries for a Workspace still resolving turns
     // only while the presentation tick runs.
-    if state.resolving_workspace().is_some()
+    if state.model.resolving_workspace().is_some()
         || state.model.landing_is_being_found() && state.model.landing_server_answers()
     {
         state.session_animation_on_screen.set(true);

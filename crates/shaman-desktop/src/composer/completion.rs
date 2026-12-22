@@ -1496,7 +1496,7 @@ impl Window {
         if self.model.open().is_loading() {
             return None;
         }
-        if self.landing_is_resolving() {
+        if self.model.landing_is_resolving() {
             return None;
         }
         let shaman_client_model::client::AgentInView::Selected(selection) =

@@ -1053,7 +1053,7 @@ fn worktree_selector_refuses_when_session_open_and_ignores_while_workspace_resol
     // On Landing while a chosen Workspace is resolving: Choose worktree opens nothing.
     let (mut rt, mut replies) = on_repository_landing();
     rt.update(|w, tx| {
-        w.resolution.begin_workspace_choice(
+        w.model.choose_landing_workspace(
             Workspace::directory(home_dir().join("pending")),
             shaman_client_model::landing::LandedBy::Choice,
         );

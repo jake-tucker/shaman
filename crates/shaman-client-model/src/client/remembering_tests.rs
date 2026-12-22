@@ -36,7 +36,10 @@ fn a_machine_and_a_workspace_are_remembered_by_what_a_rename_leaves_alone() {
     let stands = ResolvedWorkspace::directory(root().join("widget"));
     model.adopt_landing(stands.clone());
     assert_eq!(
-        remembers(&mut model, ReaderAct::RememberLandingWorkspace),
+        remembers(
+            &mut model,
+            ReaderAct::LandedIn(crate::landing::LandedBy::Choice)
+        ),
         LandingChoice::Workspace(LandingWorkspace {
             machine,
             workspace_id: stands.workspace.id,

@@ -86,7 +86,7 @@ fn preparing() -> (
     let intent = intent();
     model.landing_mut().set_new_worktree(Some(intent.clone()));
     write(&mut model, "begin");
-    let landing = model.landing_place(None);
+    let landing = model.landing_place();
     let applied = act(
         &mut model,
         ReaderAct::Submit {
@@ -198,7 +198,7 @@ fn the_readings_are_the_workspace_then_its_checkout_state_then_a_pending_intent(
     let mut model = model();
     model.adopt_landing(in_a_repository(root(), &root().join("crates"), "main"));
     model.landing_mut().set_new_worktree(Some(intent()));
-    let readings = model.landing_readings(None);
+    let readings = model.landing_readings();
     let kinds: Vec<_> = readings
         .iter()
         .map(|reading| match reading {
@@ -235,7 +235,8 @@ fn the_machine_leads_and_a_workspace_resolving_is_named_alone() {
     let mut model = model();
     act(&mut model, ReaderAct::MoveLanding(studio()));
     let chosen = Workspace::directory(PathBuf::from("/studio/chosen"));
-    let readings = model.landing_readings(Some(&chosen));
+    let _ = model.choose_landing_workspace(chosen.clone(), LandedBy::Choice);
+    let readings = model.landing_readings();
     assert_eq!(readings[0], machine(&studio(), "On studio"));
     assert!(
         matches!(&readings[1], LandingReading::Workspace { workspace, .. } if workspace.path == chosen.path)
@@ -277,17 +278,17 @@ fn the_machine_is_said_first_while_there_is_another_to_choose_whatever_the_landi
         (gone, None),
         (
             ResolvedWorkspace::directory(root().to_path_buf()),
-            Some(&chosen),
+            Some(chosen),
         ),
     ] {
         let mut model = model();
         model.adopt_landing(stood);
-        let alone = model.landing_readings(wait).len();
+        if let Some(chosen) = &wait {
+            let _ = model.choose_landing_workspace(chosen.clone(), LandedBy::Choice);
+        }
+        let alone = model.landing_readings().len();
         assert!(
-            !matches!(
-                model.landing_readings(wait)[0],
-                LandingReading::Machine { .. }
-            ),
+            !matches!(model.landing_readings()[0], LandingReading::Machine { .. }),
             "with none paired there is nothing to say: {wait:?}"
         );
 
@@ -300,7 +301,7 @@ fn the_machine_is_said_first_while_there_is_another_to_choose_whatever_the_landi
             (RemoteStatus::Ahead, false),
         ] {
             hear(&mut model, &[("studio", status)]);
-            let readings = model.landing_readings(wait);
+            let readings = model.landing_readings();
             assert_eq!(
                 readings[0] == machine(&Origin::Local, "This machine"),
                 said,
@@ -316,7 +317,7 @@ fn a_landing_on_a_remote_says_so_though_none_is_left_to_choose() {
     let mut model = model();
     act(&mut model, ReaderAct::MoveLanding(studio()));
     assert!(!model.remotes().offers_machines());
-    let readings = model.landing_readings(None);
+    let readings = model.landing_readings();
     assert_eq!(readings[0], machine(&studio(), "On studio"));
     assert_eq!(readings[0].press(), Some(SemanticCommandId::ConnectOpen));
 }
@@ -331,7 +332,7 @@ fn a_landing_that_stands_nowhere_says_its_machine_and_to_choose_a_workspace() {
     finding::tests::list(&mut model, &studio(), Vec::new());
     finding::tests::list_sessions(&mut model, &studio(), Vec::new());
     assert!(model.next_landing_step().is_none());
-    let readings = model.landing_readings(None);
+    let readings = model.landing_readings();
     assert_eq!(
         readings,
         [
@@ -393,7 +394,7 @@ fn a_prompt_waits_where_a_remote_has_yet_to_say_where_it_would_begin() {
     act(&mut model, ReaderAct::MoveLanding(studio()));
     write(&mut model, "mend the gate");
     let send = |model: &mut ClientModel| {
-        let landing = model.landing_place(None);
+        let landing = model.landing_place();
         act(
             model,
             ReaderAct::Submit {
@@ -430,7 +431,7 @@ fn nowhere_to_begin_and_an_unavailable_directory_say_so() {
     nowhere.execution_directory = None;
     model.adopt_landing(nowhere);
     assert_eq!(
-        model.landing_readings(None).last(),
+        model.landing_readings().last(),
         Some(&LandingReading::ChooseWorkingCopy)
     );
     let mut gone = ResolvedWorkspace::directory(root().to_path_buf());
@@ -438,7 +439,7 @@ fn nowhere_to_begin_and_an_unavailable_directory_say_so() {
         reason: "gone".to_owned(),
     };
     model.adopt_landing(gone);
-    assert_eq!(model.landing_readings(None)[1], LandingReading::Unavailable);
+    assert_eq!(model.landing_readings()[1], LandingReading::Unavailable);
 }
 
 #[test]
@@ -656,7 +657,7 @@ fn words_written_stand_over_the_issues_own_and_a_worktree_is_named_from_both() {
     let start = start_from_issue("The menu wobbles");
     model.begin_from_issue(&start);
     write(&mut model, "Only the top one");
-    let landing = model.landing_place(None);
+    let landing = model.landing_place();
     let ClientTransition::PrepareCheckout { request, .. } = act(
         &mut model,
         ReaderAct::Submit {

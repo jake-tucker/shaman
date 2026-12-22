@@ -16,8 +16,10 @@
 //! - Moving the Landing finds it a Workspace to stand in on the Server it
 //!   moves to ([`finding`]).
 //!
-//! Which resolution a Client is waiting on, and the pickers that choose where
-//! to go, are still each Client's own.
+//! - What a Client awaits of a Server about where to work is kept here too,
+//!   with what each answer comes to ([`Resolutions`]).
+//!
+//! The pickers that choose where to go are still each Client's own.
 
 use std::{
     collections::HashMap,
@@ -43,12 +45,14 @@ use crate::{
 };
 
 pub(crate) mod finding;
+mod resolving;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use finding::LandingStep;
 pub(crate) use finding::is_nowhere;
 use finding::{Finding, Way, nowhere};
+pub use resolving::{LandingChosen, Resolutions, Resolved};
 
 /// What the Landing says where it stands nowhere on its machine
 /// ([`ClientModel::landing_stands_nowhere`]).
@@ -766,8 +770,7 @@ impl Landing {
 /// What put the Landing in a Workspace whose Server is asked to resolve it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LandedBy {
-    /// The reader chose it as where to begin, which is remembered
-    /// ([`ReaderAct::RememberLandingWorkspace`](crate::entrance::ReaderAct::RememberLandingWorkspace)).
+    /// The reader chose it as where to begin, which is remembered.
     Choice,
     /// It is where the issue or pull request the reader begins from belongs,
     /// which is not.
@@ -839,10 +842,11 @@ impl ClientModel {
     }
 
     /// Where the Landing stands, as the model is handed it for a Prompt
-    /// submitted from it, `chosen` being a Workspace its Server has yet to
-    /// resolve, by the name a reader knows it by.
-    pub fn landing_place(&self, chosen: Option<&Workspace>) -> LandingPlace {
-        let resolving = chosen
+    /// submitted from it, naming a Workspace chosen that its Server has yet to
+    /// resolve as a reader knows it.
+    pub fn landing_place(&self) -> LandingPlace {
+        let resolving = self
+            .resolving_workspace()
             .map(|workspace| {
                 self.checkouts_and_paths()
                     .workspace_name(self.landing_origin(), &workspace.path)
@@ -1004,8 +1008,8 @@ impl ClientModel {
     /// Landing stands on, where it says so
     /// ([`Self::landing_says_its_machine`]), then the Workspace by its
     /// presented root, or the way to choose one where the Landing stands
-    /// nowhere. While its Server has yet to resolve the Workspace `chosen`,
-    /// they name it alone, and while one is still being found they name none:
+    /// nowhere. While its Server has yet to resolve the Workspace chosen, they
+    /// name it alone, and while one is still being found they name none:
     /// that it is, or nothing where that Server is out of reach, which is said
     /// elsewhere.
     /// Otherwise they go on: `unavailable` where the Execution Directory cannot
@@ -1014,10 +1018,7 @@ impl ClientModel {
     /// intent, said only where there is a Repository to make it in and until it
     /// has been carried out. With no directory to begin in, the intent, or the
     /// way to choose a working copy.
-    pub fn landing_readings<'a>(
-        &'a self,
-        chosen: Option<&'a Workspace>,
-    ) -> Vec<LandingReading<'a>> {
+    pub fn landing_readings(&self) -> Vec<LandingReading<'_>> {
         let origin = self.landing_origin();
         let known = self.checkouts_and_paths();
         let label = |workspace: &Workspace| {
@@ -1035,7 +1036,7 @@ impl ClientModel {
                     .map_or_else(|| THIS_MACHINE.to_owned(), |name| format!("On {name}")),
             });
         }
-        if let Some(workspace) = chosen {
+        if let Some(workspace) = self.resolving_workspace() {
             readings.push(LandingReading::Workspace {
                 workspace,
                 label: label(workspace),
