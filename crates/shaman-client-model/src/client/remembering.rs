@@ -6,7 +6,7 @@ use shaman_protocol::{LandingChoice, LandingMachine, LandingMemory, LandingWorks
 use super::ClientModel;
 use crate::{
     entrance::{Applied, ClientTransition},
-    landing::finding::Way,
+    landing::place::Way,
     remotes::RemoteLeftReason,
 };
 

@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use shaman_protocol::{
-    LandingChoice, LandingMachine, LandingMemory, LandingWorkspace, PeerCapability, Remote,
-    RemoteStatus, Repository, RepositoryId, RepositoryLocation, SessionId, SessionListItem,
-    SourceControlAvailability, SourceControlCapabilities, WorkspaceListing,
+    ExecutionDirectoryStatus, LandingChoice, LandingMachine, LandingMemory, LandingWorkspace,
+    PeerCapability, Remote, RemoteStatus, Repository, RepositoryId, RepositoryLocation, SessionId,
+    SessionListItem, SourceControlAvailability, SourceControlCapabilities, WorkspaceListing,
     WorkspaceListingRevision, WorkspacePaths, WorkspaceUnavailability,
 };
 

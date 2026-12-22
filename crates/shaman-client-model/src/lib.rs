@@ -116,7 +116,7 @@ pub mod remote_access;
 pub mod remote_edit;
 pub mod remotes;
 pub mod rename_dialog;
-mod repository_address;
+pub mod repository_address;
 pub mod session;
 pub mod settings;
 pub mod sidebar;

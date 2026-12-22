@@ -16,7 +16,7 @@ use crate::{
     destination::DestinationPurpose,
     draft::{DraftKey, LeftBehind},
     entrance::{Applied, ClientTransition},
-    landing::finding::Way,
+    landing::place::Way,
     moves::move_pending_acknowledgement,
     submission::ProvisionalSession,
 };

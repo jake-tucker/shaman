@@ -45,13 +45,15 @@ use crate::{
 };
 
 pub(crate) mod finding;
+pub mod place;
 mod resolving;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub use finding::LandingStep;
 pub(crate) use finding::is_nowhere;
-use finding::{Finding, Way, nowhere};
+use finding::nowhere;
+use place::{Finding, Way};
 pub use resolving::{LandingChosen, Resolutions, Resolved};
 
 /// What the Landing says where it stands nowhere on its machine

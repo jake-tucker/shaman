@@ -29,7 +29,7 @@ use crate::{
     events::{ManagedEvent, RecoveryStatus, SessionEvent},
     file_diffs::{DiffLayout, DiffSheet, FileDiffStore},
     keys::{ComposerMode, FocusedSurface, KeySurface, Keys},
-    landing::finding::Way,
+    landing::place::Way,
     landing_memory::RememberedLanding,
     listing::SessionListRequest,
     model_picker::{
