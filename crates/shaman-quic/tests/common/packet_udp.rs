@@ -279,7 +279,7 @@ async fn verified_leg_with_size_check(
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT)
         .with_udp_check_interval(interval)
         .with_udp_size_recheck(size_recheck);
-    let mut wait = packets.wait(&server).await.unwrap();
+    let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &server).await;
     let (mut left, mut right) =
         tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
             packets.accept(&server, wait.reach().await.unwrap()).await
@@ -484,7 +484,7 @@ async fn hostname_udp_resolves_both_families_with_a_proxied_websocket() {
             let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
             let caller = PacketDialer::new(&proxied, &fixture.address, TEST_TIMEOUT)
                 .with_udp_check_interval(Duration::from_millis(150));
-            let mut wait = packets.wait(&server).await.unwrap();
+            let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &server).await;
             let (left, mut right) =
                 tokio::try_join!(caller.join(&peer, server.fingerprint()), async {
                     packets.accept(&server, wait.reach().await.unwrap()).await
@@ -610,7 +610,7 @@ async fn with_subscription(
         .with_udp_check_interval(check_interval)
         .with_udp_size_recheck(size_recheck);
     let mut joins = RelayJoins {
-        wait: packets.wait(&signer).await.unwrap(),
+        wait: super::packet_fixture::wait_at(&fixture.relay, &packets, &signer).await,
         packets,
         server: &signer,
         peer: &peer,
@@ -938,7 +938,7 @@ async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(Automa
             // The relay allows eight echo inputs per second, two per round
             // trip. Include the initial validation even on a busy runner.
             .with_udp_check_interval(Duration::from_millis(350));
-        let mut wait = packets.wait(&signer).await.unwrap();
+        let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &signer).await;
         let (left, right) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
             packets.accept(&signer, wait.reach().await.unwrap()).await
         })

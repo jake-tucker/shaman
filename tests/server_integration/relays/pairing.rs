@@ -2968,6 +2968,26 @@ async fn a_relay_carries_nothing_of_a_remote_in_view_but_the_pinned_tls() {
 /// well past any pause a busy test machine takes.
 const KEEPALIVE: (Duration, Duration) = (Duration::from_millis(50), Duration::from_millis(500));
 
+/// Waits until `catalog`, a Remote's, has the Remote's Sessions. Where a
+/// handshake is given little time, a busy machine may take more than one try,
+/// and the catalog says so first.
+async fn until_reconciled(catalog: &mut shaman::managed_client::SessionCatalogSubscription) {
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            match crate::server_integration::next_session_catalog_event(catalog).await {
+                Some(ManagedEvent::SessionCatalogReconciled(_)) => return,
+                Some(ManagedEvent::RemoteFailed { status, message }) => {
+                    panic!("the Remote failed for good: {status:?}: {message}")
+                }
+                Some(_) => {}
+                None => panic!("the Remote's catalog ended"),
+            }
+        }
+    })
+    .await
+    .expect("the Remote's catalog comes in time");
+}
+
 /// Waits until `catalog`, a Remote's, says the Remote went away and is being
 /// tried again, past whatever it says before.
 pub(super) async fn until_recovering(
@@ -3029,10 +3049,7 @@ async fn a_remote_silent_behind_a_relay_that_answers_reads_unreachable_and_answe
         .client
         .outlook(Outlook::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
-    assert!(matches!(
-        next_catalog_event(&mut catalog).await,
-        Some(ManagedEvent::SessionCatalogReconciled(_))
-    ));
+    until_reconciled(&mut catalog).await;
 
     // The Serving Server lets go of the very join that carried the Remote
     // in view, not merely of another it took up as it was tried again.
@@ -3122,10 +3139,7 @@ async fn a_relay_carrying_only_empty_frames_and_taking_in_nothing_is_found_silen
         .client
         .outlook(Outlook::Remote(REMOTE.to_owned()))
         .subscribe_catalog();
-    assert!(matches!(
-        next_catalog_event(&mut catalog).await,
-        Some(ManagedEvent::SessionCatalogReconciled(_))
-    ));
+    until_reconciled(&mut catalog).await;
 
     interception.starving.send_replace(true);
     until_recovering(&mut catalog).await;
@@ -3596,7 +3610,13 @@ async fn a_remote_reached_through_a_relay_alone_refuses_its_peers_server_adminis
 /// afresh.
 #[tokio::test]
 async fn requests_waiting_on_a_joined_stream_that_drops_fail_at_once() {
-    let mut paired = PairedThrough::start("relay-pairing-waiting-dropped").await;
+    // As many as open the streams that fill the join.
+    const ASKED: usize = 100;
+    let mut paired = PairedThrough::with_timings(
+        "relay-pairing-waiting-dropped",
+        relay_timings().with_remote_requests_at_once(ASKED),
+    )
+    .await;
     let workspace = tempfile::tempdir().expect("create a Workspace on the workstation");
     let api = RemoteApi::of(&paired.laptop);
     let session = api.begin_session(workspace.path()).await;
@@ -3604,22 +3624,37 @@ async fn requests_waiting_on_a_joined_stream_that_drops_fail_at_once() {
     let before_joining = paired.relay.route.opened_connections();
 
     let mut streams = filled(&api, &session).await;
-    let mut waiting = Box::pin(futures_util::future::join_all(
-        (0..30).map(|_| api.health()),
-    ));
+    // One more than may await the Remote at once is asked. That one being
+    // refused says the Server has all the others, which then have a moment to
+    // take their turn: one that came to it after the drop would rightly be
+    // answered, over the join made next.
+    let mut waiting = (0..=ASKED)
+        .map(|_| api.get("/health").send())
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    let refused = timeout(PROGRESS_DEADLINE, waiting.next())
+        .await
+        .expect("one request is answered at once")
+        .expect("one request is asked")
+        .expect("the local Server answers");
+    assert_eq!(
+        refused.json::<SessionError>().await.unwrap().code,
+        SessionErrorCode::RemoteBusy
+    );
     assert!(
-        timeout(Duration::from_millis(200), &mut waiting)
+        timeout(Duration::from_millis(200), waiting.next())
             .await
             .is_err(),
         "requests past what the joined stream carries at once wait their turn"
     );
 
     paired.relay.route.cut_opened_after(before_joining);
-    let failed = timeout(Duration::from_secs(5), waiting)
+    let failed = timeout(Duration::from_secs(5), waiting.collect::<Vec<_>>())
         .await
         .expect("the requests waiting fail at once with the join");
     assert!(
-        failed.iter().all(Result::is_err),
+        failed.iter().all(|answer| !answer
+            .as_ref()
+            .is_ok_and(|answer| answer.status().is_success())),
         "no request waiting on a join that dropped is answered over it"
     );
     for events in &mut streams {

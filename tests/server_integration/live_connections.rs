@@ -1305,12 +1305,16 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
     use shaman::tailscale::{TailscaleStatusProvider, TailscaleStatusReadError};
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
     struct CountingProvider {
         reads: AtomicUsize,
         json: Mutex<String>,
+        /// Set as the Server reads the clock and finds the wake. Reads after
+        /// it go unanswered: a refresh would replace the stale standing within
+        /// milliseconds, before a viewer is sure to have been sent it.
+        woken: Arc<AtomicBool>,
     }
 
     impl TailscaleStatusProvider for CountingProvider {
@@ -1324,6 +1328,9 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
             >,
         > {
             self.reads.fetch_add(1, Ordering::AcqRel);
+            if self.woken.load(Ordering::Acquire) {
+                return Box::pin(std::future::pending());
+            }
             let body = self.json.lock().unwrap().clone();
             Box::pin(async move { Ok(body) })
         }
@@ -1350,9 +1357,11 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
     }"#
     .to_owned();
 
+    let woken = Arc::new(AtomicBool::new(false));
     let provider = Arc::new(CountingProvider {
         reads: AtomicUsize::new(0),
         json: Mutex::new(status_json),
+        woken: Arc::clone(&woken),
     });
 
     // Injectable wall+monotonic wake clock for testing wake invalidation when
@@ -1364,6 +1373,7 @@ async fn tailscale_live_connection_match_closure_wake_without_lan_discovery_and_
     let wake_clock = SharedWakeClock(Arc::new(move || {
         let elapsed = base_mono.elapsed();
         let jump = Duration::from_secs(wake_jump.load(Ordering::Acquire));
+        woken.store(!jump.is_zero(), Ordering::Release);
         (base_wall + elapsed + jump, base_mono + elapsed)
     }));
 

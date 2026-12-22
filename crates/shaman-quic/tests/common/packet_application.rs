@@ -195,7 +195,7 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     } = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &address, TEST_TIMEOUT);
-    let mut wait = packets.wait(&signer).await.unwrap();
+    let mut wait = super::packet_fixture::wait_at(&relay, &packets, &signer).await;
     let tls = QuicTlsServerConfig::new(
         &signer,
         harness.seam.client_eligibility(),

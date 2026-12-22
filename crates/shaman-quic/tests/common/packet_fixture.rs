@@ -1,7 +1,7 @@
 //! Synthetic accounts and a loopback-only WebSocket router, separate from the live relay.
 use super::common::loopback_v4;
-use shaman_identity::CanonicalIdentity;
-use shaman_pairing::relay::v2::PqDialer;
+use shaman_identity::{CanonicalIdentity, IdentitySigner};
+use shaman_pairing::relay::{PacketDialer, PacketWait, v2::PqDialer};
 use shaman_relay::{Admission, AdmissionRule, RelayConfig, RunningRelay, ScriptedProvider};
 use std::{io, sync::Arc};
 
@@ -13,6 +13,17 @@ pub struct PacketFixture {
     pub relay: RunningRelay,
     pub ended: tokio::sync::mpsc::Receiver<()>,
     pub listener: tokio::task::JoinHandle<()>,
+}
+
+/// Waits at `relay` as `server`, and returns once a join would find it there.
+pub async fn wait_at(
+    relay: &RunningRelay,
+    packets: &PacketDialer<'_>,
+    server: &IdentitySigner,
+) -> PacketWait {
+    let wait = packets.wait(server).await.unwrap();
+    relay.until_packet_waiting(server.identity()).await;
+    wait
 }
 
 impl PacketFixture {

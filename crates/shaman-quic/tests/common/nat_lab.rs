@@ -137,7 +137,7 @@ async fn report_through_nat(case: &str, expected: Option<bool>) {
         assert_ne!(first.replace(relay), Some(relay));
         let packets = PacketDialer::new(&dialer, &fixture.address, super::TEST_TIMEOUT)
             .with_udp_check_interval(Duration::from_millis(160));
-        let mut wait = packets.wait(&server).await.unwrap();
+        let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &server).await;
         let (left, right) = tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
             packets.accept(&server, wait.reach().await.unwrap()).await
         })

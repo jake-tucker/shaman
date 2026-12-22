@@ -3458,7 +3458,14 @@ fn the_wheel_outside_the_browser_moves_what_it_is_over_and_not_the_tree() {
     let listed = drawn_titles(&application);
     let tree_before = tree(&application);
     let rows = rendered_application_rows_at(&application, WIDTH, HEIGHT);
-    let line = u16::try_from(rendered_row(&rows, &listed[0])).expect("a frame row");
+    // The newest is listed first, so which title is at the top depends on
+    // whether the clock moved on between making them.
+    let (line, top) = listed
+        .iter()
+        .map(|title| (rendered_row(&rows, title), title))
+        .min()
+        .expect("the sidebar lists its work");
+    let line = u16::try_from(line).expect("a frame row");
 
     assert_eq!(
         wheel_at(&mut application, (1, line), MouseEventKind::ScrollDown),
@@ -3467,7 +3474,7 @@ fn the_wheel_outside_the_browser_moves_what_it_is_over_and_not_the_tree() {
 
     let wheeled = drawn_titles(&application);
     assert!(
-        !wheeled.contains(&listed[0]),
+        !wheeled.contains(top),
         "the wheel over the sidebar moves its list: {listed:?} became {wheeled:?}"
     );
     assert_eq!(tree(&application), tree_before, "and never the tree");

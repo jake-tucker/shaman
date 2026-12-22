@@ -3611,7 +3611,8 @@ fn failed_attachment_upload_against_server_removes_pill_and_tray_and_reports_ref
     std::fs::write(&bad_png_path, b"\x89PNG\r\n\x1a\nCORRUPT").expect("write malformed PNG");
     let main_center = served.rt.find("main").expect("main view exists");
     served.rt.drop_files(vec![bad_png_path], Some(main_center));
-    served.pump();
+    // Draw without landing anything, as the Server may already have refused it.
+    served.rt.frame(1.0 / 60.0);
 
     assert!(
         find(&served.rt, crate::composer::attachments::TRAY_KEY).is_some(),

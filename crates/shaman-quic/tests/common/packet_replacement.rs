@@ -14,7 +14,7 @@ async fn full_relay_transmit_queue_does_not_block_direct_setup_on_the_same_endpo
     let fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
-    let mut wait = packets.wait(&signer).await.unwrap();
+    let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &signer).await;
     let (mut caller, server) = tokio::try_join!(packets.join(&peer, harness.server_pin), async {
         packets.accept(&signer, wait.reach().await.unwrap()).await
     })
@@ -76,7 +76,7 @@ async fn exercise(recover: bool) {
     let mut fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
-    let mut wait = packets.wait(&signer).await.unwrap();
+    let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &signer).await;
     let mut join = async || {
         tokio::try_join!(packets.join(&peer, harness.server_pin), async {
             packets.accept(&signer, wait.reach().await.unwrap()).await
@@ -347,7 +347,7 @@ async fn packet_lease_waits_for_peer_authentication_beyond_path_validation() {
     let fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
-    let mut wait = packets.wait(&signer).await.unwrap();
+    let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &signer).await;
     let tls = QuicTlsServerConfig::new(
         &signer,
         harness.seam.client_eligibility(),

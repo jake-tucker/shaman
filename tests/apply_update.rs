@@ -1468,6 +1468,10 @@ fn migrations(data_dir: &Path) -> Vec<String> {
     }
     let mut connection =
         diesel::SqliteConnection::establish(data_dir.join("shaman.db").to_str().unwrap()).unwrap();
+    // The running Server may be writing to it.
+    diesel::sql_query("PRAGMA busy_timeout = 5000")
+        .execute(&mut connection)
+        .unwrap();
     diesel::sql_query("SELECT version FROM __diesel_schema_migrations")
         .load::<Row>(&mut connection)
         .unwrap()

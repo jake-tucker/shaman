@@ -73,7 +73,7 @@ async fn run_isolated_pair(
                 PacketFixture::secure(server_signer.identity(), client_signer.identity()).await
             };
             let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(5));
-            let mut wait = packets.wait(&server_signer).await.unwrap();
+            let mut wait = packet_fixture::wait_at(&fixture.relay, &packets, &server_signer).await;
             let (outgoing, incoming) = tokio::try_join!(
                 packets.join(&client_signer, server_signer.fingerprint()),
                 async {

@@ -478,7 +478,7 @@ async fn seeded_nat_delivery_requires_a_timely_authenticated_round_trip() {
     let fixture = packet_fixture::PacketFixture::start(server.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(2));
-    let mut wait = packets.wait(&server).await.unwrap();
+    let mut wait = packet_fixture::wait_at(&fixture.relay, &packets, &server).await;
     let (mut caller, mut serving) =
         tokio::try_join!(packets.join(&peer, server.fingerprint()), async {
             packets.accept(&server, wait.reach().await?).await

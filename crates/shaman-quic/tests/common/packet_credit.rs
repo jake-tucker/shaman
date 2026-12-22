@@ -88,7 +88,7 @@ async fn flight(mtu: Option<[usize; 2]>) {
         )
     };
     let packets = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(3));
-    let mut wait = packets.wait(&server).await.unwrap();
+    let mut wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &server).await;
     let usable = mtu == Some([1232, 1232]);
     let caller = PacketDialer::new(&dialer, &fixture.address, Duration::from_secs(3))
         .with_udp_check_interval(Duration::from_millis(if usable { 200 } else { 40 }))

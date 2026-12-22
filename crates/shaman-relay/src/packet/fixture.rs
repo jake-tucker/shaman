@@ -43,6 +43,25 @@ impl crate::RunningRelay {
         })
     }
 
+    /// Waits until a join would find `server` waiting. The server hears that it
+    /// waits just before the relay counts it as waiting, so a join sent on
+    /// hearing it can still be refused.
+    pub async fn until_packet_waiting(&self, server: &CanonicalIdentity) {
+        let relay = self.relay.upgrade().unwrap();
+        let server = server.fingerprint();
+        let waiting = || {
+            let state = relay.packets.0.lock().unwrap();
+            state
+                .accounts
+                .values()
+                .flat_map(|shard| &shard.waits)
+                .any(|w| w.acknowledged && w.endpoint.identity == server)
+        };
+        while !waiting() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     pub async fn packet_fixture(
         &self,
         devices: &[&CanonicalIdentity],

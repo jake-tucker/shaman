@@ -105,7 +105,7 @@ async fn with_phone(config: MultipathConfig, check: impl AsyncFnOnce(Phone<'_>))
     let fixture = PacketFixture::start(signer.identity(), peer.identity()).await;
     let dialer = PqDialer::new();
     let packets = PacketDialer::new(&dialer, &fixture.address, TEST_TIMEOUT);
-    let wait = packets.wait(&signer).await.unwrap();
+    let wait = super::packet_fixture::wait_at(&fixture.relay, &packets, &signer).await;
     let tls = QuicTlsServerConfig::new(
         &signer,
         harness.seam.client_eligibility(),
