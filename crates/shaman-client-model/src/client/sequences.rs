@@ -97,8 +97,9 @@ impl ClientModel {
 
     /// Stands the Landing on `origin`, where it last stood there, touching
     /// nothing of a Session that may be open: its Agent Selection is
-    /// remembered for the Server it leaves, its Worktree intent and the
-    /// Session a Prompt on its way was asking that Server for are let go of,
+    /// remembered for the Server it leaves, its Worktree intent, the Approval
+    /// Posture chosen there for the next Session and the Session a Prompt on
+    /// its way was asking that Server for are let go of,
     /// the Attachments its draft binds, stored there, are left behind as plain
     /// labels, and whatever was open to choose where it stands closes.
     pub(crate) fn stand_landing_on(&mut self, origin: Origin) -> LeftBehind {
@@ -106,6 +107,10 @@ impl ClientModel {
         self.submissions.forget_beginning();
         self.landing.unsaid = None;
         self.landing.take_new_worktree();
+        // One permissive Session must not loosen those begun after a return.
+        if origin != self.landing_origin {
+            self.landing.clear_approval_posture(&self.landing_origin);
+        }
         let left_behind = if self.drafts.holds(&DraftKey::Landing) {
             self.drafts
                 .draft_mut(DraftKey::Landing)

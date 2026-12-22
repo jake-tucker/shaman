@@ -121,9 +121,10 @@ pub struct Landing {
     checkouts: HashMap<Origin, ResolvedCheckout>,
     /// The one-Session Approval Posture override chosen on each Origin's
     /// Landing, sent on `CreateSessionRequest.approval_posture`. Kept across
-    /// Workspace, Worktree, and subdirectory changes and as the Landing moves;
-    /// cleared when the Provider changes, when the reader follows the Setting,
-    /// or when the Server answers with the created Session; never persisted.
+    /// Workspace, Worktree, and subdirectory changes; cleared when the Landing
+    /// moves to another machine, when the Provider changes, when the reader
+    /// follows the Setting, or when the Server answers with the created
+    /// Session; never persisted.
     approval_postures: HashMap<Origin, ApprovalPosture>,
     /// The Prompt the current `new_worktree` intent was last sent with, so
     /// attaching a new issue clears an already-submitted intent while keeping

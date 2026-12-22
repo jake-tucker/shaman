@@ -400,6 +400,11 @@ fn a_choice_of_machine_keeps_the_words_and_drops_what_was_the_other_machines() {
         model.landing().new_worktree().is_none(),
         "nor does the intent wait there for the reader's return"
     );
+    assert_eq!(
+        model.landing_approval_posture(),
+        None,
+        "nor does the posture chosen for one session"
+    );
 }
 
 #[test]

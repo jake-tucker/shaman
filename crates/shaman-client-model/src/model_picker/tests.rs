@@ -1341,16 +1341,15 @@ fn landing_posture_lifecycle_across_location_landing_rename_quit_and_creation() 
     assert_eq!(model.landing_origin(), &Origin::Remote("lab".to_owned()));
     assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
-    // Turning back to Local restores Local's AcceptEdits!
+    // Neither machine's choice waits there for the reader's return.
     let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(Origin::Local));
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
-
-    // Turning back to lab restores lab's BypassPermissions!
+    assert_eq!(model.landing_approval_posture(), None);
     let _ = fixtures::act(
         &mut model,
         ReaderAct::MoveLanding(Origin::Remote("lab".to_owned())),
     );
-    assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
+    assert_eq!(model.landing_approval_posture(), None);
+    model.set_landing_approval_posture(Some(bypass.clone()));
 
     // Unreachable Remote auto-retry preserves approval_posture!
     fixtures::write(&mut model, "Run on lab");
@@ -1375,7 +1374,7 @@ fn landing_posture_lifecycle_across_location_landing_rename_quit_and_creation() 
     let recovered = fixtures::apply(
         &mut model,
         ClientEvent::Catalog {
-            origin: lab.clone(),
+            origin: lab,
             event: Box::new(crate::events::ManagedEvent::RemoteRecovered),
             moment: fixtures::moment(),
         },
@@ -1387,13 +1386,13 @@ fn landing_posture_lifecycle_across_location_landing_rename_quit_and_creation() 
     else {
         panic!("expected automatic retry CreateSession on lab recovery");
     };
-    assert_eq!(retried_req.approval_posture, Some(bypass.clone()));
+    assert_eq!(retried_req.approval_posture, Some(bypass));
     assert_eq!(retried_req.prompt.text, "Run on lab");
 
     // Back to Local: Worktree preparation carries approval_posture into CreateSessionRequest,
     // NOT spent until SessionCreated!
     let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(Origin::Local));
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
+    model.set_landing_approval_posture(Some(accept_edits.clone()));
     let intent = fixtures::intent();
     model.landing_mut().set_new_worktree(Some(intent.clone()));
     fixtures::write(&mut model, "Work in new worktree");
@@ -1472,10 +1471,6 @@ fn landing_posture_lifecycle_across_location_landing_rename_quit_and_creation() 
         None,
         "Local Landing posture is spent once Server answers with the Session"
     );
-
-    // Meanwhile lab's own Landing override was NOT touched!
-    let _ = fixtures::act(&mut model, ReaderAct::MoveLanding(lab));
-    assert_eq!(model.landing_approval_posture(), Some(bypass));
 
     // Quitting drops it: a fresh ClientModel has no Landing posture override.
     let fresh = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
