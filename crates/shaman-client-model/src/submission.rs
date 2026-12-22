@@ -392,19 +392,6 @@ pub(crate) struct FailedSubmission {
     pub(crate) prompt: InitialPrompt,
 }
 
-/// A refused creation the reader had already walked away from, kept until the
-/// Landing they wrote it in is drawn again.
-///
-/// Distinct from [`FailedSubmission`], which is a refusal waiting to be
-/// reconciled against a Session that may yet report the Prompt: this one names
-/// no Session, is answered by the Landing alone, and carries the words the
-/// reader is owed.
-#[derive(Clone, Debug)]
-struct DeferredRefusal {
-    error: String,
-    prompt: InitialPrompt,
-}
-
 /// A Prompt one client has asked a Session to withdraw, which it owes the
 /// reader back once the Session has.
 #[derive(Clone, Debug)]
@@ -553,7 +540,9 @@ pub enum CreationTaken {
 /// What a Client holds of what its reader asked of Sessions.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Submissions {
-    pending: Option<PendingSubmission>,
+    /// The Prompts on their way, at most one to each place it goes: the
+    /// Landing, for the Session it begins, and each Session.
+    pending: Vec<PendingSubmission>,
     failed: HashMap<PromptId, FailedSubmission>,
     /// The Prompts this Client admitted, in the order admitted, followed until
     /// their Session delivers or withdraws them.
@@ -571,11 +560,10 @@ pub(crate) struct Submissions {
     edited_prompt: bool,
     /// Which Sessions' Servers have gone away since each was last read.
     losses: Losses,
-    /// A refusal owed to the Landing rather than to whatever the reader has
-    /// since opened. A creation the reader walked away from still answers, and
-    /// its answer belongs where the draft it hands back is: both wait here
-    /// until the Landing is next drawn.
-    deferred_refusal: Option<DeferredRefusal>,
+    /// The words of each refusal owed to a composer other than the one in view
+    /// as it came, by the draft the Prompt was handed back to: each waits here
+    /// until that composer is next drawn.
+    owed_refusals: HashMap<DraftKey, String>,
     /// This client's own claim on a Session it has asked for and not been
     /// answered about, present exactly while the Provisional Session is the
     /// main view. It stands in place of a route rather than beside one: the
@@ -586,9 +574,9 @@ pub(crate) struct Submissions {
     pending_remote_retry: Option<PendingRemoteRetry>,
     /// What the composer line says.
     composer_line: Option<String>,
-    /// Whether `composer_line` currently holds a refusal for an Unreachable
-    /// Remote, so it clears automatically and silently when that Remote answers.
-    composer_line_is_unreachable: bool,
+    /// The Unreachable Remote `composer_line` refuses an act for, where it does,
+    /// so it clears automatically and silently when that Remote answers.
+    unreachable_said_of: Option<Origin>,
 }
 
 impl Submissions {
@@ -598,54 +586,89 @@ impl Submissions {
 
     pub(crate) fn say(&mut self, text: impl Into<String>) {
         self.composer_line = Some(text.into());
-        self.composer_line_is_unreachable = false;
+        self.unreachable_said_of = None;
     }
 
-    pub(crate) fn say_unreachable(&mut self, text: impl Into<String>) {
+    pub(crate) fn say_unreachable(&mut self, origin: &Origin, text: impl Into<String>) {
         self.composer_line = Some(text.into());
-        self.composer_line_is_unreachable = true;
+        self.unreachable_said_of = Some(origin.clone());
     }
 
-    pub(crate) fn clear_unreachable_line(&mut self) {
-        if self.composer_line_is_unreachable {
-            self.composer_line = None;
-            self.composer_line_is_unreachable = false;
+    /// `origin` answers again, so a line refusing an act for its silence goes.
+    pub(crate) fn clear_unreachable_line(&mut self, origin: &Origin) {
+        if self.unreachable_said_of.as_ref() == Some(origin) {
+            self.clear_line();
         }
     }
 
     pub(crate) fn set_line(&mut self, text: Option<String>) {
         self.composer_line = text;
-        self.composer_line_is_unreachable = false;
+        self.unreachable_said_of = None;
     }
 
     pub(crate) fn clear_line(&mut self) {
         self.composer_line = None;
-        self.composer_line_is_unreachable = false;
+        self.unreachable_said_of = None;
     }
 
     pub(crate) fn provisional(&self) -> Option<&ProvisionalSession> {
         self.provisional.as_ref()
     }
 
-    pub(crate) fn pending_prompt_id(&self) -> Option<PromptId> {
-        self.pending.as_ref().map(|pending| pending.prompt.id)
+    /// Whether a Prompt written in the draft under `key` is on its way and not
+    /// yet answered, which holds back the next from there and from nowhere
+    /// else.
+    pub(crate) fn on_its_way_from(&self, key: &DraftKey) -> bool {
+        self.pending.iter().any(|pending| pending.source == *key)
     }
 
     #[cfg(test)]
     pub(crate) fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        !self.pending.is_empty()
     }
 
-    /// The Prompt on its way to `origin`: to a Session there, or to begin one
-    /// where the Landing stands on it, as `landing` says.
-    pub(crate) fn pending_to(&self, origin: &Origin, landing: &Origin) -> Option<PromptId> {
+    pub(crate) fn is_on_its_way(&self, prompt_id: PromptId) -> bool {
+        self.pending(prompt_id).is_some()
+    }
+
+    fn pending(&self, prompt_id: PromptId) -> Option<&PendingSubmission> {
         self.pending
-            .as_ref()
+            .iter()
+            .find(|pending| pending.prompt.id == prompt_id)
+    }
+
+    fn take_pending(&mut self, prompt_id: PromptId) -> Option<PendingSubmission> {
+        let at = self
+            .pending
+            .iter()
+            .position(|pending| pending.prompt.id == prompt_id)?;
+        Some(self.pending.remove(at))
+    }
+
+    /// The Prompt on its way that begins a Session, where one is.
+    fn beginning(&self) -> Option<&PendingSubmission> {
+        self.pending
+            .iter()
+            .find(|pending| pending.target == SubmissionTarget::CreateSession)
+    }
+
+    fn beginning_mut(&mut self) -> Option<&mut PendingSubmission> {
+        self.pending
+            .iter_mut()
+            .find(|pending| pending.target == SubmissionTarget::CreateSession)
+    }
+
+    /// The Prompts on their way to `origin`: each to a Session there, and the
+    /// one to begin one where the Landing stands on it, as `landing` says.
+    pub(crate) fn pending_to(&self, origin: &Origin, landing: &Origin) -> Vec<PromptId> {
+        self.pending
+            .iter()
             .filter(|pending| match &pending.target {
                 SubmissionTarget::CreateSession => landing == origin,
                 SubmissionTarget::AdmitPrompt(session, _) => session.origin == *origin,
             })
             .map(|pending| pending.prompt.id)
+            .collect()
     }
 
     pub(crate) fn awaits_preparation(
@@ -653,7 +676,7 @@ impl Submissions {
         attempt: PreparationAttempt,
         prompt_id: PromptId,
     ) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
+        self.beginning().is_some_and(|pending| {
             pending.prompt.id == prompt_id
                 && pending
                     .preparation
@@ -664,16 +687,14 @@ impl Submissions {
 
     /// The creation attempt currently in flight, if any.
     pub(crate) fn current_creation_attempt(&self) -> Option<CreationAttempt> {
-        self.pending
-            .as_ref()
+        self.beginning()
             .and_then(|pending| pending.creation.as_ref())
             .map(|asked| asked.attempt)
     }
 
     pub(crate) fn awaits_creation(&self, attempt: CreationAttempt, prompt_id: PromptId) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
+        self.beginning().is_some_and(|pending| {
             pending.prompt.id == prompt_id
-                && pending.target == SubmissionTarget::CreateSession
                 && pending
                     .creation
                     .as_ref()
@@ -681,23 +702,12 @@ impl Submissions {
         })
     }
 
-    pub(crate) fn awaits_creation_attempt(
-        &self,
-        attempt: PreparationAttempt,
-        prompt_id: PromptId,
-    ) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
-            pending.prompt.id == prompt_id && pending.target == SubmissionTarget::CreateSession
-        }) && self.awaits_preparation(attempt, prompt_id)
-    }
-
     pub(crate) fn awaits_admission(&self, session: &SessionReference, prompt_id: PromptId) -> bool {
-        self.pending.as_ref().is_some_and(|pending| {
-            pending.prompt.id == prompt_id
-                && matches!(
-                    &pending.target,
-                    SubmissionTarget::AdmitPrompt(target, _) if target == session
-                )
+        self.pending(prompt_id).is_some_and(|pending| {
+            matches!(
+                &pending.target,
+                SubmissionTarget::AdmitPrompt(target, _) if target == session
+            )
         })
     }
 
@@ -710,7 +720,8 @@ impl Submissions {
         prompt: InitialPrompt,
     ) {
         self.failed.remove(&prompt.id);
-        self.pending = Some(PendingSubmission {
+        self.pending.retain(|pending| pending.source != source);
+        self.pending.push(PendingSubmission {
             source,
             target,
             prompt,
@@ -728,8 +739,7 @@ impl Submissions {
     ) -> (CreationAttempt, CreateSessionRequest) {
         let attempt = CreationAttempt::fresh();
         if let Some(pending) = self
-            .pending
-            .as_mut()
+            .beginning_mut()
             .filter(|pending| pending.prompt.id == request.prompt.id)
         {
             pending.creation = Some(CreationAsked {
@@ -749,9 +759,7 @@ impl Submissions {
     /// began it answers with it.
     pub(crate) fn cut_off_creation(&mut self) {
         if let Some(asked) = self
-            .pending
-            .as_mut()
-            .filter(|pending| pending.target == SubmissionTarget::CreateSession)
+            .beginning_mut()
             .and_then(|pending| pending.creation.as_mut())
             .filter(|asked| asked.request.session_id.is_some())
         {
@@ -767,8 +775,7 @@ impl Submissions {
         origin: &Origin,
     ) -> Option<(CreationAttempt, CreateSessionRequest)> {
         let asked = self
-            .pending
-            .as_mut()?
+            .beginning_mut()?
             .creation
             .as_mut()
             .filter(|asked| asked.cut_off && asked.origin == *origin)?;
@@ -785,7 +792,7 @@ impl Submissions {
         request: PrepareCheckoutRequest,
         origin: Origin,
     ) {
-        if let Some(pending) = self.pending.as_mut() {
+        if let Some(pending) = self.beginning_mut() {
             pending.preparation = Some(PreparationAsked {
                 attempt,
                 request,
@@ -802,8 +809,7 @@ impl Submissions {
     /// was held.
     pub(crate) fn interrupt_preparation(&mut self, attempt: Option<PreparationAttempt>) -> bool {
         let Some(asked) = self
-            .pending
-            .as_mut()
+            .beginning_mut()
             .and_then(|pending| pending.preparation.as_mut())
             .filter(|asked| attempt.is_none_or(|attempt| asked.attempt == attempt))
         else {
@@ -823,7 +829,7 @@ impl Submissions {
         &mut self,
         origin: &Origin,
     ) -> Option<(PreparationAttempt, PromptId, PrepareCheckoutRequest)> {
-        let pending = self.pending.as_mut()?;
+        let pending = self.beginning_mut()?;
         let asked = pending
             .preparation
             .as_mut()
@@ -833,9 +839,9 @@ impl Submissions {
         Some((asked.attempt, pending.prompt.id, asked.request.clone()))
     }
 
-    /// The Prompt on its way, where one is.
-    pub(crate) fn pending_prompt(&self) -> Option<&InitialPrompt> {
-        self.pending.as_ref().map(|pending| &pending.prompt)
+    /// The Prompt on its way to begin a Session, where one is.
+    pub(crate) fn beginning_prompt(&self) -> Option<&InitialPrompt> {
+        self.beginning().map(|pending| &pending.prompt)
     }
 
     /// Claims a Provisional Session for `prompt`, preparing its Worktree
@@ -909,9 +915,9 @@ impl Submissions {
         if matches!(claim.state, ClaimState::WaitingForRemote { .. }) {
             return true;
         }
-        let matches_pending = self.pending.as_ref().is_some_and(|pending| {
-            pending.target == SubmissionTarget::CreateSession
-                && pending.prompt.id == claim.prompt.id
+        let claimed = claim.prompt.id;
+        let matches_pending = self.beginning().is_some_and(|pending| {
+            pending.prompt.id == claimed
                 && (pending
                     .creation
                     .as_ref()
@@ -924,7 +930,9 @@ impl Submissions {
         if !matches_pending {
             return false;
         }
-        let pending = self.pending.take().expect("pending creation just matched");
+        let pending = self
+            .take_pending(claimed)
+            .expect("pending creation just matched");
         let retry_request = if let Some(asked) = pending.creation {
             Some(RemoteRetryRequest::CreateSession(asked.request))
         } else {
@@ -1011,7 +1019,7 @@ impl Submissions {
     /// The Worktree prepared for `prepared.id` is the claim's, and the
     /// preparation, answered, is in progress no longer.
     pub(crate) fn take_preparation(&mut self, prepared: Prepared) {
-        if let Some(pending) = self.pending.as_mut() {
+        if let Some(pending) = self.beginning_mut() {
             pending.preparation = None;
         }
         if let Some(claim) = self.provisional.as_mut() {
@@ -1030,38 +1038,27 @@ impl Submissions {
     }
 
     /// Takes the Prompt on its way back as refused, for `error`: kept for a
-    /// Session that may yet report it, and said in the composer line, or owed
-    /// to the Landing where it would have begun a Session and the reader has
-    /// a route open elsewhere. Answers the Prompt and the draft it came from.
+    /// Session that may yet report it, and said in the composer line where the
+    /// draft it came from is `in_view`. Otherwise the words are owed to that
+    /// draft's composer, rather than said beneath whatever the reader has
+    /// opened in the meantime. Answers the Prompt and the draft it came from.
     pub(crate) fn fail(
         &mut self,
         prompt_id: PromptId,
         error: String,
-        route_open: bool,
+        in_view: &DraftKey,
     ) -> Option<FailedSubmission> {
-        if self.pending_prompt_id() != Some(prompt_id) {
-            return None;
-        }
-        let pending = self
-            .pending
-            .take()
-            .expect("matching pending submission exists");
+        let pending = self.take_pending(prompt_id)?;
         let failed = FailedSubmission {
             source: pending.source,
             target: pending.target,
             prompt: pending.prompt,
         };
         self.failed.insert(prompt_id, failed.clone());
-        // A creation the reader walked away from answers to the Landing, where
-        // the draft it just restored stands, rather than to whatever they
-        // opened in the meantime.
-        if failed.target == SubmissionTarget::CreateSession && route_open {
-            self.deferred_refusal = Some(DeferredRefusal {
-                error,
-                prompt: failed.prompt.clone(),
-            });
-        } else {
+        if failed.source == *in_view {
             self.say(error);
+        } else {
+            self.owed_refusals.insert(failed.source.clone(), error);
         }
         Some(failed)
     }
@@ -1072,22 +1069,21 @@ impl Submissions {
         self.provisional
             .as_ref()
             .is_some_and(|claim| claim.prompt.id == prompt_id && !claim.refused())
-            && self.pending_prompt_id() == Some(prompt_id)
+            && self.is_on_its_way(prompt_id)
     }
 
     /// The claim is refused for `error`, and the Prompt it was made with is
     /// no longer on its way; answers that Prompt.
     pub(crate) fn refuse_claim(&mut self, error: String) -> InitialPrompt {
-        let prompt = self
-            .pending
-            .take()
-            .expect("the refused claim has its pending submission")
-            .prompt;
-        self.provisional
+        let claim = self
+            .provisional
             .as_mut()
-            .expect("the refused claim was just observed")
-            .state = ClaimState::Refused { error };
-        prompt
+            .expect("the refused claim was just observed");
+        claim.state = ClaimState::Refused { error };
+        let claimed = claim.prompt.id;
+        self.take_pending(claimed)
+            .expect("the refused claim has its pending submission")
+            .prompt
     }
 
     /// The claim just refused was refused for what this side may not do there.
@@ -1113,12 +1109,7 @@ impl Submissions {
             return None;
         }
         let claim = self.provisional.take()?;
-        if self.pending.as_ref().is_some_and(|pending| {
-            pending.prompt.id == claim.prompt.id
-                && pending.target == SubmissionTarget::CreateSession
-        }) {
-            self.pending = None;
-        }
+        self.take_pending(claim.prompt.id);
         self.clear_line();
         Some(claim)
     }
@@ -1140,20 +1131,11 @@ impl Submissions {
         session: &SessionReference,
         snapshot: &SessionSnapshot,
     ) -> Option<PendingSubmission> {
-        let settles = self.pending.as_ref().is_some_and(|pending| {
-            pending.target == SubmissionTarget::CreateSession
-                && snapshot
-                    .prompts
-                    .iter()
-                    .any(|prompt| prompt.id == pending.prompt.id)
-        });
-        if !settles {
+        let beginning = self.beginning()?.prompt.id;
+        if !snapshot.prompts.iter().any(|prompt| prompt.id == beginning) {
             return None;
         }
-        let pending = self
-            .pending
-            .take()
-            .expect("the settling submission was just observed");
+        let pending = self.take_pending(beginning)?;
         self.follow_reported(&pending.target, &pending.prompt, session);
         // The Session was made by the Server answering now, after whatever
         // loss came before it.
@@ -1170,31 +1152,25 @@ impl Submissions {
         prompt_id: PromptId,
         open: Option<&SessionReference>,
     ) -> Option<PendingSubmission> {
-        let detached = self.pending.as_ref().is_some_and(|pending| {
-            pending.prompt.id == prompt_id
-                && matches!(
-                    &pending.target,
-                    SubmissionTarget::AdmitPrompt(session, _) if open != Some(session)
-                )
-        });
-        if !detached {
+        let SubmissionTarget::AdmitPrompt(session, delivery) =
+            self.pending(prompt_id)?.target.clone()
+        else {
+            return None;
+        };
+        if open == Some(&session) {
             return None;
         }
-        let pending = self
-            .pending
-            .take()
-            .expect("detached pending submission was just observed");
-        if let SubmissionTarget::AdmitPrompt(session, delivery) = &pending.target {
-            self.follow(session, &pending.prompt, *delivery);
-        }
+        let pending = self.take_pending(prompt_id)?;
+        self.follow(&session, &pending.prompt, delivery);
         Some(pending)
     }
 
-    /// The refusal owed to the Landing, where one is.
-    pub(crate) fn take_deferred_refusal(&mut self) -> Option<(String, InitialPrompt)> {
-        self.deferred_refusal
-            .take()
-            .map(|refusal| (refusal.error, refusal.prompt))
+    /// Says the refusal owed to the composer of the draft under `key`, where
+    /// one is, as that composer comes into view.
+    pub(crate) fn say_owed_refusal(&mut self, key: &DraftKey) {
+        if let Some(refusal) = self.owed_refusals.remove(key) {
+            self.say(refusal);
+        }
     }
 
     pub(crate) fn forget_withdrawals(&mut self) {
@@ -1206,14 +1182,14 @@ impl Submissions {
     pub(crate) fn forget_to(&mut self, session: &SessionReference) {
         self.forget_followed_to(session);
         self.forget_edits_to(session);
-        if self.pending.as_ref().is_some_and(|submission| {
-            matches!(
+        self.owed_refusals
+            .remove(&DraftKey::Session(session.clone()));
+        self.pending.retain(|submission| {
+            !matches!(
                 &submission.target,
                 SubmissionTarget::AdmitPrompt(target, _) if target == session
             )
-        }) {
-            self.pending = None;
-        }
+        });
         self.failed.retain(|_, submission| {
             !matches!(
                 &submission.target,
@@ -1255,7 +1231,7 @@ impl Submissions {
     /// wherever the reader has been meanwhile.
     pub(crate) fn forget_beginning(&mut self) {
         self.pending
-            .take_if(|pending| pending.target == SubmissionTarget::CreateSession);
+            .retain(|pending| pending.target != SubmissionTarget::CreateSession);
     }
 
     /// Lets go of everything held of `origin`, whose Pairing has ended, so
@@ -1267,6 +1243,10 @@ impl Submissions {
             .retain(|awaited| awaited.session.origin != *origin);
         self.editing
             .retain(|awaited| awaited.session.origin != *origin);
+        self.owed_refusals.retain(|key, _| {
+            key.session()
+                .is_none_or(|session| session.origin != *origin)
+        });
         self.losses.forget(origin);
     }
 
@@ -1428,7 +1408,7 @@ impl Submissions {
         std::mem::take(&mut self.edited_prompt)
     }
 
-    /// Takes the Prompt on its way where `snapshot`, `session`, holds it, to
+    /// Takes a Prompt on its way where `snapshot`, `session`, holds it, to
     /// be followed to the end, whatever the Session first shows of it, since
     /// one already withdrawn may be owed back. A Prompt that began the
     /// Session is followed there too.
@@ -1437,18 +1417,12 @@ impl Submissions {
         session: &SessionReference,
         snapshot: &SessionSnapshot,
     ) -> Option<PendingSubmission> {
-        let pending = self.pending.as_ref()?;
-        if !snapshot
-            .prompts
-            .iter()
-            .any(|prompt| prompt.id == pending.prompt.id)
-        {
-            return None;
-        }
-        let pending = self
+        let reported = self
             .pending
-            .take()
-            .expect("pending submission was just observed");
+            .iter()
+            .map(|pending| pending.prompt.id)
+            .find(|id| snapshot.prompts.iter().any(|prompt| prompt.id == *id))?;
+        let pending = self.take_pending(reported)?;
         self.follow_reported(&pending.target, &pending.prompt, session);
         Some(pending)
     }
@@ -1623,7 +1597,7 @@ impl Submissions {
             })
             .map(|followed| &followed.prompt)
             .collect::<Vec<_>>();
-        if let Some(pending) = self.pending.as_ref().filter(|pending| {
+        if let Some(pending) = self.pending.iter().find(|pending| {
             pending.target == SubmissionTarget::AdmitPrompt(session.clone(), PromptDelivery::Steer)
         }) {
             steers.push(&pending.prompt);
@@ -1634,8 +1608,8 @@ impl Submissions {
     /// The Prompt on its way to be queued in `session`, where one is.
     pub(crate) fn queueing_to(&self, session: &SessionReference) -> Option<&InitialPrompt> {
         self.pending
-            .as_ref()
-            .filter(|pending| {
+            .iter()
+            .find(|pending| {
                 pending.target
                     == SubmissionTarget::AdmitPrompt(session.clone(), PromptDelivery::Queue)
             })
@@ -1653,7 +1627,7 @@ impl Submissions {
         if renames.is_empty() {
             return;
         }
-        if let Some(pending) = &mut self.pending {
+        for pending in &mut self.pending {
             renames.apply_draft_key(&mut pending.source);
             rekey_target(&mut pending.target, renames);
             if let Some(preparation) = &mut pending.preparation {
@@ -1662,6 +1636,16 @@ impl Submissions {
             if let Some(creation) = &mut pending.creation {
                 renames.apply_origin(&mut creation.origin);
             }
+        }
+        self.owed_refusals = std::mem::take(&mut self.owed_refusals)
+            .into_iter()
+            .map(|(mut key, refusal)| {
+                renames.apply_draft_key(&mut key);
+                (key, refusal)
+            })
+            .collect();
+        if let Some(origin) = &mut self.unreachable_said_of {
+            renames.apply_origin(origin);
         }
         if let Some(retry) = &mut self.pending_remote_retry {
             renames.apply_origin(&mut retry.origin);

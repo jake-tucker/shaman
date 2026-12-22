@@ -233,8 +233,8 @@ impl ClientModel {
                 event,
                 ManagedEvent::RemoteRecovered | ManagedEvent::SessionCatalogReconciled(_)
             );
-        if recovered && *self.open_origin() == *origin {
-            self.submissions.clear_unreachable_line();
+        if recovered {
+            self.submissions.clear_unreachable_line(origin);
         }
         let file_change_diffs = if recovered {
             self.retry_waiting_file_change_diffs(origin)

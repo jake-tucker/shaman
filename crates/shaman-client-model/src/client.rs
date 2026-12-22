@@ -978,7 +978,11 @@ impl ClientModel {
         let granted = self.remotes.listed().to_vec();
         let (mut changed, way_back) = self.change_remotes(|known| known.hear(remotes));
         let mut applied = crate::entrance::Applied::default();
-        let ended = changed.ended();
+        let mut ended = changed.ended();
+        // The Landing's goes first, so a Session ending with it is left for a
+        // Landing already on this machine, whose composer line says why the
+        // Session ended.
+        ended.sort_by_key(|(name, _)| self.landing_origin.remote_name() != Some(name.as_str()));
         let way_back = way_back.avoiding(ended.iter().map(|(name, _)| name.as_str()));
         for (name, reason) in ended {
             let message = match reason {
@@ -1097,7 +1101,9 @@ impl ClientModel {
     ///   open on another Server staying as it is.
     ///
     /// The Notice says why, and so does the composer line, in `message`, where
-    /// the reader comes to the Landing.
+    /// the reader comes to the Landing. Two may end in one listing, the
+    /// Landing's and the open Session's, so `applied` gathers what each came
+    /// to.
     pub(crate) fn origin_ended(
         &mut self,
         origin: &Origin,
@@ -1116,13 +1122,15 @@ impl ClientModel {
             .route()
             .filter(|route| route.origin == *origin)
             .cloned();
+        let mut released = None;
+        for prompt_id in self.submissions_pending_to(origin) {
+            let let_go = self.fail_pending_submission(prompt_id, message.clone());
+            released = released.or(let_go);
+        }
         if !landing_there && ended.is_none() {
             return;
         }
         self.end_recovery(origin);
-        let mut released = self
-            .submission_pending_to(origin)
-            .and_then(|prompt_id| self.fail_pending_submission(prompt_id, message.clone()));
         let mut left_behind = LeftBehind::default();
         let stands_elsewhere = ended.is_none() && self.open.route().is_some();
         let back = ended
@@ -1139,7 +1147,7 @@ impl ClientModel {
         }
         if !stands_elsewhere {
             let (left, let_go) = self.leave_session();
-            applied.left = left && back.is_none();
+            applied.left |= left && back.is_none();
             released = released.or(let_go);
             self.block_session_events();
         }
@@ -1153,7 +1161,8 @@ impl ClientModel {
             });
         }
         self.note_left_behind_attachments(&left_behind.in_draft);
-        applied.left_behind = left_behind;
+        applied.left_behind.in_draft.extend(left_behind.in_draft);
+        applied.left_behind.elsewhere.extend(left_behind.elsewhere);
         if let Some(back) = back {
             let let_go = self.open_session(back.to.clone(), now);
             self.note_subagent_tree_opened(&back.to, None, now);
@@ -1162,8 +1171,8 @@ impl ClientModel {
         } else if !stands_elsewhere {
             self.say(message);
         }
-        applied.ended = ended;
-        applied.released = released;
+        applied.ended = applied.ended.take().or(ended);
+        applied.released = applied.released.take().or(released);
         self.notices.receive_remote_ended(
             name,
             reason,
@@ -2009,7 +2018,7 @@ impl ClientModel {
     pub fn refuse_origin_if_unreachable(&mut self, origin: &Origin) -> Option<String> {
         let refusal = self.connection.unreachable_refusal(origin)?;
         self.connection.present_recovery_now(origin);
-        self.submissions.say_unreachable(refusal.clone());
+        self.submissions.say_unreachable(origin, refusal.clone());
         Some(refusal)
     }
 
@@ -2070,7 +2079,7 @@ impl ClientModel {
             .unwrap_or_else(|| self.landing_origin.clone());
         let refusal = self.connection.unreachable_picture_refusal(&target)?;
         self.connection.present_recovery_now(&target);
-        self.submissions.say_unreachable(refusal.clone());
+        self.submissions.say_unreachable(&target, refusal.clone());
         Some(refusal)
     }
 

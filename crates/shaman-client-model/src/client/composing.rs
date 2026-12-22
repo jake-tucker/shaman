@@ -78,7 +78,7 @@ impl ClientModel {
     /// work, and is sent otherwise. It cannot be
     /// pressed where a submission would send nothing: the Session in view is
     /// on its way or failed to open, is a Subagent's, or a Prompt is already
-    /// on its way unanswered.
+    /// on its way from this same composer, unanswered.
     pub fn composer_button(&self) -> ComposerButton {
         let target_origin = match self.open.route() {
             Some(route) => &route.origin,
@@ -131,7 +131,7 @@ impl ClientModel {
             && !subagents
             && !waiting_for_remote
             && self.open_above_ceiling().is_none()
-            && self.submissions.pending_prompt_id().is_none();
+            && !self.submissions.on_its_way_from(&self.draft_in_view());
         ComposerButton { act, enabled }
     }
 

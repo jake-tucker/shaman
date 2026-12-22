@@ -1289,7 +1289,7 @@ mod tests {
             .notices()
             .active()
             .iter()
-            .any(|notice| notice.kind == crate::notice::NoticeKind::RemoteEnded)
+            .any(|notice| matches!(notice.kind, crate::notice::NoticeKind::RemoteEnded(_)))
     }
 
     #[test]

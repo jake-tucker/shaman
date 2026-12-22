@@ -211,7 +211,7 @@ impl NoticeStrip {
                     | NoticeKind::IdentityRuntimeFailed
                     | NoticeKind::IdentitySoftwareKeyHardwareAvailable,
                 ) => Some(NoticeAction::Identity),
-                (None, NoticeKind::RemoteEnded) => match &notice.identity {
+                (None, NoticeKind::RemoteEnded(_)) => match &notice.identity {
                     NoticeIdentity::RemoteEnded(
                         _,
                         shaman_client_model::remotes::RemoteLeftReason::RemovedByRemote,

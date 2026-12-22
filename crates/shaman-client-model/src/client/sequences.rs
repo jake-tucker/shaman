@@ -36,22 +36,24 @@ impl ClientModel {
         self.set_session_refreshing(prev_origin, false);
         let released = self.abandon_provisional_session();
         self.submissions.forget_withdrawals();
+        let draft = DraftKey::Session(target.clone());
         self.open_route(target, now);
         self.keys.close();
         self.clear_composer_line();
+        self.submissions.say_owed_refusal(&draft);
         released
     }
 
     /// Leaves the Session the main view had open, loading or hydrated, and
     /// any claim standing in its place; a refusal owed to the Landing is said
-    /// as the Landing comes back into view, with the draft it hands back.
+    /// as the Landing comes back into view.
     /// Answers whether a Session was open, and the claim let go of.
     pub(crate) fn leave_session(&mut self) -> (bool, Option<ProvisionalSession>) {
         let prev_origin = self.open_origin().clone();
         self.set_session_refreshing(prev_origin, false);
         let released = self.abandon_provisional_session();
         self.submissions.forget_withdrawals();
-        self.deliver_deferred_refusal();
+        self.submissions.say_owed_refusal(&DraftKey::Landing);
         (self.leave_route(), released)
     }
 
@@ -128,7 +130,7 @@ impl ClientModel {
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works, so the Prompt waiting on its preparation is given back.
     pub(crate) fn leave_worktree_intent(&mut self) -> Option<ProvisionalSession> {
-        let prompt_id = self.pending_prompt_id()?;
+        let prompt_id = self.beginning_prompt_id()?;
         self.fail_pending_submission(prompt_id, INTENT_LEFT.to_owned())
     }
 

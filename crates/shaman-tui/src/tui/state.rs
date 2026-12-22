@@ -11097,7 +11097,13 @@ impl Application {
                 .is_some()
                 .then_some(ApplicationTransition::SessionEnded);
         };
-        if self.state.model.open().route().is_some()
+        // The composer line says so as the reader comes to the Landing, unless
+        // it speaks of the open Session, whose own Remote ended beside it.
+        let session_ended_elsewhere = applied
+            .ended
+            .as_ref()
+            .is_some_and(|ended| ended.origin != sent_home.origin);
+        if (self.state.model.open().route().is_some() || session_ended_elsewhere)
             && let Some(name) = sent_home.origin.remote_name()
         {
             self.state

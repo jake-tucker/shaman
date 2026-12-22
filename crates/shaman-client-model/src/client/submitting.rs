@@ -137,7 +137,9 @@ impl ClientModel {
         {
             return nothing;
         }
-        if self.submissions.pending_prompt_id().is_some() {
+        // What is on its way holds back only what would follow it to the same
+        // place, never what the reader sends elsewhere meanwhile.
+        if self.submissions.on_its_way_from(&self.draft_in_view()) {
             return nothing;
         }
         let target_origin = self.draft_in_view().origin(&self.landing_origin).clone();
@@ -182,14 +184,17 @@ impl ClientModel {
         // Workspace: it would begin in the Workspace the reader has left, or
         // somewhere the Server has yet to say. The draft stands and waits for
         // the answer, which leaves sending it to the reader, and the Landing
-        // says so as work waiting on an Unreachable Remote does.
-        if let Some(name) = &landing.resolving {
+        // says so as work waiting on an Unreachable Remote does. A Prompt to
+        // an open Session waits on nothing of the Landing's.
+        let key = self.draft_in_view();
+        if key == DraftKey::Landing
+            && let Some(name) = &landing.resolving
+        {
             self.say(format!(
                 "{name} is still resolving; this waits until its server answers"
             ));
             return nothing;
         }
-        let key = self.draft_in_view();
         // A Session begun from an issue needs no words of the reader's own.
         let unwritten = self.drafts.text(&key).trim().is_empty();
         let from_issue = (unwritten && key == DraftKey::Landing)
@@ -349,7 +354,7 @@ impl ClientModel {
         landing: &LandingPlace,
     ) -> (ClientTransition, SubmissionOutcome) {
         let nothing = (ClientTransition::Continue, SubmissionOutcome::Nothing);
-        if self.submissions.pending_prompt_id().is_some() {
+        if self.submissions.on_its_way_from(&DraftKey::Landing) {
             return nothing;
         }
         let origin = self.landing_origin.clone();
@@ -546,7 +551,7 @@ impl ClientModel {
         }
         let prompt = self
             .submissions
-            .pending_prompt()
+            .beginning_prompt()
             .expect("a preparation awaited has its pending submission")
             .clone();
         self.submissions.begin_creating();
@@ -584,7 +589,7 @@ impl ClientModel {
                 ..Applied::default()
             };
         }
-        if !self.submissions.awaits_creation_attempt(attempt, prompt_id) {
+        if !self.submissions.awaits_preparation(attempt, prompt_id) {
             return Applied::default();
         }
         if (failure.server_not_reached || self.own_server_away())
@@ -680,7 +685,6 @@ impl ClientModel {
                 pending.source,
                 &pending.prompt,
             );
-            self.clear_composer_line();
             return;
         }
         self.reconcile_pending_submission();
@@ -712,7 +716,7 @@ impl ClientModel {
         prompt_id: PromptId,
         error: String,
     ) -> Option<ProvisionalSession> {
-        if self.submissions.pending_prompt_id() != Some(prompt_id) {
+        if !self.submissions.is_on_its_way(prompt_id) {
             return None;
         }
         // A Provisional Session stands for a Server's answer about a Session.
@@ -728,10 +732,10 @@ impl ClientModel {
         } else {
             None
         };
-        let route_open = self.open.route().is_some();
+        let in_view = self.draft_in_view();
         let failed = self
             .submissions
-            .fail(prompt_id, error, route_open)
+            .fail(prompt_id, error, &in_view)
             .expect("the Prompt on its way was just observed");
         self.drafts.admission_failed(failed.source, &failed.prompt);
         abandoned
@@ -892,15 +896,6 @@ impl ClientModel {
         ClientTransition::Continue
     }
 
-    /// Hands the reader the refusal owed to the Landing, now that it is the
-    /// Landing they stand on, with the draft it gives back.
-    pub(crate) fn deliver_deferred_refusal(&mut self) {
-        if let Some((error, prompt)) = self.submissions.take_deferred_refusal() {
-            self.drafts.admission_failed(DraftKey::Landing, &prompt);
-            self.say(error);
-        }
-    }
-
     /// Remembers the one undelivered Prompt an interrupt just asked to withdraw,
     /// so this client — the one that interrupted — is the one its text comes
     /// back to when the Session says it was cancelled.
@@ -974,15 +969,18 @@ impl ClientModel {
         else {
             return;
         };
-        let Some(pending) = self.submissions.take_reported(&session, snapshot) else {
-            return;
-        };
-        self.drafts.admission_reconciled(
-            pending.source,
-            DraftKey::Session(session),
-            &pending.prompt,
-        );
-        self.clear_composer_line();
+        let mut reported = Vec::new();
+        while let Some(pending) = self.submissions.take_reported(&session, snapshot) {
+            reported.push(pending);
+        }
+        for pending in reported {
+            self.drafts.admission_reconciled(
+                pending.source,
+                DraftKey::Session(session.clone()),
+                &pending.prompt,
+            );
+            self.clear_composer_line();
+        }
     }
 
     fn reconcile_failed_submissions(&mut self) {
@@ -1360,14 +1358,15 @@ impl ClientModel {
         })
     }
 
-    /// The Prompt on its way to `origin`, to a Session there or to begin one.
-    pub(crate) fn submission_pending_to(&self, origin: &Origin) -> Option<PromptId> {
+    /// The Prompts on their way to `origin`, each to a Session there or to
+    /// begin one.
+    pub(crate) fn submissions_pending_to(&self, origin: &Origin) -> Vec<PromptId> {
         self.submissions.pending_to(origin, &self.landing_origin)
     }
 
-    /// The Prompt on its way, where one is.
-    pub(crate) fn pending_prompt_id(&self) -> Option<PromptId> {
-        self.submissions.pending_prompt_id()
+    /// The Prompt on its way to begin a Session, where one is.
+    pub(crate) fn beginning_prompt_id(&self) -> Option<PromptId> {
+        self.submissions.beginning_prompt().map(|prompt| prompt.id)
     }
 }
 

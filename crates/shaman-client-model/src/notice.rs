@@ -75,7 +75,7 @@ pub enum NoticeKind {
     AttachmentsDemoted,
     /// The Remote the Landing stood on ended its Pairing or could not be spoken
     /// with, moving the Landing back to this machine's Landing.
-    RemoteEnded,
+    RemoteEnded(String),
     /// Serving, asked for as this machine's own Server started, could not
     /// start for want of its identity key.
     IdentityStartupBlocked,
@@ -361,7 +361,7 @@ impl ModelNotices {
     ) {
         self.remote_endings += 1;
         self.raise(ModelNotice {
-            kind: NoticeKind::RemoteEnded,
+            kind: NoticeKind::RemoteEnded(remote.to_owned()),
             identity: NoticeIdentity::RemoteEnded(self.remote_endings, reason, fingerprint),
             severity: NoticeSeverity::Warning,
             text: reason.notice_text(remote),
@@ -741,7 +741,10 @@ mod tests {
             notices.showing().unwrap().text,
             "studio runs an older Shaman. Update it there to reach it."
         );
-        assert_eq!(notices.showing().unwrap().kind, NoticeKind::RemoteEnded);
+        assert_eq!(
+            notices.showing().unwrap().kind,
+            NoticeKind::RemoteEnded("studio".to_owned())
+        );
 
         // A newer RemoteEnded replaces an active older one rather than stacking.
         notices.receive_remote_ended("studio", RemoteLeftReason::RemovedByRemote, None);

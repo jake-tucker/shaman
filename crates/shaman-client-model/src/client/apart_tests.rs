@@ -4,7 +4,7 @@
 
 use shaman_protocol::{
     AgentSelection, ApprovalPosture, AttachmentId, ClaudePermissionMode, ModelId, Origin,
-    PeerGrantPreset, PromptDelivery, ProviderId, Remote, RemoteStatus, ResolvedWorkspace,
+    PeerGrantPreset, PromptDelivery, PromptId, ProviderId, Remote, RemoteStatus, ResolvedWorkspace,
     SessionReference,
 };
 
@@ -16,9 +16,11 @@ use crate::{
     events::ManagedEvent,
     fixtures::{
         act, apply, catalog, intent, land, model, moment, open_at, open_landing, own_lifecycle,
-        paired, recovering, root, snapshot, studio, submit, write,
+        paired, recovering, root, snapshot, studio, submit, submit_preparing, write,
     },
+    notice::NoticeKind,
     remotes::{LandingSentHome, OpenSessionRenamed, RemoteLeftReason},
+    submission::{LandingPlace, PreparationFailure},
 };
 
 /// Which Server each stands on: the Landing's, and the open Session's.
@@ -375,4 +377,305 @@ fn a_prompt_beginning_a_session_survives_reading_another_and_opens_nothing_as_it
     );
     assert!(model.submission_pending(), "it is still on its way");
     assert_eq!(model.open_origin(), &Origin::Local);
+}
+
+/// What `sent` admits to a Session, or a failure to have sent it.
+fn admitted(sent: crate::entrance::Applied) -> (SessionReference, PromptId) {
+    match sent.transition {
+        ClientTransition::AdmitPrompt { session, request } => (session, request.prompt.id),
+        other => panic!("the prompt goes to the open session, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_session_begun_from_the_landing_holds_nothing_back_from_a_session_elsewhere() {
+    let mut model = standing_on(&studio());
+    write(&mut model, "begin over there");
+    let ClientTransition::PrepareCheckout {
+        attempt, prompt_id, ..
+    } = submit_preparing(&mut model).transition
+    else {
+        panic!("a new worktree is prepared first");
+    };
+    let session = snapshot();
+    open_at(&mut model, Origin::Local, &session);
+    write(&mut model, "and this here");
+    assert!(model.composer_button().enabled);
+
+    let (reference, sent) = admitted(submit(&mut model, PromptDelivery::Steer));
+    assert_eq!(reference.origin, Origin::Local);
+    write(&mut model, "a second");
+    assert!(
+        !model.composer_button().enabled,
+        "the session's own is on its way"
+    );
+    assert_eq!(
+        submit(&mut model, PromptDelivery::Steer).transition,
+        ClientTransition::Continue
+    );
+
+    // The preparation's failure is the landing's, said there and nowhere else.
+    let failed = apply(
+        &mut model,
+        ClientEvent::CheckoutPreparationFailed {
+            attempt,
+            prompt_id,
+            failure: PreparationFailure {
+                error: "no room".to_owned(),
+                server_not_reached: false,
+                forbidden: false,
+            },
+        },
+    );
+    assert!(failed.answered);
+    assert_eq!(model.composer_line(), None);
+    assert!(!model.composer_button().enabled, "the other still is");
+
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmissionFailed {
+            session: reference,
+            prompt_id: sent,
+            error: "not now".to_owned(),
+        },
+    );
+    assert_eq!(model.composer_line(), Some("not now"));
+    assert_eq!(model.drafts().text(&model.draft_in_view()), "and this here");
+
+    open_landing(&mut model);
+    assert_eq!(model.composer_line(), Some("no room"));
+    assert_eq!(model.drafts().text(&DraftKey::Landing), "begin over there");
+}
+
+#[test]
+fn a_prompt_on_its_way_to_a_session_holds_back_that_session_alone() {
+    for origin in [Origin::Local, studio()] {
+        let mut model = standing_on(&Origin::Local);
+        let (first, second) = (snapshot(), snapshot());
+        open_at(&mut model, origin.clone(), &first);
+        write(&mut model, "to the first");
+        let (to_first, first_prompt) = admitted(submit(&mut model, PromptDelivery::Steer));
+
+        open_at(&mut model, origin, &second);
+        write(&mut model, "to the second");
+        let (to_second, _) = admitted(submit(&mut model, PromptDelivery::Steer));
+        assert_ne!(to_first, to_second);
+
+        open_landing(&mut model);
+        write(&mut model, "to begin");
+        assert!(matches!(
+            submit(&mut model, PromptDelivery::Steer).transition,
+            ClientTransition::CreateSession { .. }
+        ));
+
+        // The first's refusal is its own, wherever the reader is by then.
+        apply(
+            &mut model,
+            ClientEvent::PromptAdmissionFailed {
+                session: to_first.clone(),
+                prompt_id: first_prompt,
+                error: "refused".to_owned(),
+            },
+        );
+        assert_eq!(model.composer_line(), None);
+        assert!(model.provisional().is_some(), "the claim stands");
+        act(&mut model, ReaderAct::OpenSession(to_first, moment()));
+        assert_eq!(model.composer_line(), Some("refused"));
+        assert_eq!(model.drafts().text(&model.draft_in_view()), "to the first");
+    }
+}
+
+#[test]
+fn a_prompt_admitted_to_a_session_left_is_settled_there_and_says_nothing_here() {
+    let mut model = standing_on(&Origin::Local);
+    open_at(&mut model, studio(), &snapshot());
+    write(&mut model, "a reply");
+    let (session, prompt_id) = admitted(submit(&mut model, PromptDelivery::Steer));
+    open_landing(&mut model);
+    model.say("something of the landing's");
+
+    apply(
+        &mut model,
+        ClientEvent::PromptAdmitted { session, prompt_id },
+    );
+
+    assert!(!model.submission_pending());
+    assert_eq!(model.composer_line(), Some("something of the landing's"));
+}
+
+#[test]
+fn a_workspace_resolving_for_the_landing_holds_back_no_session() {
+    let mut model = standing_on(&studio());
+    open_at(&mut model, Origin::Local, &snapshot());
+    write(&mut model, "a reply");
+
+    let sent = act(
+        &mut model,
+        ReaderAct::Submit {
+            delivery: PromptDelivery::Steer,
+            landing: LandingPlace {
+                resolving: Some("atlas".to_owned()),
+                ..crate::fixtures::landing()
+            },
+        },
+    );
+
+    admitted(sent);
+    assert_eq!(model.composer_line(), None);
+}
+
+/// A model whose Landing stands on "studio", with a Session begun there from a
+/// draft holding a picture, and a Session open on this machine.
+fn beginning_with_a_picture() -> (ClientModel, PromptId) {
+    let mut model = standing_on(&studio());
+    write(&mut model, "look at this");
+    model
+        .drafts_mut()
+        .draft_mut(DraftKey::Landing)
+        .insert_attachment(0..0, AttachmentId::new("picture"))
+        .expect("the start is a span");
+    let ClientTransition::CreateSession { request, .. } =
+        submit(&mut model, PromptDelivery::Steer).transition
+    else {
+        panic!("the landing asks for a session");
+    };
+    assert_eq!(request.prompt.attachments.len(), 1);
+    open_at(&mut model, Origin::Local, &snapshot());
+    (model, request.prompt.id)
+}
+
+#[test]
+fn what_a_pairing_ending_gives_back_binds_nothing_its_remote_stored() {
+    for already_refused in [false, true] {
+        let (mut model, prompt_id) = beginning_with_a_picture();
+        if already_refused {
+            let attempt = model.current_creation_attempt().expect("it is asked for");
+            apply(
+                &mut model,
+                ClientEvent::SessionCreationFailed {
+                    attempt,
+                    prompt_id,
+                    code: None,
+                    error: "no room".to_owned(),
+                },
+            );
+        }
+
+        let applied = own_lifecycle(&mut model, ManagedEvent::Remotes(Vec::new()));
+
+        assert_eq!(applied.left_behind.in_draft.len(), 1);
+        assert!(
+            model
+                .notices()
+                .active()
+                .iter()
+                .any(|notice| notice.kind == NoticeKind::AttachmentsDemoted),
+            "the reader is warned of what was left behind"
+        );
+
+        open_landing(&mut model);
+        assert!(
+            model
+                .drafts()
+                .text(&DraftKey::Landing)
+                .contains("look at this")
+        );
+        assert!(
+            model
+                .drafts()
+                .bound_attachments(&DraftKey::Landing)
+                .is_empty()
+        );
+        assert!(model.composer_line().is_some(), "and told why it came back");
+    }
+}
+
+#[test]
+fn a_refusal_for_silence_goes_as_the_server_it_names_answers_and_no_other() {
+    let mut model = model();
+    own_lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![
+            paired("studio", "studio-fp"),
+            paired("garage", "garage-fp"),
+        ]),
+    );
+    let garage = Origin::Remote("garage".to_owned());
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    open_at(&mut model, garage.clone(), &snapshot());
+    for origin in [&studio(), &garage] {
+        catalog(&mut model, origin, ManagedEvent::Recovering(recovering(1)));
+    }
+    let refusal = model
+        .refuse_landing_if_unreachable()
+        .expect("the landing's server is silent");
+
+    catalog(&mut model, &garage, ManagedEvent::RemoteRecovered);
+    assert_eq!(
+        model.composer_line(),
+        Some(refusal.as_str()),
+        "the line is about the other"
+    );
+
+    catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
+    assert_eq!(model.composer_line(), None);
+}
+
+#[test]
+fn the_landings_remote_and_the_sessions_ending_together_are_each_seen_to() {
+    // Whichever of the two is listed first.
+    for (landing, open_on) in [("attic", "studio"), ("studio", "attic")] {
+        let [landing, open_on] = [landing, open_on].map(|name| Origin::Remote(name.to_owned()));
+        let mut model = model();
+        own_lifecycle(
+            &mut model,
+            ManagedEvent::Remotes(vec![
+                paired("attic", "attic-fp"),
+                paired("studio", "studio-fp"),
+            ]),
+        );
+        act(&mut model, ReaderAct::MoveLanding(landing.clone()));
+        write(&mut model, "begin here");
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Landing)
+            .insert_attachment(0..0, AttachmentId::new("the landing's"))
+            .expect("the start is a span");
+        let session = snapshot();
+        open_at(&mut model, open_on.clone(), &session);
+        let open = SessionReference::new(open_on.clone(), session.session.id);
+        write(&mut model, "a reply");
+        model
+            .drafts_mut()
+            .draft_mut(DraftKey::Session(open.clone()))
+            .insert_attachment(0..0, AttachmentId::new("the session's"))
+            .expect("the start is a span");
+
+        let applied = own_lifecycle(&mut model, ManagedEvent::Remotes(Vec::new()));
+
+        assert_eq!(applied.ended, Some(open));
+        assert!(applied.left);
+        assert_eq!(
+            applied.landing_sent_home,
+            Some(LandingSentHome {
+                origin: landing.clone(),
+                reason: RemoteLeftReason::RemovedFromThisMachine,
+            })
+        );
+        assert_eq!(applied.left_behind.in_draft.len(), 2);
+        assert_eq!(model.landing_origin(), &Origin::Local);
+        assert!(model.open().route().is_none());
+        assert!(model.drafts().text(&DraftKey::Landing).contains("a reply"));
+        let line = model.composer_line().expect("the reader is told");
+        assert!(line.contains(open_on.remote_name().unwrap()), "{line}");
+        for origin in [&landing, &open_on] {
+            let name = origin.remote_name().unwrap();
+            assert!(
+                model.notices().active().iter().any(|notice| notice.kind
+                    == NoticeKind::RemoteEnded(name.to_owned())
+                    && notice.text.contains(name)),
+                "{name} is told of"
+            );
+        }
+    }
 }

@@ -6,12 +6,12 @@ use crate::tui_rendering::support::{
     WorkspaceDir, application_looking_at_studio, connected_application, deliver_remotes,
     failed_session_snapshot, grace_elapses, invoke, key, listed_session, remote_granting,
     rendered_application_rows, reveal_sidebar_listing, said, studio_stops_answering,
-    type_terminal_text, workspace_dir,
+    type_terminal_text, workspace_dir, workspace_listing,
 };
 use crossterm::event::KeyCode;
 use shaman::{
     managed_client::ManagedEvent,
-    protocol::{Origin, PromptId, RemoteStatus, SessionId, SessionReference},
+    protocol::{Origin, PromptId, RemoteStatus, SessionId, SessionReference, Workspace},
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
 };
 use std::time::Duration;
@@ -36,11 +36,21 @@ fn apart(landing: &Origin) -> (Application, SessionReference, WorkspaceDir) {
     };
     type_terminal_text(&mut application, "Half a thought");
     let session = SessionReference::new(open_on, SessionId::new());
-    let directory = workspace.path().join("apart");
+    open_from_sidebar(&mut application, &session, workspace.path());
+    (application, session, workspace)
+}
+
+/// Opens `session` from its Sidebar row, working beneath `root`.
+fn open_from_sidebar(
+    application: &mut Application,
+    session: &SessionReference,
+    root: &std::path::Path,
+) {
+    let directory = root.join("apart");
     // Showing the Sidebar gives it the keys: on its scope, then past the
     // affordance beside that to the first row.
     reveal_sidebar_listing(
-        &mut application,
+        application,
         &session.origin,
         vec![listed_session(
             session.session_id,
@@ -50,10 +60,10 @@ fn apart(landing: &Origin) -> (Application, SessionReference, WorkspaceDir) {
             1,
         )],
     );
-    key(&mut application, KeyCode::Down);
-    key(&mut application, KeyCode::Down);
+    key(application, KeyCode::Down);
+    key(application, KeyCode::Down);
     assert_eq!(
-        key(&mut application, KeyCode::Enter),
+        key(application, KeyCode::Enter),
         ApplicationTransition::ViewAndAttachSession(session.clone())
     );
     application
@@ -67,7 +77,6 @@ fn apart(landing: &Origin) -> (Application, SessionReference, WorkspaceDir) {
             ),
         })
         .expect("open the session");
-    (application, session, workspace)
 }
 
 /// `studio` is found to run an older Shaman than this side can speak with.
@@ -194,4 +203,70 @@ fn an_open_session_whose_remote_ends_gives_its_draft_to_the_landing() {
         screen.contains("studio is older than this Shaman"),
         "{screen}"
     );
+}
+
+#[test]
+fn a_workspace_resolving_for_the_landing_holds_back_no_open_session() {
+    let workspace = workspace_dir();
+    let mut application = connected_application(workspace.path());
+    deliver_remotes(&mut application, vec![remote_granting("studio", None)]);
+    let open = SessionReference::new(studio(), SessionId::new());
+    let ApplicationTransition::ListWorkspaces(request) =
+        invoke(&mut application, SemanticCommandId::WorkspaceList)
+    else {
+        panic!("the workspace picker lists the landing's workspaces");
+    };
+    let atlas = workspace.path().join("atlas");
+    std::fs::create_dir(&atlas).expect("make the workspace");
+    application
+        .handle_event(ApplicationEvent::WorkspacesListed {
+            request,
+            listing: workspace_listing(vec![Workspace::directory(atlas)]),
+        })
+        .expect("list the workspaces");
+    type_terminal_text(&mut application, "atlas");
+    let chosen = key(&mut application, KeyCode::Enter);
+    assert!(
+        matches!(
+            chosen,
+            ApplicationTransition::DetachSessionAndResolveWorkspace { .. }
+        ),
+        "{chosen:?}"
+    );
+    open_from_sidebar(&mut application, &open, workspace.path());
+    type_terminal_text(&mut application, "A reply");
+
+    assert!(matches!(
+        key(&mut application, KeyCode::Enter),
+        ApplicationTransition::AdmitPrompt { session, .. } if session == open
+    ));
+}
+
+#[test]
+fn a_session_and_a_landing_whose_remotes_end_together_are_both_told_of() {
+    let workspace = workspace_dir();
+    let mut application = application_looking_at_studio();
+    deliver_remotes(
+        &mut application,
+        vec![
+            remote_granting("studio", None),
+            remote_granting("attic", None),
+        ],
+    );
+    let session = SessionReference::new(Origin::Remote("attic".to_owned()), SessionId::new());
+    open_from_sidebar(&mut application, &session, workspace.path());
+    type_terminal_text(&mut application, "A reply");
+
+    deliver_remotes(&mut application, Vec::new());
+
+    assert_eq!(*application.client_model().landing_origin(), Origin::Local);
+    assert_eq!(application.client_model().open().route(), None);
+    let screen = said(&application, ROOM);
+    assert!(screen.contains("A reply"), "{screen}");
+    for name in ["studio", "attic"] {
+        assert!(
+            screen.contains(&format!("{name} was removed")),
+            "{name} is told of: {screen}"
+        );
+    }
 }
