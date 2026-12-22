@@ -300,8 +300,8 @@ fn an_answer_to_a_choice_let_go_of_moves_nothing() {
         press(rt, &machine_key(&Origin::Local));
         settle(rt);
     };
-    let let_go: [&dyn Fn(&mut Runtime<Window>); 4] =
-        [&closed, &reopened, &chose_another, &chose_this_machine];
+    let let_go: [fn(&mut Runtime<Window>); 4] =
+        [closed, reopened, chose_another, chose_this_machine];
     for (at, let_go) in let_go.into_iter().enumerate() {
         let (mut rt, mut replies) = told(&[
             ("studio", RemoteStatus::Behind),
@@ -403,6 +403,22 @@ fn inside_a_session_the_list_opens_in_the_sidebar_and_a_choice_leaves_it_for_the
         assert!(find(&rt, "landing").is_some());
         assert!(!rt.state.panes.sidebar.is_peeking());
         assert!(rt.state.composer.focused);
+    }
+}
+
+#[test]
+fn a_choice_leaves_a_session_still_being_created_for_the_landing() {
+    for chosen in [Origin::Local, studio()] {
+        let mut rt = landed(&[("studio", RemoteStatus::Available)]);
+        tap(&mut rt, Key::Text("Mend the gate".to_owned()));
+        tap(&mut rt, Key::Enter);
+        assert!(rt.state.model.provisional().is_some());
+        connect(&mut rt);
+        press(&mut rt, &machine_key(&chosen));
+        settle(&mut rt);
+        assert_eq!(rt.state.model.landing_origin(), &chosen);
+        assert!(rt.state.model.landing_is_shown());
+        assert!(find(&rt, "landing").is_some());
     }
 }
 
