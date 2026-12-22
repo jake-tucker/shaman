@@ -31,6 +31,13 @@ pub(crate) const fn speaks_with(status: RemoteStatus) -> bool {
     RemoteLeftReason::from_terminal_status(status).is_none()
 }
 
+/// Why the Landing can't be moved to the Remote `name`, its status being
+/// `status`, where it can't: its Pairing ended, or one side is too old for the
+/// other. One merely out of reach can be chosen, and the Landing says so there.
+pub fn why_not_begin_on(name: &str, status: RemoteStatus) -> Option<String> {
+    RemoteLeftReason::from_terminal_status(status).map(|reason| reason.notice_text(name))
+}
+
 /// The machines a reader chooses among, wherever a surface has them choose
 /// one: this one, then each of the Remotes `spoken_with`, in the order the
 /// Server lists them. None at all where that leaves nothing to choose between.
@@ -245,9 +252,10 @@ impl RemoteLeftReason {
         }
     }
 
-    /// The one-sentence Notice for the desktop app's notice strip, naming
-    /// which end removed the Pairing or which side to update (never saying
-    /// "version" or "floor", ADR-0078).
+    /// The one sentence a reader is told it in, as the desktop app's notice
+    /// strip and a refused choice of machine say it, naming which end removed
+    /// the Pairing or which side to update (never saying "version" or "floor",
+    /// ADR-0078).
     pub fn notice_text(self, name: &str) -> String {
         match self {
             Self::RemovedFromThisMachine => format!("{name} was removed from this machine."),
@@ -332,6 +340,16 @@ impl KnownRemotes {
         self.listed()
             .iter()
             .any(|remote| speaks_with(remote.status))
+    }
+
+    /// Why the Landing can't be moved to `origin`, where it can't: see
+    /// [`why_not_begin_on`]. One no longer listed was removed.
+    pub fn why_not_begin_on(&self, origin: &Origin) -> Option<String> {
+        let name = origin.remote_name()?;
+        self.named(name).map_or_else(
+            || Some(RemoteLeftReason::RemovedFromThisMachine.notice_text(name)),
+            |remote| why_not_begin_on(name, remote.status),
+        )
     }
 
     /// Whether the Server has listed its Remotes yet.
@@ -695,6 +713,52 @@ mod tests {
             let lower = text.to_ascii_lowercase();
             assert!(!lower.contains("version"), "{text} must not say 'version'");
             assert!(!lower.contains("floor"), "{text} must not say 'floor'");
+        }
+    }
+
+    #[test]
+    fn a_remote_out_of_reach_can_be_begun_on_and_one_ended_or_too_old_cannot() {
+        let mut known = KnownRemotes::default();
+        let listed = [
+            ("near", RemoteStatus::Available),
+            ("silent", RemoteStatus::Unavailable),
+            ("gone", RemoteStatus::Revoked),
+            ("older", RemoteStatus::Behind),
+            ("newer", RemoteStatus::Ahead),
+        ];
+        known.hear(
+            listed
+                .iter()
+                .map(|(name, status)| Remote {
+                    status: *status,
+                    ..remote(name, name)
+                })
+                .collect(),
+        );
+        assert_eq!(known.why_not_begin_on(&Origin::Local), None);
+        for (name, why) in [
+            ("near", None),
+            ("silent", None),
+            (
+                "gone",
+                Some("gone removed this machine. Pair again with a fresh invite using `/pair`."),
+            ),
+            (
+                "older",
+                Some("older runs an older Shaman. Update it there to reach it."),
+            ),
+            (
+                "newer",
+                Some("Update Shaman on this machine to reach newer."),
+            ),
+            ("unlisted", Some("unlisted was removed from this machine.")),
+        ] {
+            assert_eq!(
+                known
+                    .why_not_begin_on(&Origin::Remote(name.to_owned()))
+                    .as_deref(),
+                why
+            );
         }
     }
 
