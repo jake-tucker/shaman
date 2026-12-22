@@ -350,6 +350,11 @@ lto = "thin"
 # variables, build with `CARGO_PROFILE_DEV_DEBUG=full`.
 [profile.dev]
 debug = "line-tables-only"
+# macOS otherwise keeps every object file beside the test binaries, and each rebuild adds a full set without removing
+# the last: hundreds of thousands within a day. Security.framework lists the directory of the program that first checks a
+# certificate, so tests then time out. Without them a panic still names its file and line, and a backtrace those of the
+# libraries, but not of the test's own frames; for those, build with `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked`.
+split-debuginfo = "off"
 
 # Compile third-party dependencies with optimization and without debug info in dev/test builds.
 # Workspace crates stay unoptimized with line tables for fast incremental builds and full panic
