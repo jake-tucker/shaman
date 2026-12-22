@@ -338,7 +338,8 @@ struct PendingCheck {
     _cancel: tokio::sync::oneshot::Sender<()>,
     network: u64,
     ways: Vec<Way>,
-    answer: tokio::sync::watch::Receiver<Option<RemoteHealth>>,
+    /// None yet, and none ever where the check is overtaken by a change.
+    answer: tokio::sync::watch::Receiver<Option<Result<RemoteHealth, PairingFailure>>>,
 }
 
 /// How one way of a Remote stood when it was last asked.
@@ -4838,12 +4839,40 @@ impl Redeemer {
         self.check_with_deadline(name, DEFAULT_CHECK_DEADLINE).await
     }
 
+    /// A check whose Remote's ways or whose network changed under it says
+    /// nothing of either as they stand now, so it is made again within the
+    /// one `deadline`, for as long as the Pairing it was asked of stands.
     async fn check_with_deadline(
         &self,
         name: &str,
         deadline: std::time::Duration,
     ) -> std::result::Result<RemoteHealth, PairingFailure> {
-        let remote = self.stored_remote(name)?;
+        let ends = tokio::time::Instant::now() + deadline;
+        let mut remote = self.stored_remote(name)?;
+        let asked = PairingKey::of(&remote);
+        loop {
+            let left = ends.saturating_duration_since(tokio::time::Instant::now());
+            if let Some(answer) = self.check_as_it_stands(remote, left).await {
+                return answer;
+            }
+            remote = self.stored_remote(name)?;
+            if PairingKey::of(&remote) != asked || tokio::time::Instant::now() >= ends {
+                return Err(PairingFailure::new(
+                    SessionErrorCode::PairingConnectionFailed,
+                    "Connectivity check expired.",
+                ));
+            }
+        }
+    }
+
+    /// Checks `remote` by its ways and over the network as both stand now,
+    /// joining a check of the same already under way: none where either
+    /// changed before it was done.
+    async fn check_as_it_stands(
+        &self,
+        remote: StoredRemote,
+        deadline: std::time::Duration,
+    ) -> Option<std::result::Result<RemoteHealth, PairingFailure>> {
         let key = PairingKey::of(&remote);
         let network = self.network_generation();
         let mut answer = {
@@ -4889,12 +4918,15 @@ impl Redeemer {
                     if network != owner.network_generation() {
                         return;
                     }
-                    let Ok(WayResults {
+                    let WayResults {
                         standings: results,
                         unreachable,
-                    }) = result
-                    else {
-                        return;
+                    } = match result {
+                        Ok(results) => results,
+                        Err(failure) => {
+                            let _ = tx.send(Some(Err(failure)));
+                            return;
+                        }
                     };
                     let answered = results.iter().any(|(_, s)| *s == WayStanding::Answering);
                     let health = RemoteHealth {
@@ -4947,18 +4979,13 @@ impl Redeemer {
                     owner
                         .connectivity_changes
                         .send_modify(|seq| *seq = seq.wrapping_add(1));
-                    let _ = tx.send(Some(health));
+                    let _ = tx.send(Some(Ok(health)));
                 });
                 checks[&key].answer.clone()
             }
         };
         let _ = answer.changed().await;
-        answer.borrow_and_update().clone().ok_or_else(|| {
-            PairingFailure::new(
-                SessionErrorCode::PairingConnectionFailed,
-                "Connectivity check expired.",
-            )
-        })
+        answer.borrow_and_update().clone()
     }
 
     /// Asks the Remote `name` whether it answers by each of its ways alone,
@@ -10584,6 +10611,53 @@ mod tests {
         let snapshot = replacement.connectivity_snapshot("workstation");
         assert!(snapshot.history.is_empty());
         assert!(snapshot.last_check_age_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_check_whose_network_changes_under_it_is_made_again() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        // It says nothing to the first asked of it, and answers from then on.
+        let way = answering_at(&serving, move |_| {
+            let first = count.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                if first {
+                    std::future::pending::<()>().await;
+                }
+                http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        PAIRING_PROTOCOL_HEADER,
+                        PairingProtocol::CURRENT.header_value(),
+                    )
+                    .body(Full::new(Bytes::from(
+                        serde_json::json!({"protocol_version":PairingProtocol::CURRENT.version})
+                            .to_string(),
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+        let owner = holding_with_ways(
+            redeemer(&data),
+            &serving,
+            vec![way],
+            PeerGrant::new(PeerCapability::ALL, crate::protocol::PostureCeiling::Ask),
+        );
+        let change = async {
+            while calls.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            owner.note_network_change();
+        };
+        let (answer, ()) = tokio::join!(owner.check_connectivity("workstation"), change);
+        assert_eq!(
+            answer.unwrap_or_else(|e| panic!("{}", e.message)).status,
+            RemoteStatus::Available
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
