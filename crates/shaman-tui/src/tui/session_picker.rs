@@ -231,8 +231,11 @@ impl SessionPicker {
     }
 
     pub(super) fn fail_attach(&mut self, error: String) -> Vec<SessionListRequest> {
+        // Said after the rows are let go of, which lets go of what was last
+        // said beside them.
+        let asks = self.begin_listing();
         self.listing.report_error(error);
-        self.begin_listing()
+        asks
     }
 
     pub(super) fn insert(&mut self, text: &str) {

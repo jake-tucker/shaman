@@ -648,6 +648,33 @@ fn a_picker_narrowed_to_a_remote_that_fails_asks_every_workspace_afresh() {
     }
 }
 
+/// An attach refused while the picker stands has it list afresh, and what
+/// refused it stands beside the fresh listing.
+#[test]
+fn a_refused_attach_stays_said_through_the_listing_it_asks_for() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    open_picker(&mut application);
+    let request = picker_requests(
+        application
+            .handle_event(ApplicationEvent::SessionAttachFailed(
+                "target disappeared".to_owned(),
+            ))
+            .expect("refuse the attach"),
+    )
+    .remove(0);
+    let drawn = |application: &Application| rendered_application_rows(application).join("\n");
+    assert!(drawn(&application).contains("target disappeared"));
+
+    application
+        .handle_event(ApplicationEvent::SessionsListed {
+            request,
+            sessions: Vec::new(),
+        })
+        .expect("answer the fresh listing");
+    assert!(drawn(&application).contains("target disappeared"));
+}
+
 fn open_picker(application: &mut Application) -> ApplicationTransition {
     application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
