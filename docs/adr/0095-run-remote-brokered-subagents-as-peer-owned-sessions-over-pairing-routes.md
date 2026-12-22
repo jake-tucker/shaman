@@ -4,6 +4,8 @@ _ADR-0126 keeps the inactivity countdown running across connection changes. A Su
 
 _Amended by ADR-0106 and ADR-0107: remote brokered Subagents require the owning Peer's `agents:remote` Capability (removing it live triggers the same immediate stop and cascade-delete as ending the Pairing), and their inherited Approval Posture is clamped by the owning Peer's Posture Ceiling (marking `SessionApprovalPosture.clamped = true` and interrupting Working Subagents whose live downgrade returns `NextTurn` or `Failed`)._
 
+_Amended by ADR-0129: there is no outlook to preserve. Opening any session leaves the sidebar's scope and the landing alone, so a remote brokered subagent is no longer an exception. The parent's highlight, the return across servers and the thin client's tree lease stand as written._
+
 Removing Subsessions (ADR-0094) requires brokered Subagents to run not only in other Workspaces on the local Server, but also on paired Remotes — for Sidekicks always, and for regular local Agents (including a Sidekick's local Subagents) whenever `broker.crossWorkspaceSubagents` is enabled.
 
 We decided that a remote brokered Subagent lives as a real, peer-owned Session on the Serving Server (Server B), linked from a dedicated table on the parent's Server (Server A), and driven over first-class Pairing routes with a per-subagent event stream:
