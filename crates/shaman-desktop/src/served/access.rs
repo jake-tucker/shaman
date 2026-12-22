@@ -666,6 +666,8 @@ fn attached_clients_review_pastes_independently_without_contacting_the_issuer() 
     });
     let memory = rune::clipboard::memory();
     window.rt.use_clipboard(&memory);
+    // Its Server may say where the Landing stands before its Settings have come, which the window draws nothing without.
+    window.until("the Landing is drawn", |rt| find(rt, "composer"));
     press(&mut window.rt, "composer");
     // Direct loopback ways are filtered by the production policy. A loopback
     // HTTP relay is valid and remains in the dial plan on every platform.
