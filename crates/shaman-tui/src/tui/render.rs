@@ -7965,9 +7965,10 @@ fn sidebar_selector_line(
     ])
 }
 
-/// One Workspace the open selector offers, stepped in past the affordance that
-/// opened it. The scope in force is accented, the way the Session the reader
-/// has open is: both say "you are already here".
+/// One scope the open selector offers, stepped in past the affordance that
+/// opened it, a Remote's followed quietly by what it lets this side do. The
+/// scope in force is accented, the way the Session the reader has open is:
+/// both say "you are already here".
 fn sidebar_scope_line(
     scope: &SidebarScopeEntry,
     width: usize,
@@ -7978,16 +7979,31 @@ fn sidebar_scope_line(
         Some(icon) => format!("{icon} {}", scope.label),
         None => scope.label.clone(),
     };
-    sidebar_plain_line(
-        &format!("  {label}"),
-        width,
-        sidebar_focus_style(scope.focused, driving, theme),
+    let label = format!("  {label}");
+    let selected = sidebar_focus_style(scope.focused, driving, theme);
+    let named = match scope.access {
+        Some(_) => label.width().min(width),
+        None => width,
+    };
+    let mut spans = vec![sidebar_plain_span(
+        &label,
+        named,
+        selected,
         if scope.chosen {
             theme.accent.primary
         } else {
             theme.text.primary
         },
-    )
+    )];
+    if let Some(access) = &scope.access {
+        spans.push(sidebar_plain_span(
+            &format!(" · {access}"),
+            width - named,
+            selected,
+            theme.text.subdued,
+        ));
+    }
+    Line::from(spans)
 }
 
 /// The row closing a settled shelf with more under it, saying how much one ask

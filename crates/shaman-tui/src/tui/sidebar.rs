@@ -306,7 +306,7 @@ pub(super) enum SidebarEntry<'a> {
     ShowMore(SidebarShowMore),
 }
 
-/// One Workspace the selector offers, as a frame draws it.
+/// One scope the selector offers, as a frame draws it.
 #[derive(Clone, Debug)]
 pub(super) struct SidebarScopeEntry {
     pub(super) label: String,
@@ -319,6 +319,8 @@ pub(super) struct SidebarScopeEntry {
     /// none, and nothing at all for a wider scope, or while the reader keeps
     /// Icons off.
     pub(super) icon: Option<char>,
+    /// What a Remote offered lets this side do there, where it says.
+    pub(super) access: Option<String>,
     /// The scope pressing this entry asks for.
     scope: ListingScope,
 }
@@ -1966,6 +1968,10 @@ impl Sidebar {
                             ListingScope::AllWorkspaces | ListingScope::Origin(_) => None,
                         })
                         .flatten(),
+                    access: match &scope {
+                        ListingScope::Origin(origin) => listed.access_on(origin).summary(),
+                        ListingScope::AllWorkspaces | ListingScope::Workspace { .. } => None,
+                    },
                     scope,
                 }),
                 BodyEntry::ShowMore(count) => SidebarEntry::ShowMore(SidebarShowMore {

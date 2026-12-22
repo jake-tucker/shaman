@@ -5969,6 +5969,41 @@ fn with_no_remote_paired_the_selector_lists_all_workspaces_then_each_workspace()
     );
 }
 
+/// Beside its name, as the desktop's menu says it; one too old to say, and
+/// this machine, which limits nothing, say nothing.
+#[test]
+fn each_remote_the_selector_offers_says_what_it_lets_this_side_do() {
+    use shaman::protocol::{PeerGrant, PeerGrantPreset, PostureCeiling};
+
+    let workspace = workspace_dir();
+    let mut application = sidebar_focused(workspace.path(), Vec::new());
+    super::support::deliver_remotes(
+        &mut application,
+        vec![
+            super::support::remote_granting("studio", Some(PeerGrantPreset::Full.grant())),
+            super::support::remote_granting(
+                "build-box",
+                Some(PeerGrant::new([], PostureCeiling::Ask)),
+            ),
+            super::support::remote_granting("attic", None),
+        ],
+    );
+    let paused = PeerGrant::new([], PostureCeiling::Ask).summary();
+    open_selector(&mut application);
+
+    let entries = selector_entries(&application);
+    let machines: Vec<_> = entries.iter().skip(1).take(4).map(String::as_str).collect();
+    assert_eq!(
+        machines,
+        [
+            "This machine",
+            "studio · Full",
+            &format!("build-box · {paused}"),
+            "attic",
+        ]
+    );
+}
+
 /// A selector entry narrowed to one Workspace draws that Workspace's own
 /// derived Icon, the plain folder glyph where it has none, and — for
 /// `AllWorkspaces`, which names no single Workspace — neither.
