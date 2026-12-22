@@ -26,10 +26,10 @@ use std::{
 };
 
 use shaman_protocol::{
-    Activity, ActivityId, Author, FoldPosture, GroupPosture, InitialPrompt, Message, MessageId,
-    MessageRole, PromptId, PublishVisualResult, ReasoningVisibility, SessionId, SessionRevision,
-    SessionSnapshot, ToolCallVisibility, TranscriptItem, TranscriptSettings, Turn, TurnId,
-    TurnStatus,
+    Activity, ActivityId, ActivityStatus, Author, CompactionTrigger, FoldPosture, GroupPosture,
+    InitialPrompt, Message, MessageId, MessageRole, PromptId, PublishVisualResult,
+    ReasoningVisibility, SessionId, SessionRevision, SessionSnapshot, ToolCallVisibility,
+    TranscriptItem, TranscriptSettings, Turn, TurnId, TurnStatus,
 };
 
 use crate::visuals::{UnplacedTurnVisual, unplaced_turn_visuals_for_folds};
@@ -807,9 +807,9 @@ enum TurnEntryRole {
     /// An Error Activity. The last one a failed Turn recorded is its
     /// outcome and stays outside the fold; the ones it worked past are work.
     Error,
-    /// A Compaction: where the Agent's memory of the Session changed. Every
-    /// one stays outside the fold, because a memory boundary hidden with the
-    /// work would leave the reader no way to see why the Agent later forgot.
+    /// A Compaction that began its own Turn, as one asked for or scheduled
+    /// does. It stays outside the fold, because it is all its Turn holds. An
+    /// automatic one falls in the middle of a Turn's work, and is work.
     Compaction,
     /// A Route's decision, or a Reroute. Every one stays outside the fold,
     /// because it says which Model answered and why it changed, which the
@@ -988,6 +988,10 @@ impl TranscriptEntry<'_> {
                 turn_id: activity.turn_id()?,
                 role: match activity {
                     Activity::Error { .. } => TurnEntryRole::Error,
+                    Activity::Compaction {
+                        trigger: CompactionTrigger::Automatic,
+                        ..
+                    } => TurnEntryRole::Work,
                     Activity::Compaction { .. } => TurnEntryRole::Compaction,
                     Activity::Route { .. } | Activity::Reroute { .. } => TurnEntryRole::Route,
                     _ => TurnEntryRole::Work,
@@ -1148,15 +1152,8 @@ impl TurnFolding {
                     if let Some(TranscriptEntry::Activity(_, activity)) =
                         content.entry(&snapshot.transcript[position])
                     {
-                        // Interventions, errors and status updates remain in view while
-                        // the agent is working.
                         if template.is_live() {
-                            if WorkKind::of(activity).is_none()
-                                && !matches!(
-                                    activity,
-                                    Activity::Reasoning { .. } | Activity::Subagent { .. }
-                                )
-                            {
+                            if !folds_while_working(activity) {
                                 continue;
                             }
                             work.push(activity);
@@ -1270,6 +1267,27 @@ impl TurnFolding {
 
     fn marker_at(&self, position: usize) -> Option<TurnMarker> {
         self.markers.get(&position).cloned()
+    }
+}
+
+/// Whether a working Turn's fold takes `activity`. Errors, status updates and
+/// Interventions still owed an answer stay in view, and so does an
+/// Intervention that ended any way but answered, which the reader may have
+/// to act on.
+fn folds_while_working(activity: &Activity) -> bool {
+    match activity {
+        Activity::Command { .. }
+        | Activity::ToolCall { .. }
+        | Activity::FileChange { .. }
+        | Activity::Reasoning { .. }
+        | Activity::Subagent { .. }
+        | Activity::WatchOutcome { .. }
+        | Activity::Compaction { .. } => true,
+        Activity::Approval {
+            follow_up_error, ..
+        } => follow_up_error.is_none() && activity.status() == Some(ActivityStatus::Completed),
+        Activity::Questionnaire { .. } => activity.status() == Some(ActivityStatus::Completed),
+        _ => false,
     }
 }
 

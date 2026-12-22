@@ -744,6 +744,9 @@ pub fn author_text(outcome: QuestionnaireOutcome, author: &Author) -> String {
         _ => "Answered",
     };
     match author {
+        Author::Sidekick { title, .. } if title.trim().is_empty() => {
+            format!("{verb} by a sidekick")
+        }
         Author::Sidekick { title, .. } => format!("{verb} by sidekick · {title}"),
         Author::PeerSidekick { peer, .. } => format!("{verb} by sidekick on {peer}"),
         Author::Unknown => format!("{verb} on your behalf"),

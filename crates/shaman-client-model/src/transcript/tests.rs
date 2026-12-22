@@ -678,6 +678,157 @@ fn compact_progress_folds_subagents_and_names_them_on_the_marker() {
 }
 
 #[test]
+fn compact_progress_folds_watch_outcomes_and_answered_interventions_but_none_still_owed() {
+    let watch = |status| {
+        move |id, turn_id| Activity::WatchOutcome {
+            id,
+            turn_id,
+            status,
+            description: "cargo test".to_owned(),
+            summary: None,
+        }
+    };
+    let compaction = |trigger| {
+        move |id, turn_id| Activity::Compaction {
+            id,
+            turn_id,
+            status: ActivityStatus::Active,
+            trigger,
+            instructions: None,
+            before_tokens: None,
+            after_tokens: None,
+            error: None,
+            summary: None,
+            summary_truncated: false,
+        }
+    };
+    let approval = |outcome, follow_up_error: Option<&'static str>| {
+        move |id, turn_id| Activity::Approval {
+            id,
+            turn_id,
+            approval: shaman_protocol::Approval {
+                id: shaman_protocol::ApprovalId::new(),
+                subject: shaman_protocol::ApprovalSubject::Command {
+                    command: "cargo publish".to_owned(),
+                    cwd: None,
+                    actions: Vec::new(),
+                },
+                reason: None,
+            },
+            tool_activity_id: None,
+            detail_truncated: false,
+            outcome,
+            decision: Some(shaman_protocol::Decision::Accept),
+            follow_up_error: follow_up_error.map(ToOwned::to_owned),
+            asked_at: None,
+        }
+    };
+    let questionnaire = |outcome| {
+        move |id, turn_id| Activity::Questionnaire {
+            id,
+            turn_id,
+            questionnaire: Questionnaire {
+                id: QuestionnaireId::new(),
+                questions: Vec::new(),
+            },
+            outcome,
+            answer: None,
+            author: None,
+            asked_at: None,
+            settled_at: None,
+        }
+    };
+    use shaman_protocol::{ApprovalOutcome, CompactionTrigger, WatchOutcomeStatus};
+    type Built = Box<dyn Fn(ActivityId, TurnId) -> Activity>;
+    // Each beside what the marker reads, or none where its row stays in view.
+    let cases: Vec<(Built, Option<&str>)> = vec![
+        (
+            Box::new(watch(WatchOutcomeStatus::Completed)),
+            Some("\"cargo test\" completed"),
+        ),
+        (
+            Box::new(watch(WatchOutcomeStatus::Failed)),
+            Some("\"cargo test\" failed · 1 failed"),
+        ),
+        (
+            Box::new(compaction(CompactionTrigger::Automatic)),
+            Some("Compacting context"),
+        ),
+        (Box::new(compaction(CompactionTrigger::Manual)), None),
+        (Box::new(compaction(CompactionTrigger::Scheduled)), None),
+        (
+            Box::new(approval(ApprovalOutcome::Decided, None)),
+            Some("Approval: Accepted once"),
+        ),
+        (
+            Box::new(approval(ApprovalOutcome::Decided, Some("it broke"))),
+            None,
+        ),
+        (Box::new(approval(ApprovalOutcome::Pending, None)), None),
+        (
+            Box::new(approval(ApprovalOutcome::DeliveryUncertain, None)),
+            None,
+        ),
+        (
+            Box::new(questionnaire(QuestionnaireOutcome::Answered)),
+            Some("Questionnaire: Answered"),
+        ),
+        (Box::new(questionnaire(QuestionnaireOutcome::Pending)), None),
+        (
+            Box::new(questionnaire(QuestionnaireOutcome::Withdrawn)),
+            None,
+        ),
+    ];
+    for (build, reads) in cases {
+        let mut snapshot = session(TurnStatus::Active, vec![Entry::Error("replaced")]);
+        let turn = snapshot.turns[0].id;
+        let id = snapshot.activities[0].id();
+        snapshot.activities[0] = build(id, turn);
+        let mut view = View::opening_at(GroupPosture::Off);
+        view.settings.compact_progress = true;
+        let planner = TranscriptPlanner::default();
+        let units = planner.units(0, &snapshot, &[], view.disclosure());
+        let marker = match &units[..] {
+            [TranscriptUnit::TurnFold(marker)] => Some(marker.counted()),
+            _ => {
+                assert_eq!(keys(&units), vec![UnitKey::Activity(id)]);
+                None
+            }
+        };
+        assert_eq!(marker.as_deref(), reads, "{:?}", snapshot.activities[0]);
+    }
+}
+
+#[test]
+fn an_answer_a_sidekick_gave_says_so_on_the_live_marker() {
+    let mut snapshot = session(
+        TurnStatus::Active,
+        vec![Entry::SidekickAnswer(SessionId::new())],
+    );
+    let mut view = View::opening_at(GroupPosture::Off);
+    view.settings.compact_progress = true;
+    for (named, reads) in [
+        ("Tidy up", "Questionnaire: Answered by sidekick · Tidy up"),
+        (" ", "Questionnaire: Answered by a sidekick"),
+    ] {
+        let Activity::Questionnaire {
+            author: Some(Author::Sidekick { title, .. }),
+            ..
+        } = &mut snapshot.activities[0]
+        else {
+            unreachable!("a Sidekick answered it")
+        };
+        *title = named.to_owned();
+        let planner = TranscriptPlanner::default();
+        let units = planner.units(0, &snapshot, &[], view.disclosure());
+        let [TranscriptUnit::TurnFold(marker)] = &units[..] else {
+            unreachable!("the only unit is the live marker")
+        };
+        assert_eq!(marker.counted(), reads);
+    }
+}
+
+#[test]
 fn an_active_turn_has_no_fold_with_compact_progress_off() {
     let snapshot = session(
         TurnStatus::Active,

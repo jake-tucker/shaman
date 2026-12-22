@@ -376,6 +376,8 @@ fn selected_answers_have_compact_expandable_history_and_panel_keeps_transcript_n
     *stored = Some(answer);
     app.handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
         .unwrap();
+    // Answered, it stands behind its Turn's fold.
+    invoke(&mut app, SemanticCommandId::TranscriptTurnsToggle);
     app.handle_event(ApplicationEvent::Command(CommandId::FollowLatest))
         .unwrap();
     let compact = rendered_application_rows(&app).join("\n");
@@ -557,6 +559,8 @@ fn batch_navigation_retains_edits_and_reviews_supported_multiple_selections_and_
     *stored = Some(answer);
     app.handle_event(ApplicationEvent::Session(SessionEvent::snapshot(snapshot)))
         .unwrap();
+    // Answered, it stands behind its Turn's fold.
+    invoke(&mut app, SemanticCommandId::TranscriptTurnsToggle);
     invoke(&mut app, SemanticCommandId::TranscriptFoldsToggle);
     let history =
         crate::tui_rendering::support::rendered_application_rows_at(&app, 80, 28).join("\n");

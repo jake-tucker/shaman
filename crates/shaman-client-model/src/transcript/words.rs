@@ -435,7 +435,13 @@ impl LiveProgress {
         let action = running_member(work)
             .or_else(|| {
                 work.iter().rev().copied().find(|item| {
-                    WorkKind::of(item).is_some() || matches!(item, Activity::Subagent { .. })
+                    WorkKind::of(item).is_some()
+                        || matches!(
+                            item,
+                            Activity::Subagent { .. }
+                                | Activity::WatchOutcome { .. }
+                                | Activity::Compaction { .. }
+                        )
                 })
             })
             .or_else(|| work.last().copied())
@@ -456,6 +462,44 @@ fn live_action(member: &Activity, workspace: &Path) -> Option<String> {
     let status = member.status()?;
     let (present, past, detail) = match member {
         Activity::Reasoning { .. } => return Some(reasoning_label(status).to_owned()),
+        Activity::WatchOutcome {
+            status,
+            description,
+            summary,
+            ..
+        } => return Some(watch_outcome_line(*status, description, summary.as_deref())),
+        Activity::Compaction {
+            status,
+            trigger,
+            before_tokens,
+            after_tokens,
+            error,
+            ..
+        } => {
+            return Some(compaction_activity_line(
+                *status,
+                *trigger,
+                *before_tokens,
+                *after_tokens,
+                error.as_deref(),
+            ));
+        }
+        Activity::Approval {
+            outcome, decision, ..
+        } => {
+            let decided = crate::approval::outcome_text(*outcome, *decision, None);
+            return Some(format!("Approval: {decided}"));
+        }
+        Activity::Questionnaire {
+            outcome, author, ..
+        } => {
+            // One answered on the reader's behalf says who by.
+            let answered = author.as_ref().map_or_else(
+                || crate::questionnaire::outcome_text(*outcome).to_owned(),
+                |author| crate::questionnaire::author_text(*outcome, author),
+            );
+            return Some(format!("Questionnaire: {answered}"));
+        }
         Activity::Command {
             read: Some(read), ..
         }

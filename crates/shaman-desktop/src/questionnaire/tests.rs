@@ -808,6 +808,9 @@ fn transcript_row_shows_asked_and_answered_for_answered_omitted_declined_and_sec
     );
 
     let (mut rt, _replies, _session) = open_session(&snapshot);
+    // Answered, it stands behind its Turn's fold.
+    rt.update(move |window, _| window.toggle_turn(turn_id));
+    rt.frame(0.0);
     let answered_key = UnitKey::Activity(answered_id).to_string();
     let omitted_key = UnitKey::Activity(omitted_id).to_string();
     let declined_key = UnitKey::Activity(declined_id).to_string();
@@ -1108,6 +1111,9 @@ fn collapsed_sidekick_answered_questionnaire_row_names_author_below_line() {
     );
 
     let (mut rt, _replies, _session) = open_session(&snapshot);
+    // Answered, it stands behind its Turn's fold.
+    rt.update(move |window, _| window.toggle_turn(turn_id));
+    rt.frame(0.0);
     let unit_key = UnitKey::SidekickAnswer {
         row: act_id,
         sidekick: sidekick_id,

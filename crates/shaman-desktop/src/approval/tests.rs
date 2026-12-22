@@ -695,6 +695,9 @@ fn approval_leaves_a_row_in_the_transcript_and_updates_when_decided() {
     );
     rt.frame(0.0);
     assert!(find(&rt, APPROVAL_PANEL_KEY).is_none());
+    // Answered, it stands behind its Turn's fold.
+    rt.update(move |window, _| window.toggle_turn(turn_id));
+    rt.frame(0.0);
     let decided_text = text_of(&rt, &line_key(&row_key));
     assert!(
         decided_text.contains("Accepted once"),

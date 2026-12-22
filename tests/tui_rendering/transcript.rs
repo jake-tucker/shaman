@@ -3384,7 +3384,7 @@ fn session_opened_under(
 }
 
 /// Show the individual groups and messages while the turn is active.
-fn detailed_application(workspace: &std::path::Path) -> Application {
+pub(super) fn detailed_application(workspace: &std::path::Path) -> Application {
     let mut application = connected_application(workspace);
     let mut settings = EffectiveSettings::default();
     settings.transcript.compact_progress = false;
@@ -4980,7 +4980,7 @@ fn watch_outcome_rows_wear_the_outcome_marker_for_each_status_beside_the_provide
 
     for (status, description, summary, row, color) in cases {
         let snapshot = watch_outcome_session(workspace.path(), status, description, summary);
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach session with a watch outcome");
@@ -5198,7 +5198,7 @@ fn compaction_rows_wear_their_marker_and_say_how_the_context_changed() {
                 summary: None,
                 summary_truncated: false,
             });
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach a session with a compaction");
@@ -5236,7 +5236,7 @@ fn an_active_compaction_settles_in_place_when_its_outcome_arrives() {
         });
     let session_id = snapshot.session.id;
     let revision = snapshot.revision;
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session that is compacting");
@@ -5300,7 +5300,7 @@ fn a_compaction_row_reads_the_same_whichever_provider_compacted() {
             agent: AgentId::new(provider),
             selection,
         });
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .unwrap_or_else(|error| panic!("attach a {provider} session that compacted: {error}"));
@@ -5336,7 +5336,7 @@ fn a_completed_compaction_row_gains_its_after_reading_in_place() {
         });
     let session_id = snapshot.session.id;
     let revision = snapshot.revision;
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a session that has compacted");
@@ -5389,7 +5389,7 @@ fn summarised_compaction_session(
 #[test]
 fn a_compactions_summary_stands_behind_a_fold_that_starts_folded_and_opens_on_click() {
     let workspace = workspace_dir();
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(
             summarised_compaction_session(
@@ -5446,7 +5446,7 @@ fn a_compactions_summary_stands_behind_a_fold_that_starts_folded_and_opens_on_cl
 #[test]
 fn the_fold_posture_command_opens_and_folds_a_compactions_summary_with_every_other_fold() {
     let workspace = workspace_dir();
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(
             summarised_compaction_session(workspace.path(), "The parser work is half done.", false),
@@ -5476,7 +5476,7 @@ fn the_fold_posture_command_opens_and_folds_a_compactions_summary_with_every_oth
 #[test]
 fn a_summary_the_cap_cut_short_ends_in_its_truncation_marker_once_opened() {
     let workspace = workspace_dir();
-    let mut application = connected_application(workspace.path());
+    let mut application = detailed_application(workspace.path());
     application
         .handle_event(ApplicationEvent::SessionAttached(
             summarised_compaction_session(workspace.path(), "The parser work is half", true),
@@ -5537,7 +5537,7 @@ fn a_compaction_that_left_no_summary_has_no_fold() {
                 summary: summary.map(ToOwned::to_owned),
                 summary_truncated: false,
             });
-        let mut application = connected_application(workspace.path());
+        let mut application = detailed_application(workspace.path());
         application
             .handle_event(ApplicationEvent::SessionAttached(snapshot))
             .expect("attach a session with an unsummarised compaction");
@@ -9433,7 +9433,7 @@ fn a_settled_turn_loses_its_marker_only_when_hidden_reasoning_was_all_it_did() {
 }
 
 #[test]
-fn a_compaction_stays_outside_its_folded_turn() {
+fn an_automatic_compaction_folds_with_the_work_around_it() {
     let workspace = workspace_dir();
     let mut snapshot = command_run_snapshot(
         SessionId::new(),
@@ -9453,23 +9453,30 @@ fn a_compaction_stays_outside_its_folded_turn() {
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach a settled turn that compacted");
 
-    let rows = rendered_application_rows_at(&application, 80, 24);
-    let text = rows.join("\n");
+    let compacted = "✓ Compacted context · 182K → 31K (automatic)";
+    let text = rendered_application_rows_at(&application, 80, 24).join("\n");
     assert!(
-        !text.contains("1 command"),
-        "the turn fold hides the work around the compaction: {text}"
+        !text.contains("1 command") && !text.contains(compacted),
+        "the turn fold hides the compaction with the work around it: {text}"
     );
+
+    application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            SemanticCommandId::TranscriptTurnsToggle,
+        )))
+        .expect("open the turn folds");
+    let rows = rendered_application_rows_at(&application, 80, 24);
     let order = [
         "Run the workflow",
         "✓ Worked",
-        "✓ Compacted context · 182K → 31K (automatic)",
+        compacted,
         "The workflow is green.",
     ]
     .map(|needle| rendered_row(&rows, needle));
     assert!(
         order.is_sorted(),
-        "the compaction stands outside the fold, where the agent's memory changed, between the \
-         marker standing for the work and the answer: {text}"
+        "opened, it stands where the agent's memory changed: {}",
+        rows.join("\n")
     );
 }
 

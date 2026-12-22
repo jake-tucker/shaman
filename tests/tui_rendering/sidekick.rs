@@ -911,7 +911,7 @@ fn answered_by(workspace: &std::path::Path, author: Author) -> SessionSnapshot {
 /// The rows a reader sees of `snapshot`'s Transcript, opened in a client of
 /// its own.
 fn attached(workspace: &std::path::Path, snapshot: SessionSnapshot) -> Application {
-    let mut application = connected_application(workspace);
+    let mut application = super::transcript::detailed_application(workspace);
     application
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
         .expect("attach the session");

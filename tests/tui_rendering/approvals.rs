@@ -480,7 +480,7 @@ fn delivered_decision_keeps_a_failed_interrupt_visible_after_reconciliation() {
 #[test]
 fn approval_history_distinguishes_every_lifecycle_outcome_and_records_full_decisions() {
     let workspace = workspace_dir();
-    let mut app = connected_application(workspace.path());
+    let mut app = super::transcript::detailed_application(workspace.path());
     let (_, mut snapshot, turn_id) = enter_active_session(&mut app, workspace.path());
     let cases = [
         (ApprovalOutcome::Pending, None),

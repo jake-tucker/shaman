@@ -1535,7 +1535,10 @@ fn a_watch_outcome_says_how_its_watch_settled_beside_its_glyph() {
         ),
     );
 
-    let (rt, _replies) = reading(&snapshot);
+    let (mut rt, _replies) = reading(&snapshot);
+    // The outcomes stand behind their Turn's fold.
+    rt.update(move |window, _| window.toggle_turn(turn_id));
+    rt.frame(0.0);
 
     let line = |id| text_of(&rt, &text_key(&UnitKey::Activity(id).to_string()));
     assert_eq!(line(described), "\"cargo check\" completed");
