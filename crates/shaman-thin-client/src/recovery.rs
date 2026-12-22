@@ -42,7 +42,7 @@ use tokio::{
 use crate::{
     behind::Behind,
     lan_discovery::{NetworkPathUpdate, NetworkUnsatisfiedReason},
-    reach::{Network, Reach, Unreached},
+    reach::{ConnectionStanding, Network, Reach, Unreached},
 };
 
 /// Default promotion threshold when a suspect surviving path makes no progress
@@ -830,13 +830,32 @@ async fn run_recovery_worker(
     );
     let mut last_handled_seq: u64 = 0;
     let mut retry_pending = false;
+    let mut standing_rx = ctx.reach.standing();
+    // How many answers the Remote had given as the last round ended.
+    let mut answers_at_last_round = None;
 
     loop {
-        // 1. Wait until we either have a new trigger or a scheduled retry.
+        // 1. Wait until we either have a new trigger, a scheduled retry, or a
+        //    Remote that reads Unreachable with no round run since it last
+        //    answered. Every reader parks while it does, so one that never
+        //    asked for recovery first, such as a listing whose stream dropped
+        //    before its first snapshot, would leave it to nobody. A first
+        //    connection that is only slow is left to finish.
         let mut current_signal = *signal_rx.borrow_and_update();
-        if current_signal.seq <= last_handled_seq && !retry_pending {
-            if signal_rx.changed().await.is_err() {
-                return;
+        let unreachable = matches!(
+            *standing_rx.borrow_and_update(),
+            ConnectionStanding::Unreachable(_)
+        );
+        let unattended = unreachable && answers_at_last_round != Some(ctx.reach.noted().0);
+        if current_signal.seq <= last_handled_seq && !retry_pending && !unattended {
+            tokio::select! {
+                res = signal_rx.changed() => if res.is_err() { return; },
+                res = standing_rx.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    continue;
+                }
             }
             current_signal = *signal_rx.borrow_and_update();
         }
@@ -987,6 +1006,7 @@ async fn run_recovery_worker(
         };
 
         ctx.reach.end_check();
+        answers_at_last_round = Some(ctx.reach.noted().0);
 
         match round_result {
             RoundResult::SupersededNewGeneration => {
@@ -1213,6 +1233,65 @@ mod tests {
             is_expensive: false,
             is_constrained: false,
             unsatisfied_reason: NetworkUnsatisfiedReason::None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_lost_before_any_reader_asked_for_recovery_is_recovered_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let redeemer = Redeemer::new(
+            directory.path(),
+            shaman_pairing::PairingProtocol::CURRENT,
+            Arc::new(shaman_pairing::GivenIdentity(
+                shaman_pairing::IdentityMaterial::fresh(),
+            )),
+            shaman_pairing::RedeemerTimings::default(),
+        )
+        .unwrap();
+        let network = Network::default();
+        let reach = Reach::new(
+            Handle::current(),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            network.clone(),
+        );
+        let (_relays, relay_changes) = watch::channel(0);
+        let recovery = RemoteRecovery::spawn(
+            &Handle::current(),
+            RecoveryWorkerContext {
+                relay_changes,
+                transport: Arc::new(shaman_client::PairingTransport::new(
+                    redeemer.clone(),
+                    "desk",
+                )),
+                redeemer,
+                name: "desk".to_owned(),
+                fingerprint: "desk-key".to_owned(),
+                reach: reach.clone(),
+                visibility: Arc::new(DeviceVisibility::new()),
+                network,
+                timings: RecoveryTimings::default(),
+                listing_wanted: Arc::new(Notify::new()),
+                is_remedy_blocked: Arc::new(|| false),
+            },
+        );
+        let mut rounds = recovery.inner.completion_tx.subscribe();
+
+        // Nothing calls `trigger`: a request merely failed by every way. No
+        // Remote is held by that name, so a round ends without a retry.
+        for _ in 0..2 {
+            reach.unreached(Unreached::NoWay);
+            tokio::time::timeout(Duration::from_secs(5), rounds.changed())
+                .await
+                .expect("the worker recovers it unasked")
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), rounds.changed())
+                    .await
+                    .is_err(),
+                "one loss is one round"
+            );
+            reach.answered();
         }
     }
 

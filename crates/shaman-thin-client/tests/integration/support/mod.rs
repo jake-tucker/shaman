@@ -1641,17 +1641,21 @@ impl Window {
 
     /// What the listing shows once it shows what `shown` looks for.
     pub async fn listing_until(&self, shown: impl Fn(&Listing) -> bool) -> Listing {
-        let (sender, mut heard) = watch::channel(None);
+        let (sender, mut listings) = watch::channel(None);
         let _subscription = self.window.watch_listing(Arc::new(Heard(sender)));
         let heard = timeout(
             PROGRESS_DEADLINE,
-            heard.wait_for(|listing| listing.as_ref().is_some_and(&shown)),
+            listings.wait_for(|listing| listing.as_ref().is_some_and(&shown)),
         )
         .await;
-        match heard {
-            Ok(Ok(listing)) => listing.clone().expect("heard"),
-            _ => panic!("the listing never showed what was looked for"),
+        if let Ok(Ok(listing)) = heard {
+            return listing.clone().expect("heard");
         }
+        drop(heard);
+        panic!(
+            "the listing never showed what was looked for: {:#?}",
+            *listings.borrow()
+        )
     }
 
     /// What the Landing shows once it shows what `shown` looks for.
