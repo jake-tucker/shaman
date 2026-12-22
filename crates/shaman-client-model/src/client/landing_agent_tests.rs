@@ -15,8 +15,9 @@ use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::ManagedEvent,
     fixtures::{
-        act, answer_new_session_agent, apply, hear_catalog, hear_offered, listed, model, model_of,
-        open_landing, open_on, own_lifecycle, paired, root, snapshot, studio, write,
+        act, answer_new_session_agent, apply, catalog, hear_catalog, hear_offered, intent, listed,
+        model, model_of, open_landing, open_on, own_lifecycle, paired, root, snapshot, studio,
+        write,
     },
 };
 
@@ -460,6 +461,95 @@ fn a_prompt_waits_while_it_is_not_known_whether_the_model_is_offered() {
     hear_offered(&mut model, &studio(), &fast);
     assert_eq!(model.composer_line(), None, "it waits no longer");
     assert_eq!(created(&mut model), Some(fast));
+}
+
+#[test]
+fn a_prompt_here_goes_at_once_with_the_agent_remembered_whatever_is_known_of_it() {
+    let fast = selection("codex", "fast");
+    for status in [
+        None,
+        Some(ProviderCatalogStatus::Refreshing),
+        Some(ProviderCatalogStatus::Failed {
+            message: "codex is not signed in".to_owned(),
+        }),
+    ] {
+        let mut model = model();
+        remembered(&mut model, fast.clone());
+        if let Some(status) = status {
+            let codex = listing("codex", status, Vec::new());
+            hear_catalog(&mut model, &Origin::Local, vec![codex]);
+        }
+        assert_eq!(model.agent_in_view(), AgentInView::NotKnown, "no claim yet");
+        assert_eq!(created(&mut model), Some(fast.clone()));
+    }
+
+    let mut nothing_chosen = model();
+    own_lifecycle(
+        &mut nothing_chosen,
+        ManagedEvent::LandingMemory(Box::default()),
+    );
+    assert_eq!(created(&mut nothing_chosen), None, "the server chooses");
+}
+
+#[test]
+fn a_worktree_and_a_posture_here_are_of_the_agent_remembered_before_the_catalog_is_known() {
+    let posture = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    let mut model = model();
+    // Nothing remembered and no word from the Server: there is none to name.
+    let mut unnamed = model.clone();
+    own_lifecycle(&mut unnamed, ManagedEvent::LandingMemory(Box::default()));
+    let mut postured = unnamed.clone();
+    postured.set_landing_approval_posture(Some(posture.clone()));
+    unnamed.landing_mut().set_new_worktree(Some(intent()));
+    for mut waiting in [unnamed, postured] {
+        assert!(matches!(send(&mut waiting), ClientTransition::Continue));
+        assert_eq!(waiting.composer_line(), Some(LOADING));
+    }
+
+    let opus = selection("claude", "opus");
+    remembered(&mut model, opus.clone());
+    model.set_landing_approval_posture(Some(posture.clone()));
+    let ClientTransition::CreateSession { request, .. } = send(&mut model.clone()) else {
+        panic!("expected a session to be asked for");
+    };
+    assert_eq!(request.agent_selection, Some(opus));
+    assert_eq!(request.approval_posture, Some(posture));
+
+    model.adopt_landing(ResolvedWorkspace::directory(root().to_path_buf()));
+    model.landing_mut().set_new_worktree(Some(intent()));
+    write(&mut model, "mend the gate");
+    let landing = model.landing_place();
+    let delivery = PromptDelivery::Steer;
+    let asked = act(&mut model, ReaderAct::Submit { delivery, landing }).transition;
+    let ClientTransition::PrepareCheckout { request, .. } = asked else {
+        panic!("expected a worktree to be asked for, got {asked:?}");
+    };
+    assert_eq!(request.provider, ProviderId::new("claude"));
+}
+
+#[test]
+fn a_prompt_held_on_a_remote_is_left_to_the_reader_to_send() {
+    let mut model = model();
+    let fast = selection("codex", "fast");
+    remembered(&mut model, fast.clone());
+    to_studio(&mut model);
+    assert!(matches!(send(&mut model), ClientTransition::Continue));
+    assert_eq!(model.composer_line(), Some(LOADING));
+
+    let heard = ManagedEvent::ModelCatalog(shaman_protocol::ModelCatalog {
+        providers: vec![listing(
+            "codex",
+            ProviderCatalogStatus::Fresh,
+            vec![descriptor("codex", "fast", true, &[])],
+        )],
+    });
+    let applied = catalog(&mut model, &studio(), heard);
+    assert!(matches!(applied.transition, ClientTransition::Continue));
+    assert_eq!(model.composer_line(), None);
+    assert!(model.provisional().is_none());
+    assert!(!model.drafts().text(&model.draft_in_view()).is_empty());
 }
 
 #[test]

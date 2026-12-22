@@ -519,7 +519,7 @@ impl ClientModel {
     /// unique default Model where an open Session names none), from the catalog
     /// cached for the Origin the open Session lives on, else the Landing's.
     pub fn current_model_descriptor(&self) -> Option<&ModelDescriptor> {
-        if self.open.route().is_none() && self.worktree_provider().is_none() {
+        if self.open.route().is_none() && self.landing_provider().is_none() {
             return None;
         }
         self.model_picker
@@ -542,7 +542,7 @@ impl ClientModel {
     /// the Agent a Session begun there begins with. None while it is not known
     /// which.
     pub fn landing_posture_provider(&self) -> Option<ProviderId> {
-        self.worktree_provider()
+        self.landing_provider()
     }
 
     /// The Approval Posture that the Landing's Server's Setting gives for
@@ -565,7 +565,7 @@ impl ClientModel {
     /// another Provider than a Session begun there now begins with: a change
     /// of Provider carries nothing across.
     pub(crate) fn clear_mismatched_landing_posture(&mut self) {
-        if let Some(provider) = self.landing_posture_provider()
+        if let Some(provider) = self.worktree_provider()
             && let Some(posture) = self.landing.approval_posture(&self.landing_origin)
             && !posture.governs(&provider)
         {

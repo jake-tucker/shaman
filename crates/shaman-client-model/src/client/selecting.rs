@@ -126,13 +126,28 @@ impl ClientModel {
         }
     }
 
+    /// What is remembered, where the Landing stands on this machine and has not
+    /// heard whether its Server offers it. A Session is begun with it all the
+    /// same: the machine's own Server refuses, or fails the Turn of, one it
+    /// can't begin, and says so.
+    fn remembered_unheard_here(&self) -> Option<&AgentSelection> {
+        (self.landing_origin == Origin::Local
+            && self.remembered_offer() == Some(ModelOffer::NotKnown))
+        .then(|| self.remembered.agent_selection())
+        .flatten()
+    }
+
     /// What a Prompt submitted from the Landing waits for before its Agent is
-    /// known, as its reader is told it: whether the Landing's Server offers
-    /// the Model remembered, or the Agent that a new Worktree is to be made for
-    /// or that the Approval Posture chosen is to be one of.
+    /// known, as its reader is told it: whether a Remote offers the Model
+    /// remembered, which this machine's own Server is not waited on for, or the
+    /// Agent that a new Worktree is to be made for or that the Approval Posture
+    /// chosen is to be one of.
     pub(crate) fn why_the_agent_waits(&self) -> Option<String> {
         const LOADING: &str = "The models are still loading; this waits until their server answers";
         let origin = &self.landing_origin;
+        if self.remembered_unheard_here().is_some() {
+            return None;
+        }
         if self.remembered_offer() == Some(ModelOffer::NotKnown) {
             let unread = self
                 .remembered
@@ -213,10 +228,20 @@ impl ClientModel {
             .note_server_default(origin, Some(health.new_session_agent()), of);
     }
 
-    /// The Provider a Session begun on the Landing begins with, which a new
-    /// Worktree there is prepared for. `None` where that is not known, or no
-    /// Agent is available on that Server.
+    /// The Provider a Session begun on the Landing is asked for with, which a
+    /// new Worktree there is prepared for and an Approval Posture chosen there
+    /// is one of: that of [`Self::landing_provider`] or, on this machine while
+    /// that is not known, the one remembered.
     pub fn worktree_provider(&self) -> Option<ProviderId> {
+        self.landing_provider().or_else(|| {
+            self.remembered_unheard_here()
+                .map(|remembered| remembered.provider.clone())
+        })
+    }
+
+    /// The Provider the Landing says a Session begun on it begins with. `None`
+    /// where that is not known, or no Agent is available on that Server.
+    pub(crate) fn landing_provider(&self) -> Option<ProviderId> {
         match self.landing_agent() {
             AgentInView::Selected(selection) => Some(selection.provider),
             AgentInView::NotKnown | AgentInView::Unavailable => None,
@@ -263,7 +288,7 @@ impl ClientModel {
                 })
                 .map(|(origin, provider)| (origin.clone(), provider.clone()));
         }
-        self.worktree_provider()
+        self.landing_provider()
             .map(|provider| (self.landing_origin.clone(), provider))
     }
 
