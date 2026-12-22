@@ -13,7 +13,11 @@ use shaman_protocol::{
     SessionStandingInputs, SessionSummary, SessionTimestamp, StandingReading, Workspace,
 };
 
-use crate::events::ManagedEvent;
+use crate::{events::ManagedEvent, remotes};
+
+mod scope;
+
+pub use scope::ListingScope;
 
 /// What a Session catalog's event did to the rows a listing holds: whether
 /// it moved any, and whether in a way a surface keeping the reader on a row
@@ -228,7 +232,15 @@ pub struct ListedOrigins {
     origins: Vec<Origin>,
     /// Every Remote whose Pairing stands, as the local Server last listed
     /// them, taking part or not.
-    paired: Vec<Origin>,
+    paired: Vec<PairedRemote>,
+}
+
+#[derive(Clone, Debug)]
+struct PairedRemote {
+    origin: Origin,
+    /// Whether neither side was too old to speak with the other when last
+    /// heard of.
+    spoken_with: bool,
 }
 
 impl Default for ListedOrigins {
@@ -255,34 +267,71 @@ impl ListedOrigins {
         &self.origins[1..]
     }
 
+    /// The Servers taking part that `scope` draws from.
+    pub fn in_scope<'a>(&'a self, scope: &'a ListingScope) -> impl Iterator<Item = &'a Origin> {
+        self.origins
+            .iter()
+            .filter(move |origin| scope.takes_in(origin))
+    }
+
+    /// The machines a selector offers to narrow to, by the rule
+    /// [`KnownRemotes::machines`](remotes::KnownRemotes::machines) offers them
+    /// by wherever else a reader chooses one.
+    pub fn machines(&self) -> Vec<Origin> {
+        remotes::machines(self.spoken_with().cloned())
+    }
+
+    fn spoken_with(&self) -> impl Iterator<Item = &Origin> {
+        self.paired
+            .iter()
+            .filter(|remote| remote.spoken_with)
+            .map(|remote| &remote.origin)
+    }
+
+    /// What `scope` comes to among these Servers: this machine alone is every
+    /// Workspace there is while no other is offered, and reads as such until
+    /// one is.
+    pub fn standing<'a>(&self, scope: &'a ListingScope) -> &'a ListingScope {
+        if *scope == ListingScope::Origin(Origin::Local) && self.spoken_with().next().is_none() {
+            return &ListingScope::AllWorkspaces;
+        }
+        scope
+    }
+
     /// Takes the local Server's listing of its Remotes and answers which have
     /// joined: each newly paired, and each answering again after one side was
     /// too old to speak with. One no longer listed leaves by [`Self::end`],
     /// as a Pairing ending takes it.
     pub fn take_remotes(&mut self, remotes: &[Remote]) -> Vec<Origin> {
-        let standing = remotes
+        let paired = remotes
             .iter()
             .filter(|remote| remote.status != RemoteStatus::Revoked)
-            .map(|remote| (Origin::Remote(remote.name.clone()), remote.status))
-            .collect::<Vec<_>>();
-        let gained = standing
-            .iter()
-            .filter(|(origin, status)| {
-                !self.origins.contains(origin)
-                    && (!self.paired.contains(origin)
-                        || matches!(status, RemoteStatus::Available | RemoteStatus::Unavailable))
+            .map(|remote| PairedRemote {
+                origin: Origin::Remote(remote.name.clone()),
+                spoken_with: remotes::speaks_with(remote.status),
             })
-            .map(|(origin, _)| origin.clone())
             .collect::<Vec<_>>();
-        self.paired = standing.into_iter().map(|(origin, _)| origin).collect();
-        self.origins.extend(gained.iter().cloned());
-        self.origins.sort_by_key(|origin| {
-            (
-                *origin != Origin::Local,
-                self.paired.iter().position(|paired| paired == origin),
-            )
-        });
+        let gained = paired
+            .iter()
+            .filter(|remote| {
+                !self.origins.contains(&remote.origin)
+                    && (remote.spoken_with || self.place(&remote.origin).is_none())
+            })
+            .map(|remote| remote.origin.clone())
+            .collect::<Vec<_>>();
+        self.paired = paired;
+        let mut origins = std::mem::take(&mut self.origins);
+        origins.extend(gained.iter().cloned());
+        origins.sort_by_key(|origin| (*origin != Origin::Local, self.place(origin)));
+        self.origins = origins;
         gained
+    }
+
+    /// Where `origin` stands among the paired Remotes, where it is one.
+    fn place(&self, origin: &Origin) -> Option<usize> {
+        self.paired
+            .iter()
+            .position(|remote| remote.origin == *origin)
     }
 
     /// Has every Remote whose Pairing stands take part again, one too far
@@ -290,18 +339,32 @@ impl ListedOrigins {
     /// it is what finds it healed by an update.
     pub fn rejoin(&mut self) {
         self.origins = std::iter::once(Origin::Local)
-            .chain(self.paired.iter().cloned())
+            .chain(self.paired.iter().map(|remote| remote.origin.clone()))
             .collect();
     }
 
-    /// Ends one Remote's part.
-    pub fn end(&mut self, origin: &Origin) {
+    /// Ends one Remote's part, its Pairing over or one side too old to speak
+    /// with the other, and answers whether that widened `scope`: one narrowed
+    /// to it, or to this machine where no other is left to tell it from, comes
+    /// to every Workspace, and stays there should the Remote come back.
+    pub fn end(&mut self, origin: &Origin, scope: &mut ListingScope) -> bool {
         self.origins
             .retain(|known| *known == Origin::Local || known != origin);
+        for remote in &mut self.paired {
+            remote.spoken_with &= remote.origin != *origin;
+        }
+        let widened = *scope != ListingScope::AllWorkspaces
+            && (scope.origin() == Some(origin)
+                || *self.standing(scope) == ListingScope::AllWorkspaces);
+        if widened {
+            *scope = ListingScope::AllWorkspaces;
+        }
+        widened
     }
 
-    pub fn rename(&mut self, renames: &crate::remotes::RemoteRenames) {
-        for origin in self.origins.iter_mut().chain(&mut self.paired) {
+    pub fn rename(&mut self, renames: &remotes::RemoteRenames) {
+        let paired = self.paired.iter_mut().map(|remote| &mut remote.origin);
+        for origin in self.origins.iter_mut().chain(paired) {
             renames.apply_origin(origin);
         }
     }
@@ -346,11 +409,11 @@ impl SessionListing {
         request
     }
 
-    /// Asks one named Origin again without dropping what this listing holds, which is how a
-    /// surface already on screen catches up with a catalog another client
-    /// moved: the rows the reader is reading stand until the answer arrives,
-    /// and the answer replaces them whole. Numbering the request is what
-    /// supersedes whatever this listing was waiting for before.
+    /// Asks one named Origin again without dropping what this listing holds,
+    /// which is how a surface already on screen catches up with a catalog
+    /// another client moved: the rows the reader is reading stand until the
+    /// answer arrives, and the answer replaces them whole. Numbering the
+    /// request is what supersedes whatever this listing was waiting for before.
     pub fn catch_up_origin(&mut self, outlook: Origin) -> SessionListRequest {
         let surface = self.surface;
         let scope = self.scope.clone();
@@ -387,6 +450,23 @@ impl SessionListing {
                 self.catch_up_origin(origin)
             })
             .collect()
+    }
+
+    /// Those of `requests` made of an Origin whose Sessions `reads` says may
+    /// be read, what the rest would have awaited let go of: a Remote that
+    /// lets none be read would only refuse.
+    pub fn let_go_of_unreadable(
+        &mut self,
+        requests: Vec<SessionListRequest>,
+        reads: impl Fn(&Origin) -> bool,
+    ) -> Vec<SessionListRequest> {
+        let (readable, unreadable) = requests
+            .into_iter()
+            .partition::<Vec<_>, _>(|request| reads(request.outlook()));
+        for request in unreadable {
+            self.remove_origin_catalog(request.outlook());
+        }
+        readable
     }
 
     /// Has the listings asked for from here on ask for `scope`.
@@ -926,9 +1006,10 @@ impl SessionListing {
         }
     }
 
-    /// Re-keys the client's own place and the cached Origin catalogs in one atomic
-    /// pass when Remotes are renamed, keeping every row in place under the new
-    /// name while dropping any in-flight request stamped with an old one.
+    /// Re-keys the client's own place and the cached Origin catalogs in one
+    /// atomic pass when Remotes are renamed, keeping every row in place under
+    /// the new name while dropping any in-flight request stamped with an old
+    /// one.
     pub fn rename_origins(&mut self, renames: &crate::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
@@ -997,6 +1078,12 @@ impl SessionListing {
     /// what a surface narrowing to "where I am" narrows to.
     pub fn current_workspace(&self) -> &(Origin, Workspace) {
         &self.current_workspace
+    }
+
+    /// The scope narrowed to [`Self::current_workspace`].
+    pub fn current_workspace_scope(&self) -> ListingScope {
+        let (origin, workspace) = self.current_workspace.clone();
+        ListingScope::Workspace { origin, workspace }
     }
 
     /// Takes the Workspace this client has moved to, on `origin`. Nothing is

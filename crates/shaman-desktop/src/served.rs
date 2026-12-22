@@ -1489,7 +1489,7 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
     assert_eq!(served.rt.state.model.outlook(), &desk);
     assert_eq!(
         served.rt.state.model.sidebar().scope(),
-        &shaman_client_model::sidebar::SidebarListingScope::AllWorkspaces
+        &shaman_client_model::listing::ListingScope::AllWorkspaces
     );
     assert_eq!(text_of(&served.rt, "band-remote"), "desk");
 

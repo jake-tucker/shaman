@@ -8,8 +8,9 @@ use crate::protocol::{
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{ListedOrigins, ListedSession, ListingChange, SessionListing, listed_context},
-    sidebar::SidebarListingScope,
+    listing::{
+        ListedOrigins, ListedSession, ListingChange, ListingScope, SessionListing, listed_context,
+    },
 };
 
 use super::{
@@ -27,7 +28,7 @@ pub(super) struct SessionPicker {
     /// What the picker is narrowed to. Unlike the Sidebar it asks for no more
     /// than it is narrowed to, so it offers no Workspace but the one the
     /// reader is in.
-    scope: SidebarListingScope,
+    scope: ListingScope,
     /// The Servers it ranges over.
     origins: ListedOrigins,
     /// The Remotes that have stopped answering, whose rows the picker holds
@@ -75,7 +76,7 @@ impl SessionPicker {
         let listing = SessionListing::new(SessionListSurface::SessionPicker, current_workspace);
         Self {
             open: false,
-            scope: current_workspace_scope(&listing),
+            scope: listing.current_workspace_scope(),
             listing,
             origins: ListedOrigins::default(),
             recovering_origins: HashSet::new(),
@@ -105,10 +106,10 @@ impl SessionPicker {
         origin: Origin,
         workspace: impl Into<crate::protocol::Workspace>,
     ) {
-        let here = self.scope == current_workspace_scope(&self.listing);
+        let here = self.scope == self.listing.current_workspace_scope();
         self.listing.adopt_current_workspace(origin, workspace);
         if here {
-            self.scope = current_workspace_scope(&self.listing);
+            self.scope = self.listing.current_workspace_scope();
         }
     }
 
@@ -137,7 +138,7 @@ impl SessionPicker {
         self.listing.error(self.origins_heard())
     }
 
-    pub(super) fn scope(&self) -> &SidebarListingScope {
+    pub(super) fn scope(&self) -> &ListingScope {
         &self.scope
     }
 
@@ -145,17 +146,9 @@ impl SessionPicker {
     /// failures of. A Remote known not to answer is not one among every
     /// other's Sessions, but is where it is all the picker is narrowed to.
     fn origins_heard(&self) -> impl Iterator<Item = &Origin> {
-        self.origins_in_scope().filter(|origin| {
+        self.origins.in_scope(&self.scope).filter(|origin| {
             self.scope.origin().is_some() || !self.recovering_origins.contains(*origin)
         })
-    }
-
-    fn origins_in_scope(&self) -> impl Iterator<Item = &Origin> {
-        let only = self.scope.origin();
-        self.origins
-            .as_slice()
-            .iter()
-            .filter(move |origin| only.is_none_or(|only| only == *origin))
     }
 
     pub(super) fn load(
@@ -253,23 +246,20 @@ impl SessionPicker {
     }
 
     /// Moves on to the next scope: the Workspace the reader is in, every
-    /// Workspace, and then, once a Remote is paired, each machine's.
+    /// Workspace, and then each machine there is to choose among.
     pub(super) fn toggle_scope(&mut self) -> Vec<SessionListRequest> {
         self.forget_selection();
         self.listing.clear_error();
         let mut scopes = vec![
-            current_workspace_scope(&self.listing),
-            SidebarListingScope::AllWorkspaces,
+            self.listing.current_workspace_scope(),
+            ListingScope::AllWorkspaces,
         ];
-        if !self.origins.remotes().is_empty() {
-            scopes.extend(
-                self.origins
-                    .as_slice()
-                    .iter()
-                    .cloned()
-                    .map(SidebarListingScope::Origin),
-            );
-        }
+        scopes.extend(
+            self.origins
+                .machines()
+                .into_iter()
+                .map(ListingScope::Origin),
+        );
         let next = scopes
             .iter()
             .position(|scope| *scope == self.scope)
@@ -284,7 +274,7 @@ impl SessionPicker {
     /// where the picker is on show.
     pub(super) fn take_remotes(&mut self, remotes: &[Remote]) -> Vec<SessionListRequest> {
         let mut gained = self.origins.take_remotes(remotes);
-        gained.retain(|origin| self.scope.origin().is_none_or(|only| only == origin));
+        gained.retain(|origin| self.scope.takes_in(origin));
         if self.open {
             self.listing.refresh_origins(&gained)
         } else {
@@ -323,15 +313,24 @@ impl SessionPicker {
         self.origins.contains(outlook)
     }
 
-    /// Lets go of an ask of a Remote that lets none of its Sessions be read.
-    pub(super) fn let_go_of(&mut self, request: &SessionListRequest) {
-        self.listing.remove_origin_catalog(request.outlook());
+    /// Those of `asks` worth making, `reads` saying which Servers let their
+    /// Sessions be read: one that does not would only refuse among every other
+    /// machine's. Narrowed to one, the picker asks it and says the refusal.
+    pub(super) fn asks_worth_making(
+        &mut self,
+        asks: Vec<SessionListRequest>,
+        reads: impl Fn(&Origin) -> bool,
+    ) -> Vec<SessionListRequest> {
+        if self.scope.origin().is_some() {
+            return asks;
+        }
+        self.listing.let_go_of_unreadable(asks, reads)
     }
 
     /// Re-asks only the Origin whose catalog moved, keeping the rows already
     /// held until its replacement arrives.
     pub(super) fn catch_up_origin(&mut self, outlook: Origin) {
-        if self.open && self.origins_in_scope().any(|origin| *origin == outlook) {
+        if self.open && self.origins.contains(&outlook) && self.scope.takes_in(&outlook) {
             // Another Origin's ask may still wait to be dispatched beside
             // this one.
             self.awaiting_dispatch
@@ -376,23 +375,13 @@ impl SessionPicker {
 
     /// Ends one Remote's participation and takes all of its rows away without
     /// allowing a delayed reply from that membership to validate if the same
-    /// Remote name is paired again later. A picker narrowed to it, or to this
-    /// machine where no Remote is left to tell it from, widens to every
-    /// Workspace.
+    /// Remote name is paired again later. A picker that widens, per
+    /// [`ListedOrigins::end`], lists afresh.
     pub(super) fn end_origin(&mut self, outlook: &Origin) {
-        if !self.includes_origin(outlook) {
-            return;
-        }
-        self.origins.end(outlook);
+        let widened = self.origins.end(outlook, &mut self.scope);
         self.listing.remove_origin_catalog(outlook);
-        if self.scope.origin() == Some(outlook)
-            || (self.scope == SidebarListingScope::Origin(Origin::Local)
-                && self.origins.remotes().is_empty())
-        {
-            self.scope = SidebarListingScope::AllWorkspaces;
-            if self.open {
-                self.awaiting_dispatch = self.begin_listing();
-            }
+        if widened && self.open {
+            self.awaiting_dispatch = self.begin_listing();
         }
         self.forget_absent();
     }
@@ -506,8 +495,8 @@ impl SessionPicker {
         &self,
         current: Option<&SessionReference>,
     ) -> impl Iterator<Item = SessionPickerRow<'_>> {
-        let wide = !matches!(self.scope, SidebarListingScope::Workspace { .. });
-        let every_server = self.scope == SidebarListingScope::AllWorkspaces;
+        let wide = !matches!(self.scope, ListingScope::Workspace { .. });
+        let every_server = self.scope == ListingScope::AllWorkspaces;
         self.sessions()
             .into_iter()
             .filter(|row| fuzzy_matches(&self.query, row.title()))
@@ -596,11 +585,7 @@ impl SessionPicker {
             .listing
             .sessions_across(self.origins.as_slice())
             .into_iter()
-            .filter(|row| {
-                self.scope
-                    .origin()
-                    .is_none_or(|origin| *origin == row.reference().origin)
-            })
+            .filter(|row| self.scope.takes_in(&row.reference().origin))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| Reverse(row.updated_at()));
         rows
@@ -614,16 +599,20 @@ impl SessionPicker {
         self.awaiting_dispatch.clear();
         self.window.open();
         self.listing.adopt_scope(match &self.scope {
-            SidebarListingScope::Workspace { workspace, .. } => {
+            ListingScope::Workspace { workspace, .. } => {
                 SessionListScope::CurrentWorkspace(workspace.clone())
             }
-            SidebarListingScope::AllWorkspaces | SidebarListingScope::Origin(_) => {
+            ListingScope::AllWorkspaces | ListingScope::Origin(_) => {
                 SessionListScope::AllWorkspaces
             }
         });
         // Rows held of a Server it no longer asks answered another scope.
         self.listing.clear();
-        let asked = self.origins_in_scope().cloned().collect::<Vec<_>>();
+        let asked = self
+            .origins
+            .in_scope(&self.scope)
+            .cloned()
+            .collect::<Vec<_>>();
         self.listing.refresh_origins(&asked)
     }
 
@@ -657,10 +646,4 @@ impl SessionPicker {
             self.select_first_visible();
         }
     }
-}
-
-/// The scope of the Workspace the reader is in, on the Server it is on.
-fn current_workspace_scope(listing: &SessionListing) -> SidebarListingScope {
-    let (origin, workspace) = listing.current_workspace().clone();
-    SidebarListingScope::Workspace { origin, workspace }
 }

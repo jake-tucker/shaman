@@ -9776,21 +9776,11 @@ impl Application {
         self.listing_transition(asks)
     }
 
-    /// Those of the Session picker's `asks` worth making: a Remote that lets
-    /// none of its Sessions be read would only refuse among every other
-    /// machine's. Narrowed to one, the picker asks it and says the refusal.
     fn picker_asks_allowed(&mut self, asks: Vec<SessionListRequest>) -> Vec<SessionListRequest> {
-        let (model, picker) = (&self.state.model, &mut self.state.session_picker);
-        if picker.scope().origin().is_some() {
-            return asks;
-        }
-        let (allowed, refused) = asks
-            .into_iter()
-            .partition::<Vec<_>, _>(|ask| model.access_on(ask.outlook()).reads());
-        for ask in &refused {
-            picker.let_go_of(ask);
-        }
-        allowed
+        let model = &self.state.model;
+        self.state
+            .session_picker
+            .asks_worth_making(asks, |origin| model.access_on(origin).reads())
     }
 
     /// The transition that carries out `asks`, each on its own.
@@ -14521,7 +14511,7 @@ impl Application {
                             .settings_panel
                             .cycle(
                                 self.state.model.settings(),
-                                self.state.model.remotes().any_paired(),
+                                self.state.model.remotes().offers_machines(),
                                 &self.state.provider_inventory,
                             )
                             .map_or(
@@ -14592,7 +14582,7 @@ impl Application {
             }
             SemanticCommandId::SettingsValueCycle => self.state.settings_panel.cycle(
                 self.state.model.settings(),
-                self.state.model.remotes().any_paired(),
+                self.state.model.remotes().offers_machines(),
                 &self.state.provider_inventory,
             ),
             SemanticCommandId::SettingsReset => self

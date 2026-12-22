@@ -12,9 +12,7 @@ use rune_kit::{
     Spinner,
 };
 use shaman_client_model::commands::SemanticCommandId;
-use shaman_client_model::metrics::{
-    MetricsMachine, MetricsMeasure, MetricsRange, MetricsReadRefusal,
-};
+use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefusal};
 use shaman_client_model::remotes::machine_label;
 use shaman_protocol::{
     Cost, DelegationInsights, InsightsReport, Origin, UsageMetricsAggregate, UsageMetricsBreakdown,
@@ -121,7 +119,7 @@ static REFRESH_ICON: rune::Icon = rune::Icon {
 fn machines(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let c = &kit.c;
     let state = &window.metrics;
-    let offered = MetricsMachine::offered(window.model.remotes());
+    let offered = window.model.remotes().machines();
     if offered.is_empty() {
         return None;
     }

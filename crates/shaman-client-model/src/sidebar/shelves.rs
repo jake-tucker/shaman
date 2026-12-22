@@ -10,8 +10,8 @@ use std::cmp::Reverse;
 
 use shaman_protocol::{AutoSettle, SessionListItem, SessionTimestamp};
 
-use super::{SidebarListing, SidebarListingScope};
-use crate::listing::ListedSession;
+use super::SidebarListing;
+use crate::listing::{ListedSession, ListingScope};
 
 /// The settled rows a shelf opens on. Recent history is what a reader looks
 /// back for, so that much is on show and the rest is theirs to ask for.
@@ -147,23 +147,24 @@ impl SidebarListing {
         rows
     }
 
-    /// The scopes the selector offers: All workspaces first; then, once a
-    /// Remote is paired, this machine and each Remote; then each Workspace the
-    /// listing has work rooted in and the one this client itself runs in —
-    /// which stands whether or not there is work in it yet, being where the
-    /// next Session will be — this machine's before each Remote's.
+    /// The scopes the selector offers: All workspaces first; then each machine
+    /// there is to choose among, per
+    /// [`ListedOrigins::machines`](crate::listing::ListedOrigins::machines);
+    /// then each Workspace the listing has work rooted in and the one this
+    /// client itself runs in — which stands whether or not there is work in it
+    /// yet, being where the next Session will be — this machine's before each
+    /// Remote's.
     ///
     /// They are read off the whole listing rather than off the Sessions in
     /// scope, so narrowing never takes the others off the selector: a reader
     /// who narrowed has to be able to widen again, and to step straight across
     /// to a third.
-    pub fn scopes(&self) -> Vec<SidebarListingScope> {
+    pub fn scopes(&self) -> Vec<ListingScope> {
         let machines = self
-            .origins()
-            .iter()
-            .filter(|_| self.origins().len() > 1)
-            .cloned()
-            .map(SidebarListingScope::Origin);
+            .origins
+            .machines()
+            .into_iter()
+            .map(ListingScope::Origin);
         let workspaces = self.origins().iter().flat_map(|origin| {
             let mut workspaces = self.listing().workspaces(origin);
             // Ordered by path, so the entries hold their places between one
@@ -175,12 +176,12 @@ impl SidebarListing {
             workspaces.sort_unstable_by(|left, right| left.path.cmp(&right.path));
             workspaces
                 .into_iter()
-                .map(|workspace| SidebarListingScope::Workspace {
+                .map(|workspace| ListingScope::Workspace {
                     origin: origin.clone(),
                     workspace,
                 })
         });
-        std::iter::once(SidebarListingScope::AllWorkspaces)
+        std::iter::once(ListingScope::AllWorkspaces)
             .chain(machines)
             .chain(workspaces)
             .collect()

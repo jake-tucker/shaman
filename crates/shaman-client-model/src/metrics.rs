@@ -5,7 +5,7 @@
 
 use shaman_protocol::Origin;
 
-use crate::remotes::{KnownRemotes, RemoteLeftReason, RemoteRenames};
+use crate::remotes::{KnownRemotes, RemoteRenames};
 
 /// The one machine a Usage Metrics view reads: this machine each time the
 /// Client starts, and another only by the reader's own choice of it there.
@@ -23,37 +23,21 @@ impl MetricsMachine {
         &self.0
     }
 
-    /// The machines the view's selector offers: this one, then each paired
-    /// Remote this machine can speak with, reachable or not, in the order
-    /// the Server lists them. None at all where that leaves nothing to
-    /// choose between.
-    pub fn offered(remotes: &KnownRemotes) -> Vec<Origin> {
-        let paired: Vec<_> = remotes
-            .listed()
-            .iter()
-            .filter(|remote| RemoteLeftReason::from_terminal_status(remote.status).is_none())
-            .map(|remote| Origin::Remote(remote.name.clone()))
-            .collect();
-        if paired.is_empty() {
-            return paired;
-        }
-        std::iter::once(Origin::Local).chain(paired).collect()
-    }
-
-    /// The place among [`Self::offered`] of the machine after this one, the
+    /// The place among [`KnownRemotes::machines`] of the machine after this one, the
     /// last turning back to the first.
     pub fn next(&self, remotes: &KnownRemotes) -> usize {
-        let offered = Self::offered(remotes);
+        let offered = remotes.machines();
         offered
             .iter()
             .position(|origin| *origin == self.0)
             .map_or(0, |place| (place + 1) % offered.len())
     }
 
-    /// Chooses the machine at `place` among [`Self::offered`], answering
+    /// Chooses the machine at `place` among [`KnownRemotes::machines`], answering
     /// whether that moved it. A place past the last names none.
     pub fn choose(&mut self, place: usize, remotes: &KnownRemotes) -> bool {
-        Self::offered(remotes)
+        remotes
+            .machines()
             .into_iter()
             .nth(place)
             .is_some_and(|origin| self.move_to(origin))
@@ -208,18 +192,16 @@ mod tests {
 
     #[test]
     fn the_machines_offered_are_this_one_then_each_remote_and_none_without_any() {
-        assert_eq!(MetricsMachine::offered(&KnownRemotes::default()), []);
+        assert_eq!(KnownRemotes::default().machines(), []);
+        assert_eq!(paired(&[("gone", RemoteStatus::Revoked)]).machines(), []);
         assert_eq!(
-            MetricsMachine::offered(&paired(&[("gone", RemoteStatus::Revoked)])),
-            []
-        );
-        assert_eq!(
-            MetricsMachine::offered(&paired(&[
+            paired(&[
                 ("studio", RemoteStatus::Available),
                 ("gone", RemoteStatus::Revoked),
                 ("older", RemoteStatus::Behind),
                 ("attic", RemoteStatus::Unavailable),
-            ])),
+            ])
+            .machines(),
             [Origin::Local, remote("studio"), remote("attic")]
         );
     }

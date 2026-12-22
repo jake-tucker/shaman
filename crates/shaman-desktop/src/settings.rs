@@ -1895,7 +1895,7 @@ impl Window {
         offered_choices(
             descriptor,
             self.model.settings(),
-            self.model.remotes().any_paired(),
+            self.model.remotes().offers_machines(),
         )
     }
 
@@ -4326,7 +4326,7 @@ pub(crate) fn setting_row(
             descriptor,
             shape,
             settings,
-            window.model.remotes().any_paired(),
+            window.model.remotes().offers_machines(),
             window.model.model_picker(),
         ),
         None => match descriptor.values {

@@ -17,9 +17,9 @@ use crate::protocol::{
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{ListedSession, ListingChange, listed_context},
+    listing::{ListedSession, ListingChange, ListingScope, listed_context},
     sidebar::{
-        ListingLanded, SidebarListing, SidebarListingScope,
+        ListingLanded, SidebarListing,
         shelves::{SettledShelf, Settlement, ended_at, title_carries},
     },
 };
@@ -150,7 +150,7 @@ enum SidebarFocus {
     /// than in it, and which Enter opens instead of attaching anything.
     Selector,
     /// One entry of the open selector, named by the scope it stands for.
-    Scope(SidebarListingScope),
+    Scope(ListingScope),
     /// The new-Session affordance beside the selector, which Enter opens the
     /// Landing from rather than attaching anything.
     NewSession,
@@ -320,7 +320,7 @@ pub(super) struct SidebarScopeEntry {
     /// Icons off.
     pub(super) icon: Option<char>,
     /// The scope pressing this entry asks for.
-    scope: SidebarListingScope,
+    scope: ListingScope,
 }
 
 /// The Workspace selector as a frame draws it, standing between the search box
@@ -473,7 +473,7 @@ pub(super) enum SidebarTarget {
     Heading,
     ShowMore,
     Selector,
-    Scope(SidebarListingScope),
+    Scope(ListingScope),
     NewSession,
     Search,
 }
@@ -1107,12 +1107,12 @@ impl Sidebar {
             // with Icons hidden would have nothing at all to offer — the same
             // reasoning `SidebarMenuItem::ChooseIcon` already follows for a
             // Session row, applied here to the entry's one and only item.
-            Some(SidebarTarget::Scope(scope @ SidebarListingScope::Workspace { .. }))
+            Some(SidebarTarget::Scope(scope @ ListingScope::Workspace { .. }))
                 if self.show_icons =>
             {
                 self.focus_on(SidebarTarget::Scope(scope.clone()));
                 self.release_borrowed_focus();
-                let SidebarListingScope::Workspace { origin, workspace } = scope else {
+                let ListingScope::Workspace { origin, workspace } = scope else {
                     unreachable!("only a workspace entry is matched");
                 };
                 SidebarMenuSubject::Workspace {
@@ -1490,7 +1490,7 @@ impl Sidebar {
             }
             // The reader is choosing among the selector's entries still.
             Some(SidebarFocus::Scope(scope)) if scope.origin() == Some(outlook) => {
-                self.focus = Some(SidebarFocus::Scope(SidebarListingScope::AllWorkspaces));
+                self.focus = Some(SidebarFocus::Scope(ListingScope::AllWorkspaces));
             }
             _ => {}
         }
@@ -1712,7 +1712,7 @@ impl Sidebar {
         // selector the reader has open; narrowed to another, it is put away.
         let narrowed_to_left = matches!(
             listed.scope(),
-            SidebarListingScope::Workspace { origin: on, workspace }
+            ListingScope::Workspace { origin: on, workspace }
                 if on == origin && workspace.id == *left
         );
         if narrowed_to_left && to.id != *left {
@@ -1776,7 +1776,7 @@ impl Sidebar {
     /// either way, and the scope decides which of it the shelves draw. The
     /// settled shelf opens on its first rows again, because how deep a reader
     /// walked into one Workspace's history says nothing about another's.
-    fn choose_scope(&mut self, listed: &mut SidebarListing, scope: SidebarListingScope) {
+    fn choose_scope(&mut self, listed: &mut SidebarListing, scope: ListingScope) {
         self.close_selector();
         if listed.choose_scope(scope) {
             self.scope_moved();
@@ -1956,16 +1956,14 @@ impl Sidebar {
                     icon: self
                         .show_icons
                         .then(|| match &scope {
-                            SidebarListingScope::Workspace { workspace, .. } => Some(
+                            ListingScope::Workspace { workspace, .. } => Some(
                                 workspace
                                     .icon
                                     .as_deref()
                                     .and_then(shaman_icons::glyph)
                                     .unwrap_or(shaman_icons::FOLDER),
                             ),
-                            SidebarListingScope::AllWorkspaces | SidebarListingScope::Origin(_) => {
-                                None
-                            }
+                            ListingScope::AllWorkspaces | ListingScope::Origin(_) => None,
                         })
                         .flatten(),
                     scope,
@@ -2122,7 +2120,7 @@ impl Sidebar {
             // A live row says where it works however narrow the scope; one
             // line of history says it only among every machine's.
             remote: (matches!(shelf, SidebarShelf::Active { .. })
-                || *listed.scope() == SidebarListingScope::AllWorkspaces)
+                || *listed.scope() == ListingScope::AllWorkspaces)
                 .then(|| session.reference().origin.remote_name())
                 .flatten(),
             open,
@@ -2302,7 +2300,7 @@ enum BodyEntry<'a> {
     /// A Remote that does not let this side read its Sessions.
     Withheld(&'a Origin),
     /// One Workspace the open selector offers.
-    Scope(SidebarListingScope),
+    Scope(ListingScope),
     Heading(usize),
     /// The affordance closing a capped settled shelf, and how many rows acting
     /// on it brings up.

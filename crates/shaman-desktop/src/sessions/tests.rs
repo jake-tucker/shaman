@@ -7,7 +7,7 @@
 use rune::{ElementInfo, Runtime};
 use rune_kit::Kit;
 use shaman_client_model::entrance::ClientTransition;
-use shaman_client_model::sidebar::SidebarListingScope;
+use shaman_client_model::listing::ListingScope;
 use shaman_client_model::sidebar::shelves::{SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING};
 use shaman_client_runtime::Ask;
 use shaman_protocol::SessionReference;
@@ -86,7 +86,7 @@ fn part(rt: &Runtime<Window>, at: usize, part: &str) -> String {
 }
 
 /// The scope of the Workspace the scenes' Sessions work in.
-fn work(rt: &Runtime<Window>) -> SidebarListingScope {
+fn work(rt: &Runtime<Window>) -> ListingScope {
     rt.state
         .model
         .sidebar()
@@ -529,7 +529,7 @@ fn with_no_remote_paired_the_selector_offers_all_workspaces_and_each_workspace_a
     settle(&mut rt);
     assert_eq!(
         rt.state.model.sidebar().scope(),
-        &SidebarListingScope::AllWorkspaces
+        &ListingScope::AllWorkspaces
     );
 }
 
@@ -1230,7 +1230,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     assert_eq!(rt.state.model.outlook(), &Origin::Local);
     rt.update({
         let studio = studio.clone();
-        move |window, _| window.choose_scope(SidebarListingScope::Origin(studio))
+        move |window, _| window.choose_scope(ListingScope::Origin(studio))
     });
     settle(&mut rt);
     let _ = asked(&mut replies);
@@ -1249,7 +1249,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     );
     assert_eq!(
         rt.state.model.sidebar().scope(),
-        &SidebarListingScope::Origin(studio.clone()),
+        &ListingScope::Origin(studio.clone()),
         "and leaves the Sidebar narrowed as it was"
     );
     assert!(
@@ -1293,7 +1293,7 @@ fn opening_a_remotes_session_leaves_the_sidebars_scope_and_listing_alone() {
     assert_eq!(text_of(&rt, "band-remote"), "studio");
 
     // Opening a local Session turns back to this machine and drops the Remote tag.
-    rt.update(|window, _| window.choose_scope(SidebarListingScope::AllWorkspaces));
+    rt.update(|window, _| window.choose_scope(ListingScope::AllWorkspaces));
     settle(&mut rt);
     let local_ref = active(&rt)
         .into_iter()

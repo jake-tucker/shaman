@@ -9,8 +9,8 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::context::ContextBreakdownRefusal;
 use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::events::{ManagedEvent, SessionEvent};
+use shaman_client_model::listing::ListingScope;
 use shaman_client_model::moves::MOVE_PENDING_SAID;
-use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
@@ -580,12 +580,10 @@ fn move_under_way_readings_composer_line_answers_failure_stop_and_band_update() 
         .clone();
     // Narrow Sidebar to the old workspace so we can verify follow_move updates it too.
     rt.update(|w, _| {
-        w.model
-            .sidebar_mut()
-            .choose_scope(SidebarListingScope::Workspace {
-                origin: shaman_protocol::Origin::Local,
-                workspace: old_workspace.clone(),
-            });
+        w.model.sidebar_mut().choose_scope(ListingScope::Workspace {
+            origin: shaman_protocol::Origin::Local,
+            workspace: old_workspace.clone(),
+        });
     });
     settle(&mut rt);
     let _ = asked(&mut replies);
@@ -806,7 +804,7 @@ fn move_under_way_readings_composer_line_answers_failure_stop_and_band_update() 
     );
     assert_eq!(
         *rt.state.model.sidebar().scope(),
-        SidebarListingScope::Workspace {
+        ListingScope::Workspace {
             origin: shaman_protocol::Origin::Local,
             workspace: new_workspace,
         }

@@ -6,8 +6,8 @@ use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::keys::KeySurface;
+use shaman_client_model::listing::ListingScope;
 use shaman_client_model::remotes::machine_label;
-use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_protocol::{Origin, RemoteStatus};
 
 use super::{SidebarItem, is_origin_unreachable, remote_icon, scope_label};
@@ -83,16 +83,16 @@ pub(crate) const PAIR_HINT: &str = "Pair with a machine…";
 pub(crate) const OUTLOOK_WSL_KEY: &str = "outlook-wsl";
 
 /// The key of the selector's entry for `scope`.
-pub(crate) fn scope_key(scope: &SidebarListingScope) -> String {
+pub(crate) fn scope_key(scope: &ListingScope) -> String {
     match scope {
-        SidebarListingScope::AllWorkspaces => "scope-all-workspaces".to_owned(),
-        SidebarListingScope::Origin(Origin::Local) => "scope-this-machine".to_owned(),
-        SidebarListingScope::Origin(Origin::Remote(name)) => format!("scope-remote-{name}"),
-        SidebarListingScope::Workspace {
+        ListingScope::AllWorkspaces => "scope-all-workspaces".to_owned(),
+        ListingScope::Origin(Origin::Local) => "scope-this-machine".to_owned(),
+        ListingScope::Origin(Origin::Remote(name)) => format!("scope-remote-{name}"),
+        ListingScope::Workspace {
             origin: Origin::Local,
             workspace,
         } => format!("scope-{}", workspace.id.0),
-        SidebarListingScope::Workspace {
+        ListingScope::Workspace {
             origin: Origin::Remote(name),
             workspace,
         } => format!("scope-on-{name}-{}", workspace.id.0),
@@ -268,15 +268,13 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let listed = window.model.sidebar();
     let chosen = listed.scope();
     let glyph = match chosen {
-        SidebarListingScope::Workspace { workspace, .. } => workspace
+        ListingScope::Workspace { workspace, .. } => workspace
             .icon
             .as_deref()
             .and_then(shaman_icons::glyph)
             .unwrap_or(shaman_icons::FOLDER),
-        SidebarListingScope::Origin(Origin::Remote(remote)) => remote_icon(window, remote),
-        SidebarListingScope::Origin(Origin::Local) | SidebarListingScope::AllWorkspaces => {
-            shaman_icons::FOLDER
-        }
+        ListingScope::Origin(Origin::Remote(remote)) => remote_icon(window, remote),
+        ListingScope::Origin(Origin::Local) | ListingScope::AllWorkspaces => shaman_icons::FOLDER,
     };
     let label = scope_label(window, chosen);
     let trigger = kit
@@ -349,8 +347,8 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         for scope in listed.scopes() {
             let item = match &scope {
-                SidebarListingScope::Origin(origin) => machine_item(window, origin, kit),
-                SidebarListingScope::AllWorkspaces | SidebarListingScope::Workspace { .. } => {
+                ListingScope::Origin(origin) => machine_item(window, origin, kit),
+                ListingScope::AllWorkspaces | ListingScope::Workspace { .. } => {
                     MenuItem::new(scope_label(window, &scope))
                 }
             };

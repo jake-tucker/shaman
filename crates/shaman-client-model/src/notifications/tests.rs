@@ -18,8 +18,7 @@ use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::{ManagedEvent, SessionEvent},
     fixtures::{act, apply, health, recovering, remote, root, snapshot, start},
-    listing::SessionListSurface,
-    sidebar::SidebarListingScope,
+    listing::{ListingScope, SessionListSurface},
 };
 
 const HOLD: Duration = Duration::from_millis(50);
@@ -1436,12 +1435,10 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
     );
 
     // Narrow the Sidebar to ws-a, hide it (never ask Sidebar), and turn Outlook to a Remote.
-    model
-        .sidebar_mut()
-        .choose_scope(SidebarListingScope::Workspace {
-            origin: Origin::Local,
-            workspace: workspace("ws-a"),
-        });
+    model.sidebar_mut().choose_scope(ListingScope::Workspace {
+        origin: Origin::Local,
+        workspace: workspace("ws-a"),
+    });
     assert!(model.notification_catalog_origins().is_empty());
 
     // Push paired Remotes BEFORE asking to hold paired Remote catalogs (TUI default):

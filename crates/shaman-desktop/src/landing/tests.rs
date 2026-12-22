@@ -138,7 +138,7 @@ fn a_prompt_sent_before_the_window_knows_where_it_opens_waits_for_the_answer() {
 /// home it would have fallen back on — whether its Server's Settings or its answer reaches the window first.
 #[test]
 fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
-    use shaman_client_model::sidebar::SidebarListingScope;
+    use shaman_client_model::listing::ListingScope;
     use shaman_protocol::SidebarScope;
 
     let root = repository_root();
@@ -159,7 +159,7 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
         }
         assert_eq!(
             rt.state.model.sidebar().scope(),
-            &SidebarListingScope::Workspace {
+            &ListingScope::Workspace {
                 origin: shaman_protocol::Origin::Local,
                 workspace: resolved.workspace.clone(),
             },

@@ -9,11 +9,11 @@ use shaman_protocol::{
     SidebarScope as InitialSidebarScope, Workspace, WorkspacePaths,
 };
 
-use super::{ListingLanded, SidebarListing, SidebarListingScope};
+use super::{ListingLanded, SidebarListing};
 use crate::{
     events::ManagedEvent,
     fixtures::{root, studio},
-    listing::{ListingChange, SessionListRequest},
+    listing::{ListingChange, ListingScope, SessionListRequest},
 };
 
 fn workspace(name: &str) -> Workspace {
@@ -265,10 +265,10 @@ fn every_reachable_server_is_asked_whatever_the_scope_and_a_remote_no_longer_pai
     );
 
     for scope in [
-        SidebarListingScope::AllWorkspaces,
-        SidebarListingScope::Origin(Origin::Local),
-        SidebarListingScope::Origin(studio()),
-        SidebarListingScope::Workspace {
+        ListingScope::AllWorkspaces,
+        ListingScope::Origin(Origin::Local),
+        ListingScope::Origin(studio()),
+        ListingScope::Workspace {
             origin: studio(),
             workspace: workspace("there"),
         },
@@ -314,16 +314,16 @@ fn a_remote_too_far_apart_leaves_until_it_answers_or_the_reader_looks_again() {
 
 #[test]
 fn a_scope_on_a_remote_whose_pairing_ends_widens_to_all_workspaces() {
-    let on_studio = || SidebarListingScope::Workspace {
+    let on_studio = || ListingScope::Workspace {
         origin: studio(),
         workspace: workspace("there"),
     };
     for (scope, widens) in [
-        (SidebarListingScope::Origin(studio()), true),
+        (ListingScope::Origin(studio()), true),
         (on_studio(), true),
-        (SidebarListingScope::Origin(Origin::Local), false),
+        (ListingScope::Origin(Origin::Local), false),
         (
-            SidebarListingScope::Origin(Origin::Remote("desk".to_owned())),
+            ListingScope::Origin(Origin::Remote("desk".to_owned())),
             false,
         ),
     ] {
@@ -331,7 +331,7 @@ fn a_scope_on_a_remote_whose_pairing_ends_widens_to_all_workspaces() {
         listed.choose_scope(scope.clone());
         listed.end_origin(&studio());
         let expected = if widens {
-            SidebarListingScope::AllWorkspaces
+            ListingScope::AllWorkspaces
         } else {
             scope
         };
@@ -343,32 +343,94 @@ fn a_scope_on_a_remote_whose_pairing_ends_widens_to_all_workspaces() {
 fn this_machine_is_a_scope_only_while_a_remote_is_paired() {
     let mut listed = SidebarListing::new(workspace("here"));
     listed.seed_scope(InitialSidebarScope::ThisMachine);
-    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+    assert_eq!(listed.scope(), &ListingScope::AllWorkspaces);
 
     listed.take_remotes(&available(&["studio"]));
     assert_eq!(
         listed.scope(),
-        &SidebarListingScope::Origin(Origin::Local),
+        &ListingScope::Origin(Origin::Local),
         "the Setting stands once there is another machine to tell this one from"
     );
 
     listed.end_origin(&studio());
-    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+    assert_eq!(listed.scope(), &ListingScope::AllWorkspaces);
     listed.take_remotes(&available(&["studio"]));
     assert_eq!(
         listed.scope(),
-        &SidebarListingScope::AllWorkspaces,
+        &ListingScope::AllWorkspaces,
         "a scope that fell back stays where it fell"
     );
+}
+
+/// Every surface has the reader choose among the same machines, whatever each
+/// Remote's status.
+#[test]
+fn the_selector_the_setting_and_the_metrics_offer_the_same_machines() {
+    use RemoteStatus::{Ahead, Available, Behind, Revoked, Unavailable};
+    let scope = shaman_protocol::settings::SCHEMA
+        .iter()
+        .find(|setting| setting.key == "sidebar.initialScope")
+        .expect("the setting is declared");
+    let this_machine = scope
+        .values
+        .named()
+        .iter()
+        .find(|choice| choice.value == "this_machine")
+        .expect("it names this machine");
+    for statuses in [
+        &[][..],
+        &[Revoked],
+        &[Behind],
+        &[Ahead, Behind],
+        &[Unavailable],
+        &[Behind, Available],
+    ] {
+        let remotes = statuses
+            .iter()
+            .enumerate()
+            .map(|(at, status)| {
+                crate::fixtures::remote(&format!("r{at}"), &format!("{at}"), *status)
+            })
+            .collect::<Vec<_>>();
+        let mut known = crate::remotes::KnownRemotes::default();
+        known.hear(remotes.clone());
+        let mut listed = SidebarListing::new(workspace("here"));
+        listed.seed_scope(InitialSidebarScope::ThisMachine);
+        listed.take_remotes(&remotes);
+        // The reader looking again asks even those too far apart, and offers
+        // them no more for that.
+        listed.ask_for_sessions();
+
+        let machines = listed
+            .scopes()
+            .into_iter()
+            .filter_map(|scope| match scope {
+                ListingScope::Origin(origin) => Some(origin),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(machines, known.machines(), "{statuses:?}");
+        let offered = scope.offers(
+            this_machine,
+            &shaman_protocol::EffectiveSettings::default(),
+            known.offers_machines(),
+        );
+        assert_eq!(offered, !machines.is_empty(), "{statuses:?}");
+        assert_eq!(
+            *listed.scope() == ListingScope::Origin(Origin::Local),
+            offered,
+            "the value offered is the one the sidebar keeps to: {statuses:?}"
+        );
+    }
 }
 
 #[test]
 fn choosing_all_workspaces_before_a_remote_is_paired_outlasts_the_setting() {
     let mut listed = SidebarListing::new(workspace("here"));
     listed.seed_scope(InitialSidebarScope::ThisMachine);
-    listed.choose_scope(SidebarListingScope::AllWorkspaces);
+    listed.choose_scope(ListingScope::AllWorkspaces);
     listed.take_remotes(&available(&["studio"]));
-    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+    assert_eq!(listed.scope(), &ListingScope::AllWorkspaces);
 }
 
 #[test]
@@ -383,8 +445,8 @@ fn a_renamed_remote_takes_the_scope_with_it() {
         to: "desk".to_owned(),
     }]);
     for scope_on in [
-        SidebarListingScope::Origin as fn(Origin) -> SidebarListingScope,
-        |origin| SidebarListingScope::Workspace {
+        ListingScope::Origin as fn(Origin) -> ListingScope,
+        |origin| ListingScope::Workspace {
             origin,
             workspace: workspace("there"),
         },
@@ -411,7 +473,7 @@ fn a_scope_narrowed_to_the_workspace_a_move_left_follows_the_session() {
     assert!(listed.follow_move(&Origin::Local, &here, workspace("there")));
     assert_eq!(
         listed.scope(),
-        &SidebarListingScope::Workspace {
+        &ListingScope::Workspace {
             origin: Origin::Local,
             workspace: workspace("there"),
         }
@@ -421,13 +483,13 @@ fn a_scope_narrowed_to_the_workspace_a_move_left_follows_the_session() {
     assert!(!listed.follow_move(&studio(), &workspace("there").id, workspace("elsewhere")));
 
     // A population chosen any other way is the reader's.
-    listed.choose_scope(SidebarListingScope::AllWorkspaces);
+    listed.choose_scope(ListingScope::AllWorkspaces);
     assert!(!listed.follow_move(
         &Origin::Local,
         &workspace("there").id,
         workspace("elsewhere")
     ));
-    assert_eq!(listed.scope(), &SidebarListingScope::AllWorkspaces);
+    assert_eq!(listed.scope(), &ListingScope::AllWorkspaces);
 }
 
 #[test]
@@ -479,9 +541,12 @@ mod shelves {
     use shaman_protocol::{AutoSettle, SessionId, SessionListItem, SessionTimestamp};
 
     use super::{summary, workspace};
-    use crate::sidebar::{
-        SidebarListing, SidebarListingScope,
-        shelves::{Settlement, ended_at, title_carries},
+    use crate::{
+        listing::ListingScope,
+        sidebar::{
+            SidebarListing,
+            shelves::{Settlement, ended_at, title_carries},
+        },
     };
 
     const DAY: u64 = 24 * 60 * 60 * 1_000;
@@ -584,7 +649,7 @@ mod shelves {
             ["All workspaces", "a", "b", "here"],
             "narrowing takes nothing off the selector"
         );
-        listed.choose_scope(SidebarListingScope::AllWorkspaces);
+        listed.choose_scope(ListingScope::AllWorkspaces);
         assert_eq!(titles(listed.active(settlement)), ["in a", "in b"]);
     }
 
@@ -632,7 +697,7 @@ mod shelves {
             listed.load(&request, vec![dated(&title, "shaman", 1, 1, None)]);
         }
         let settlement = Settlement::new(AutoSettle::Off, SessionTimestamp(10));
-        listed.choose_scope(SidebarListingScope::Workspace {
+        listed.choose_scope(ListingScope::Workspace {
             origin: super::studio(),
             workspace: workspace("shaman"),
         });

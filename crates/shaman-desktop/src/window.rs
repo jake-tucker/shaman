@@ -1135,7 +1135,7 @@ fn styles_version(theme: Theme, form: theme::Form, copy_markdown: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use rune::Runtime;
-    use shaman_client_model::sidebar::SidebarListingScope;
+    use shaman_client_model::listing::ListingScope;
     use shaman_protocol::{AppearanceMode, AsideVisibility, SidebarScope, SidebarVisibility};
 
     use super::*;
@@ -1501,10 +1501,7 @@ mod tests {
         );
         assert_eq!(window.pinned(), opening.pinned);
         assert_eq!(opening.pinned, None, "it paints in the OS's form");
-        assert_eq!(
-            window.model.sidebar().scope(),
-            &SidebarListingScope::AllWorkspaces
-        );
+        assert_eq!(window.model.sidebar().scope(), &ListingScope::AllWorkspaces);
         assert!(
             find(&opened.rt, "sidebar-pane").is_none(),
             "and draws no panes yet"
@@ -1525,7 +1522,7 @@ mod tests {
         assert!(
             matches!(
                 window.model.sidebar().scope(),
-                SidebarListingScope::Workspace { .. }
+                ListingScope::Workspace { .. }
             ),
             "the scope"
         );
@@ -1564,10 +1561,10 @@ mod tests {
     #[test]
     fn the_window_opens_under_each_setting_of_scope() {
         for (setting, scope) in [
-            (SidebarScope::Everywhere, SidebarListingScope::AllWorkspaces),
+            (SidebarScope::Everywhere, ListingScope::AllWorkspaces),
             (
                 SidebarScope::ThisMachine,
-                SidebarListingScope::Origin(shaman_protocol::Origin::Local),
+                ListingScope::Origin(shaman_protocol::Origin::Local),
             ),
         ] {
             let mut rt = opened_under(|settings| settings.sidebar.initial_scope = setting);
@@ -1589,7 +1586,7 @@ mod tests {
         assert!(
             matches!(
                 rt.state.model.sidebar().scope(),
-                SidebarListingScope::Workspace { workspace, .. }
+                ListingScope::Workspace { workspace, .. }
                     if workspace.path == crate::testing::absolute_root()
             ),
             "the Workspace the window stands in: {:?}",
@@ -1623,7 +1620,7 @@ mod tests {
             window
                 .model
                 .sidebar_mut()
-                .choose_scope(SidebarListingScope::Workspace {
+                .choose_scope(ListingScope::Workspace {
                     origin: shaman_protocol::Origin::Local,
                     workspace,
                 });
@@ -1634,10 +1631,7 @@ mod tests {
         let (one, other) = (&one.state, &other.state);
         assert_eq!(other.panes.sidebar.width(), SIDEBAR.opens_at);
         assert!(other.panes.aside.is_open());
-        assert_eq!(
-            other.model.sidebar().scope(),
-            &SidebarListingScope::AllWorkspaces
-        );
+        assert_eq!(other.model.sidebar().scope(), &ListingScope::AllWorkspaces);
         assert_eq!(other.model.outlook(), &shaman_protocol::Origin::Local);
         assert!(other.model.open().route().is_some());
         assert_eq!(one.panes.sidebar.width(), dragged);

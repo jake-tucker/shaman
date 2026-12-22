@@ -26,6 +26,23 @@ pub fn machine_label(origin: &Origin) -> &str {
     origin.remote_name().unwrap_or(THIS_MACHINE)
 }
 
+/// Whether this machine can speak with a Remote of `status`, within reach or
+/// not: its Pairing stands, and neither side is too old for the other.
+pub(crate) const fn speaks_with(status: RemoteStatus) -> bool {
+    RemoteLeftReason::from_terminal_status(status).is_none()
+}
+
+/// The machines a reader chooses among, wherever a surface has them choose
+/// one: this one, then each of the Remotes `spoken_with`, in the order the
+/// Server lists them. None at all where that leaves nothing to choose between.
+pub(crate) fn machines(spoken_with: impl Iterator<Item = Origin>) -> Vec<Origin> {
+    let mut remotes = spoken_with.peekable();
+    if remotes.peek().is_none() {
+        return Vec::new();
+    }
+    std::iter::once(Origin::Local).chain(remotes).collect()
+}
+
 /// An atomic batch of Remote renames applied in a single pass so coalesced
 /// chains (e.g. `b -> a, a -> c`) and swaps (`a <-> b`) never clobber one
 /// another.
@@ -311,11 +328,23 @@ impl KnownRemotes {
         self.listed.as_deref().unwrap_or_default()
     }
 
-    /// Whether any Pairing stands, reachable or not.
-    pub fn any_paired(&self) -> bool {
+    /// The machines a reader chooses among: this one, then each paired Remote
+    /// this machine can speak with, within reach or not. None at all where
+    /// that leaves nothing to choose between.
+    pub fn machines(&self) -> Vec<Origin> {
+        machines(
+            self.listed()
+                .iter()
+                .filter(|remote| speaks_with(remote.status))
+                .map(|remote| Origin::Remote(remote.name.clone())),
+        )
+    }
+
+    /// Whether there is another machine than this one to choose.
+    pub fn offers_machines(&self) -> bool {
         self.listed()
             .iter()
-            .any(|remote| remote.status != RemoteStatus::Revoked)
+            .any(|remote| speaks_with(remote.status))
     }
 
     /// Whether the Server has listed its Remotes yet.

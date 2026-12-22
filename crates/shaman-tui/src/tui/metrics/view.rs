@@ -1,11 +1,11 @@
 //! Draws the Usage Metrics view over the whole frame: a title bar with the
-//! machines it can read and its close control and the tab bar under it, then the tab showing. Overview
-//! draws the range bar and the measures beside it, then the range's
-//! headline figures, the chart, and its legend — with the Usage mix strip
-//! under it for Tokens — and the Sessions that cost the most beneath them,
-//! or what stands in for them while a read is on its way, when it was
-//! refused, or when the range holds no Usage; Insights draws the range bar
-//! alone and its panels. Where the frame is narrow the controls shorten and
+//! machines it can read and its close control, and the tab bar under it, then
+//! the tab showing. Overview draws the range bar and the measures beside it,
+//! then the range's headline figures, the chart, and its legend — with the
+//! Usage mix strip under it for Tokens — and the Sessions that cost the most
+//! beneath them, or what stands in for them while a read is on its way, when
+//! it was refused, or when the range holds no Usage; Insights draws the range
+//! bar alone and its panels. Where the frame is narrow the controls shorten and
 //! the legend's series flow along a line; where it is smaller than the view
 //! can be drawn in, it asks for a larger terminal. Under the Model breakdown
 //! the Model view stands beneath the breakdown, on the row that says what
@@ -20,10 +20,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
 };
-use shaman_client_model::{
-    metrics::MetricsMachine,
-    remotes::{KnownRemotes, machine_label},
-};
+use shaman_client_model::remotes::{KnownRemotes, machine_label};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
@@ -610,7 +607,7 @@ fn render_machines(
     remotes: &KnownRemotes,
     theme: &Theme,
 ) {
-    let offered = MetricsMachine::offered(remotes);
+    let offered = remotes.machines();
     if offered.is_empty() {
         return;
     }

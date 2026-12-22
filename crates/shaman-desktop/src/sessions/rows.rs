@@ -27,8 +27,8 @@ use shaman_client_model::client::{RowBadge, RowPullRequest};
 use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::listing::ListedSession;
+use shaman_client_model::listing::ListingScope;
 use shaman_client_model::remote_access::Barred;
-use shaman_client_model::sidebar::SidebarListingScope;
 use shaman_client_model::sidebar::shelves::{Settlement, ended_at};
 use shaman_client_model::sidebar::words::{
     self, Liveness, RightSlot, RowSays, standing_presentation,
@@ -107,8 +107,8 @@ impl<'w> Drawing<'w> {
                 .flatten(),
             open: window.model.open().route(),
             hovered: window.sidebar.resting_on.as_ref(),
-            ranges_past_one: !matches!(scope, SidebarListingScope::Workspace { .. }),
-            every_machine: *scope == SidebarListingScope::AllWorkspaces,
+            ranges_past_one: !matches!(scope, ListingScope::Workspace { .. }),
+            every_machine: *scope == ListingScope::AllWorkspaces,
             inks: PullRequestInks::of(kit),
         }
     }

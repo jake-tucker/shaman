@@ -6153,7 +6153,7 @@ fn render_split_settings_panel(
         setting_details::DetailsPane::of(
             focus,
             state.settings(),
-            state.model.remotes().any_paired(),
+            state.model.remotes().offers_machines(),
             state.settings_diagnostics(),
             &paths,
         )

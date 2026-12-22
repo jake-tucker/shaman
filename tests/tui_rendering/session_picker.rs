@@ -518,9 +518,11 @@ fn session_picker_searches_titles_and_remembers_all_workspace_scope() {
 }
 
 /// The picker steps from the Workspace the reader is in to all of them, and,
-/// once there is more than one machine to tell apart, through each machine's.
+/// once there is more than one machine to choose among, through each machine's.
+/// It offers no other Workspace, as the Sidebar's selector does: it asks for
+/// no more than it is narrowed to, so it knows of none.
 #[test]
-fn the_session_picker_steps_through_the_same_scopes_as_the_sidebar() {
+fn the_session_picker_steps_through_the_current_workspace_all_of_them_and_each_machine() {
     let workspace = workspace_dir();
     let here = workspace
         .path()

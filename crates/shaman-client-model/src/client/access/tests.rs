@@ -19,11 +19,10 @@ use crate::{
         queued_prompt, snapshot, studio, submit, turn, write,
     },
     keys::ComposerAct,
-    listing::SessionListSurface,
+    listing::{ListingScope, SessionListSurface},
     model_picker::PostureCycle,
     notifications::NotificationChange,
     session::AttachFailure,
-    sidebar::SidebarListingScope,
     submission::ProvisionalSession,
 };
 
@@ -706,7 +705,7 @@ fn rows_of_a_remote_that_is_paused_go_and_come_back_once_it_allows_them() {
     assert!(model.sidebar().sessions().is_empty());
     model
         .sidebar_mut()
-        .choose_scope(SidebarListingScope::Origin(studio()));
+        .choose_scope(ListingScope::Origin(studio()));
     assert_eq!(model.sidebar().empty_reading(false), None);
     model.sidebar_mut().ask_for_sessions();
     assert_eq!(answer_sidebar(&mut model, &[]), 0, "nothing is asked of it");

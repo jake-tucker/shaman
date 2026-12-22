@@ -18,8 +18,9 @@ use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, el, text};
 use rune_kit::Kit;
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::listing::ListedSession;
+use shaman_client_model::listing::ListingScope;
 use shaman_client_model::sidebar::shelves::{SettledShelf, Settlement, title_carries};
-use shaman_client_model::sidebar::{SidebarListingScope, words};
+use shaman_client_model::sidebar::words;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{Origin, SessionListItem, SessionReference, SessionTimestamp};
 
@@ -408,7 +409,7 @@ pub(crate) fn place(window: &Window, session: &ListedSession) -> String {
 }
 
 /// What the selector calls `scope`, naming each Workspace as a row names it.
-pub(crate) fn scope_label(window: &Window, scope: &SidebarListingScope) -> String {
+pub(crate) fn scope_label(window: &Window, scope: &ListingScope) -> String {
     scope.label(&|origin: &Origin, path: &Path| {
         window
             .model
@@ -545,7 +546,7 @@ impl Window {
 
     /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since
     /// how deep a reader walked into one Workspace's history says nothing about another's.
-    pub(crate) fn choose_scope(&mut self, scope: SidebarListingScope) {
+    pub(crate) fn choose_scope(&mut self, scope: ListingScope) {
         self.leave_look_into();
         if self.model.sidebar_mut().choose_scope(scope) {
             self.sidebar.shelf.reset_depth();

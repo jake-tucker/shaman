@@ -53,9 +53,8 @@ pub fn show_more(count: usize) -> String {
 
 /// What the Sidebar says in place of a list there is nothing to draw: that it
 /// is still asking, that a search matched nothing, or that there is no work
-/// yet — on the one machine or in the one Workspace it is narrowed to, where it
-/// is. Which it says is
-/// [`super::SidebarListing::empty_reading`]'s.
+/// yet — on the one machine or in the one Workspace it is narrowed to, where
+/// it is. Which it says is [`super::SidebarListing::empty_reading`]'s.
 pub const LOADING: &str = "Loading sessions…";
 pub const NO_MATCH: &str = "No sessions match";
 pub const NONE_IN_WORKSPACE: &str = "No sessions in this workspace";
