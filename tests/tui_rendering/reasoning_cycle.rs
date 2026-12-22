@@ -197,6 +197,22 @@ fn reasoning_cycle_advances_provider_order_wrapping_through_the_default() {
     }
 }
 
+/// Cycles on the Landing, which changes no choice made there and saves none.
+#[track_caller]
+fn cycles_nothing(application: &mut Application) {
+    let before = application.client_model().landing_agent_selection();
+    application.take_asked_again();
+    assert_eq!(
+        press_reasoning_cycle(application),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        application.take_asked_again().is_empty(),
+        "nothing is saved"
+    );
+    assert_eq!(application.client_model().landing_agent_selection(), before);
+}
+
 #[test]
 fn reasoning_cycle_reports_unavailable_effort_without_mutation() {
     let mut single = Application::default();
@@ -210,10 +226,7 @@ fn reasoning_cycle_reports_unavailable_effort_without_mutation() {
             "medium",
         ),
     );
-    assert_eq!(
-        press_reasoning_cycle(&mut single),
-        ApplicationTransition::Continue
-    );
+    cycles_nothing(&mut single);
     let rows = reasoning_summary(&single);
     assert!(rows.contains("Cycling GPT has no alternate reasoning effort choice"));
 
@@ -221,10 +234,7 @@ fn reasoning_cycle_reports_unavailable_effort_without_mutation() {
     let mut model = cycling_model(Vec::new(), "medium");
     model.options.remove(0);
     warm_model_catalog(&mut without, model);
-    assert_eq!(
-        press_reasoning_cycle(&mut without),
-        ApplicationTransition::Continue
-    );
+    cycles_nothing(&mut without);
     assert!(reasoning_summary(&without).contains("Cycling GPT has no reasoning effort option"));
 }
 
