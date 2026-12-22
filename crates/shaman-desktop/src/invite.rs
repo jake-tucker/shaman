@@ -48,7 +48,7 @@ impl Window {
             Opener::Control(format!("access-{}", Command::PairOpen.as_str()))
         } else {
             Opener::Surface(
-                self.leave_look_into()
+                self.leave_machine_choice()
                     .unwrap_or_else(|| self.model.key_surface()),
             )
         };
@@ -690,7 +690,7 @@ pub(crate) fn view(w: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let panel = if let Some(saved) = w.model.paired_remote() {
         panel.child(action(
             kit,
-            format!("Look into {}", saved.name),
+            format!("Begin on {}", saved.name),
             Command::LandingMove,
             0,
         ))

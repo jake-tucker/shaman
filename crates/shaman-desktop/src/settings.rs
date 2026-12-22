@@ -1523,7 +1523,7 @@ impl Window {
         if !matches!(self.server, ServerStanding::Attached) || self.overlay_open() {
             return;
         }
-        self.leave_look_into();
+        self.leave_machine_choice();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
@@ -1606,7 +1606,7 @@ impl Window {
 
     pub(crate) fn manage_from_sidebar(&mut self, tx: &mut Tx) {
         let opener = self
-            .leave_look_into()
+            .leave_machine_choice()
             .map_or(AccessOpener::Sidebar, AccessOpener::Surface);
         self.open_remote_access(
             shaman_client_model::access::AccessTarget::Machines,

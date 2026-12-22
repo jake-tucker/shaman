@@ -239,11 +239,7 @@ fn redeem(window: &mut Served, invite: String, again: bool, reverse: bool) {
         window.until("listed remote", |rt| {
             rt.state.model.remotes().named(&name).map(|_| ())
         });
-        button(
-            window,
-            "invite-landing.move-0",
-            &format!("Look into {name}"),
-        );
+        button(window, "invite-landing.move-0", &format!("Begin on {name}"));
         assert_eq!(
             window.rt.state.model.landing_origin(),
             &shaman_protocol::Origin::Remote(name)

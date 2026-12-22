@@ -1,6 +1,6 @@
 //! The Sidebar's head: the search box by Title, and under it the selector naming what the Sidebar answers for — all
 //! workspaces, one machine, or one Workspace — with the new-Session affordance beside it. `/connect` opens the same
-//! menu on the machines to look into instead, which moves the Landing.
+//! menu on the machines to begin on instead, which moves the Landing.
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
@@ -18,18 +18,20 @@ use crate::icons;
 use crate::window::Window;
 
 #[derive(Clone, Debug)]
-pub(crate) struct LookIntoReturn {
+pub(crate) struct MachineChoiceReturn {
     surface: KeySurface,
     peeked: bool,
 }
 
 impl Window {
-    pub(crate) fn look_into(&mut self, tx: &mut Tx) {
+    pub(crate) fn choose_where_to_begin(&mut self, tx: &mut Tx) {
         let peeked = !self.panes.sidebar.is_open() && !self.panes.sidebar.is_peeking();
-        self.sidebar.look_into.get_or_insert(LookIntoReturn {
-            surface: self.model.key_surface(),
-            peeked,
-        });
+        self.sidebar
+            .machine_choice
+            .get_or_insert(MachineChoiceReturn {
+                surface: self.model.key_surface(),
+                peeked,
+            });
         if peeked {
             self.panes.sidebar.peek();
         }
@@ -37,24 +39,24 @@ impl Window {
         tx.focus_when_shown(machine_key(self.model.landing_origin()), true);
     }
 
-    pub(crate) fn leave_look_into(&mut self) -> Option<KeySurface> {
+    pub(crate) fn leave_machine_choice(&mut self) -> Option<KeySurface> {
         self.sidebar.choosing_scope = false;
-        let previous = self.sidebar.look_into.take()?;
+        let previous = self.sidebar.machine_choice.take()?;
         if previous.peeked {
             self.panes.sidebar.end_peek();
         }
         Some(previous.surface)
     }
 
-    fn dismiss_look_into(&mut self, tx: &mut Tx) {
-        if let Some(surface) = self.leave_look_into() {
+    fn dismiss_machine_choice(&mut self, tx: &mut Tx) {
+        if let Some(surface) = self.leave_machine_choice() {
             self.restore_focus_to(surface, tx);
         }
     }
 
     fn choose_machine(&mut self, origin: Origin, tx: &mut Tx) {
         if self.model.landing_origin() == &origin && self.model.open().route().is_none() {
-            self.dismiss_look_into(tx);
+            self.dismiss_machine_choice(tx);
         } else {
             self.move_landing(origin);
         }
@@ -71,8 +73,8 @@ const SEARCH_LABEL: &str = "Search sessions by title";
 /// What the new-Session affordance is called.
 pub(crate) const NEW_SESSION: &str = "New session";
 
-/// What heads the machines `/connect` offers to look into.
-pub(crate) const LOOK_INTO: &str = "Look into";
+/// What heads the machines `/connect` offers to begin on.
+pub(crate) const BEGIN_ON: &str = "Begin on";
 
 /// The badge marking an Unreachable Remote in the selector's menu.
 pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
@@ -100,7 +102,7 @@ pub(crate) fn scope_key(scope: &ListingScope) -> String {
     }
 }
 
-/// The key of the "Look into" entry for `origin`.
+/// The key of the "Begin on" entry for `origin`.
 pub(crate) fn machine_key(origin: &Origin) -> String {
     match origin {
         Origin::Local => "machine-local".to_owned(),
@@ -263,7 +265,7 @@ fn sidebar_search_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// The selector: what the Sidebar answers for, opening a menu of every scope, or, where `/connect` opened it, of the
-/// machines to look into.
+/// machines to begin on.
 fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let c = &kit.c;
     let listed = window.model.sidebar();
@@ -313,7 +315,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .expanded(window.sidebar.choosing_scope)
         .on_press(|window: &mut Window, tx: &mut Tx| {
             if window.sidebar.choosing_scope {
-                window.dismiss_look_into(tx);
+                window.dismiss_machine_choice(tx);
             } else {
                 window.sidebar.choosing_scope = true;
             }
@@ -324,8 +326,8 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .open(window.sidebar.choosing_scope)
         .min_width(220.0)
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
-        .on_close_tx(Window::dismiss_look_into);
-    if window.sidebar.look_into.is_some() {
+        .on_close_tx(Window::dismiss_machine_choice);
+    if window.sidebar.machine_choice.is_some() {
         let landing_origin = window.model.landing_origin();
         let remotes = window
             .model
@@ -334,7 +336,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             .iter()
             .filter(|remote| remote.status != RemoteStatus::Revoked)
             .map(|remote| Origin::Remote(remote.name.clone()));
-        menu = menu.group_label(LOOK_INTO);
+        menu = menu.group_label(BEGIN_ON);
         for origin in std::iter::once(Origin::Local).chain(remotes) {
             menu = menu.item(
                 machine_item(window, &origin, kit)
@@ -357,7 +359,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
                 item.key(scope_key(&scope))
                     .checked(scope == *chosen)
                     .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.dismiss_look_into(tx);
+                        window.dismiss_machine_choice(tx);
                         window.choose_scope(scope.clone());
                     }),
             );

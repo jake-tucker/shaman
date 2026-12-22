@@ -2321,7 +2321,7 @@ fn waiting_offer_follows_standing_without_losing_the_draft_or_an_inflight_error(
 }
 
 #[test]
-fn dismissing_the_notice_keeps_an_offer_in_look_into_and_manage() {
+fn dismissing_the_notice_keeps_an_offer_in_machine_choice_and_manage() {
     let Opened { mut rt, .. } = opened();
     let _replies = running(&mut rt);
     crate::testing::access_snapshot(&mut rt);

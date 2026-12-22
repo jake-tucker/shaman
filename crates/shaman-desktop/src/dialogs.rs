@@ -190,7 +190,7 @@ impl Window {
         self.leave_aside();
         self.queue.focused = false;
         self.sidebar.search.focused = false;
-        self.leave_look_into();
+        self.leave_machine_choice();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.pickers.workspace_menu = None;

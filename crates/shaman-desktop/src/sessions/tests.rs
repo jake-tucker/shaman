@@ -1138,7 +1138,7 @@ fn looking_into_a_remote_leaves_what_the_sidebar_is_narrowed_to() {
     });
     settle(&mut rt);
 
-    rt.update(|window, tx| window.look_into(tx));
+    rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
     assert!(
         find(&rt, "scope-all-workspaces").is_none(),
@@ -1466,7 +1466,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_wit
     settle(&mut rt);
 
     // Turn toward studio and open a studio Session.
-    rt.update(|window, tx| window.look_into(tx));
+    rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
     press(&mut rt, &head::machine_key(&studio));
     settle(&mut rt);
@@ -1537,7 +1537,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_wit
 }
 
 #[test]
-fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_into() {
+fn machine_choice_marks_each_remote_that_does_not_answer_whichever_server_the_landing_stands_on() {
     use shaman_client_runtime::RuntimeEvent;
     use shaman_managed_client::{ManagedEvent, RecoveryStatus};
     use shaman_protocol::{Origin, RemoteStatus};
@@ -1555,7 +1555,7 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
     );
     let _ = asked(&mut replies);
 
-    // While studio is followed (Landing's Origin), a live Recovering event marks it unreachable in "Look into".
+    // While studio is followed (Landing's Origin), a live Recovering event marks it unreachable in "Begin on".
     crate::testing::hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -1568,7 +1568,7 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
         },
     );
     settle(&mut rt);
-    rt.update(|window, tx| window.look_into(tx));
+    rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
     assert_eq!(
         element(&rt, &head::machine_key(&studio)).label.as_deref(),
@@ -1586,7 +1586,7 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
             .iter()
             .find(|(_, node)| node.author_id() == Some("machine-remote-older"))
             .is_some_and(|(_, node)| node.is_disabled()),
-        "a paired Remote stays selectable in Look into"
+        "a paired Remote stays selectable under Begin on"
     );
 
     // Turn back to This machine: because the desktop app always holds every paired Remote's catalog for Notifications,
@@ -1594,7 +1594,7 @@ fn look_into_marks_each_remote_that_does_not_answer_whichever_server_is_looked_i
     press(&mut rt, &head::machine_key(&Origin::Local));
     settle(&mut rt);
     assert!(rt.state.catalog_origins().contains(&studio));
-    rt.update(|window, tx| window.look_into(tx));
+    rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
     assert_eq!(
         element(&rt, &head::machine_key(&studio)).label.as_deref(),

@@ -144,7 +144,7 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
         .collect();
     assert_eq!(app_entries.len(), 16);
     for (item, title) in app_entries[9..].iter().zip([
-        "Look into…",
+        "Begin on machine…",
         "Manage remote access…",
         "Manage paired peers…",
         "Pair with a machine…",

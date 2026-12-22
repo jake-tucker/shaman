@@ -290,7 +290,7 @@ impl Window {
         self.close_metrics_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
-        self.leave_look_into();
+        self.leave_machine_choice();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;

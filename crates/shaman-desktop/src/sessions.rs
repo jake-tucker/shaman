@@ -63,7 +63,7 @@ pub(crate) struct Sidebar {
     pub(crate) search: TextEdit,
     /// Whether the selector's menu stands open.
     pub(crate) choosing_scope: bool,
-    pub(crate) look_into: Option<head::LookIntoReturn>,
+    pub(crate) machine_choice: Option<head::MachineChoiceReturn>,
     /// Whether the shelf is expanded and how far the reader has browsed.
     pub(crate) shelf: SettledShelf,
     /// The Session row the pointer currently rests on, used for the hover Settle/Unsettle control and, at Compact
@@ -112,7 +112,7 @@ impl Default for Sidebar {
         Sidebar {
             search: TextEdit::new(""),
             choosing_scope: false,
-            look_into: None,
+            machine_choice: None,
             shelf: SettledShelf::default(),
             resting_on: None,
             highlighted: None,
@@ -547,7 +547,7 @@ impl Window {
     /// Has the Sidebar answer for `scope`, as the selector chose: the settled shelf opens on its first rows again, since
     /// how deep a reader walked into one Workspace's history says nothing about another's.
     pub(crate) fn choose_scope(&mut self, scope: ListingScope) {
-        self.leave_look_into();
+        self.leave_machine_choice();
         if self.model.sidebar_mut().choose_scope(scope) {
             self.sidebar.shelf.reset_depth();
         }

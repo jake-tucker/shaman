@@ -1757,7 +1757,7 @@ fn pairing_success_offers_an_explicit_switch_or_done() {
         });
         rt.frame(0.0);
         for (key, label) in [
-            ("invite-landing.move-0", "Look into studio"),
+            ("invite-landing.move-0", "Begin on studio"),
             ("invite-connect.close-0", "Done"),
         ] {
             let control = find(&rt, key).unwrap();

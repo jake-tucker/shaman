@@ -871,13 +871,13 @@ fn chord_for_unavailable_listed_command_is_refused_with_exact_palette_sentence_o
 }
 
 #[test]
-fn look_into_returns_to_composer_on_escape_and_current_machine() {
+fn machine_choice_returns_to_composer_on_escape_and_current_machine() {
     for cancel in [true, false] {
         let (mut rt, _) = attached_window(Platform::Mac);
         rt.set_viewport((530., 680.), 2.);
         settled(&mut rt);
         send_chord(&mut rt, Platform::Mac, 'p', true);
-        type_query(&mut rt, "Look into");
+        type_query(&mut rt, "Begin on machine");
         send_key(&mut rt, RuneKey::Enter, BARE);
         settled(&mut rt);
         assert!(rt.state.sidebar.choosing_scope);

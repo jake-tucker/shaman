@@ -2722,7 +2722,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         only: None,
         listed: Some(
             ListedCommand::in_group(CommandGroup::App)
-                .window_title("Look into")
+                .window_title("Begin on machine")
                 .opens_picker(),
         ),
         slash: Some(SlashCommand {

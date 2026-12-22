@@ -1238,7 +1238,7 @@ impl Window {
             return true;
         }
         let sidebar = self.sidebar.choosing_scope;
-        let previous = self.leave_look_into();
+        let previous = self.leave_machine_choice();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         if self.model.command_palette().is_open() {

@@ -725,7 +725,7 @@ impl Window {
                 true
             }
             SemanticCommandId::ConnectOpen => {
-                self.look_into(tx);
+                self.choose_where_to_begin(tx);
                 true
             }
             SemanticCommandId::RemoteAccessOpen | SemanticCommandId::PeersOpen => {

@@ -340,7 +340,7 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         recall_up(&mut rt);
         assert_eq!(rt.state.composer.text, "Old landing prompt");
 
-        // The Pairing still stands on the Server (remains listed in Look into so updating heals it)
+        // The Pairing still stands on the Server (remains listed under Begin on so updating heals it)
         // and does not re-open a background catalog stream in a loop.
         assert_eq!(
             rt.state.model.remotes().named("studio").map(|r| r.status),
@@ -353,11 +353,11 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         );
 
         // `/connect` still lists studio.
-        rt.update(|w, tx| w.look_into(tx));
+        rt.update(|w, tx| w.choose_where_to_begin(tx));
         settle(&mut rt);
         assert!(
             find(&rt, "machine-remote-studio").is_some(),
-            "incompatible Remote stays selectable under Look into so an update heals it"
+            "incompatible Remote stays selectable under Begin on so an update heals it"
         );
     }
 }

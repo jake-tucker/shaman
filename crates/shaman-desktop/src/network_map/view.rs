@@ -2605,7 +2605,7 @@ pub(crate) fn view_inspector(window: &Window, target: &MapTarget, kit: &Kit) -> 
                 .child(inspector_row("Evidence", snapshot.evidence.label(), kit))
                 .child(inspector_row("Local discovery", &discovery_summary, kit))
                 .child(inspector_row(
-                    "New sessions begin here",
+                    "New sessions begin on",
                     snapshot
                         .this_machine
                         .selected_remote

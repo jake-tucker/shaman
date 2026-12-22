@@ -1117,7 +1117,7 @@ impl Window {
         if let Some(ask) = self.dialogs.close_all() {
             asks.push(ask);
         }
-        self.leave_look_into();
+        self.leave_machine_choice();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
@@ -1364,7 +1364,7 @@ impl Window {
     /// the open Session, stands the Landing where it last stood on `origin` (or resolves `origin`'s working directory),
     /// and reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
     pub(crate) fn move_landing(&mut self, origin: Origin) {
-        self.leave_look_into();
+        self.leave_machine_choice();
         if *self.model.landing_origin() == origin {
             if self.model.open().route().is_some() {
                 self.leave_session();
@@ -1774,7 +1774,7 @@ impl Window {
         if self.model.subagent_picker().is_open() {
             self.close_subagent_picker();
         }
-        self.leave_look_into();
+        self.leave_machine_choice();
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
