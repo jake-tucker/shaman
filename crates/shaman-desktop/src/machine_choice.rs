@@ -132,7 +132,7 @@ pub(crate) fn with_access_entries(window: &Window, mut menu: Menu) -> Menu {
                 .key(format!("machine-offer-{id}"))
                 .a11y_label(label)
                 .on_select_tx(move |w: &mut Window, tx: &mut Tx| {
-                    w.manage_from_sidebar(tx);
+                    w.manage_remote_access(tx);
                     w.offer_action(id, SemanticCommandId::ConnectAcceptOffer, tx);
                 }),
         );
@@ -140,7 +140,7 @@ pub(crate) fn with_access_entries(window: &Window, mut menu: Menu) -> Menu {
     menu = menu.item(
         MenuItem::new("Manage remote access…")
             .key("machine-manage")
-            .on_select_tx(Window::manage_from_sidebar),
+            .on_select_tx(Window::manage_remote_access),
     );
     if window.platform == Platform::Windows {
         let wsl_label = window.model.wsl().entry_label();
@@ -179,9 +179,7 @@ impl Window {
 
     /// Whether the Landing is what the main view shows.
     fn landing_in_view(&self) -> bool {
-        self.model.open().route().is_none()
-            && self.model.provisional().is_none()
-            && !self.dedicated_view_open()
+        self.model.landing_is_shown() && !self.dedicated_view_open()
     }
 
     /// Whether the main view shows the Landing's reading of its machine.
@@ -336,16 +334,11 @@ impl Window {
         let Some(choice) = self.close_machine_choice() else {
             return;
         };
-        let stands_there = *self.model.landing_origin() == origin;
-        if !stands_there || !self.landing_in_view() {
+        if *self.model.landing_origin() != origin || !self.landing_in_view() {
             self.close_network_map_quietly();
             self.close_metrics_quietly();
             self.close_issues_quietly();
-            if stands_there {
-                self.leave_session();
-            } else {
-                self.move_landing(origin);
-            }
+            self.move_landing(origin);
         }
         self.return_from(&choice, tx);
     }

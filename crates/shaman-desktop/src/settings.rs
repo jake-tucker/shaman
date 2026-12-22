@@ -1604,7 +1604,9 @@ impl Window {
         }
     }
 
-    pub(crate) fn manage_from_sidebar(&mut self, tx: &mut Tx) {
+    /// Opens the settings that manage remote access from the machines to begin on, wherever that list stands, or from
+    /// the Sidebar's scopes.
+    pub(crate) fn manage_remote_access(&mut self, tx: &mut Tx) {
         let opener = self
             .leave_machine_choice()
             .map_or(AccessOpener::Sidebar, AccessOpener::Surface);

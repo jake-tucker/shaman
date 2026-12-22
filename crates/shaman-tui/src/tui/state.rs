@@ -8860,9 +8860,7 @@ impl Application {
         self.state
             .connect_overlay
             .close(&mut self.state.model.discovery);
-        let shown =
-            self.state.model.open().route().is_none() && self.state.model.provisional().is_none();
-        if shown && *self.state.model.landing_origin() == origin {
+        if self.state.model.landing_is_shown() && *self.state.model.landing_origin() == origin {
             return ApplicationTransition::Continue;
         }
         self.begin_on(origin)

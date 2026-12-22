@@ -1367,13 +1367,14 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Moves the Landing to `origin` and shows it there, as choosing one of the machines `/connect` offers does: leaves
-    /// the open Session, stands the Landing where it last stood on `origin` (or resolves `origin`'s working directory),
-    /// and reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
+    /// Shows the Landing on `origin`, as choosing one of the machines `/connect` offers does, leaving the Session open
+    /// or claimed in its place. Where it stands on another, it moves: it stands where it last stood on `origin`, whose
+    /// Server is asked where that is now, or as it answers where it can't be, and Remote catalog streams are
+    /// reconciled. What the Sidebar is narrowed to is left alone.
     pub(crate) fn move_landing(&mut self, origin: Origin) {
         self.leave_machine_choice();
         if *self.model.landing_origin() == origin {
-            if self.model.open().route().is_some() {
+            if !self.model.landing_is_shown() {
                 self.leave_session();
             }
             return;

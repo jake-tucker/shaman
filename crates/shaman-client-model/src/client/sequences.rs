@@ -76,6 +76,12 @@ impl ClientModel {
         (left, released)
     }
 
+    /// Whether the Landing is what the main view stands on: no Session open,
+    /// loading or claimed in its place.
+    pub fn landing_is_shown(&self) -> bool {
+        self.open.route().is_none() && self.provisional().is_none()
+    }
+
     /// Moves the Landing to `origin`, as the reader chose, and shows it
     /// there: the Session open is left, as leaving one for the Landing leaves
     /// it.
