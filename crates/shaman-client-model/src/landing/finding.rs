@@ -7,7 +7,9 @@
 //!    or else the first its Server lists;
 //! 2. the last chosen there;
 //! 3. that of the Session most recently active there;
-//! 4. none, until the reader chooses one ([`CHOOSE_WORKSPACE`]).
+//! 4. on this machine, that of the directory the Client was launched in,
+//!    where it was in one;
+//! 5. none, until the reader chooses one ([`CHOOSE_WORKSPACE`]).
 //!
 //! A Landing nobody moved leaves nothing, so it begins at the second: one
 //! opening, and one sent to this machine as its Remote ended. Here it stands
@@ -47,6 +49,8 @@ pub(crate) struct Finding {
     trying: Option<Trying>,
     /// The Workspaces its Server refused.
     passed_over: HashSet<WorkspaceId>,
+    /// Whether it refused the directory the Client was launched in.
+    launch_refused: bool,
     /// Whether nothing was found, which only the reader's choice ends.
     nowhere: bool,
     /// Whether it asked for the Sessions there, which it does once: where
@@ -74,6 +78,8 @@ enum Trying {
     /// A Workspace, and whether by a directory last worked in there, which
     /// may be gone without the Workspace being.
     Workspace { id: WorkspaceId, by_directory: bool },
+    /// The directory the Client was launched in.
+    LaunchedIn,
     /// Where the Landing already stands, or would on opening here.
     WhereItStands,
 }
@@ -101,6 +107,7 @@ enum Found {
     /// It turns on something not heard yet.
     NotYet,
     Workspace(Workspace),
+    LaunchedIn(PathBuf),
     WhereItStands,
     Nothing,
 }
@@ -111,6 +118,7 @@ impl Finding {
             way,
             trying: None,
             passed_over: HashSet::new(),
+            launch_refused: false,
             nowhere: false,
             asked_for_sessions: false,
             said_unread: false,
@@ -139,6 +147,7 @@ impl ClientModel {
     /// The Landing, launched in the directory it stands in, asks its Server
     /// about that directory.
     pub fn find_where_it_launched(&mut self) {
+        self.landing.launched_in = self.landing.execution_directory.clone();
         self.landing.finding = Some(Finding::new(Way::Launched));
     }
 
@@ -227,6 +236,19 @@ impl ClientModel {
                     },
                 )
             }
+            Found::LaunchedIn(path) => (
+                Trying::LaunchedIn,
+                LandingStep::Resolve {
+                    request_id: begin(self),
+                    request: ResolveWorkspaceRequest {
+                        checkout_id: None,
+                        remembered_execution_directory: None,
+                        workspace_id: None,
+                        base: None,
+                        path,
+                    },
+                },
+            ),
             Found::WhereItStands => (
                 Trying::WhereItStands,
                 match self.landing.opens_in.clone() {
@@ -261,6 +283,19 @@ impl ClientModel {
             }
             (Trying::Workspace { id, .. }, Err(_)) => {
                 finding.passed_over.insert(id);
+                None
+            }
+            (Trying::LaunchedIn, Err(_)) => {
+                finding.launch_refused = true;
+                None
+            }
+            (Trying::LaunchedIn, Ok(context))
+                if matches!(
+                    context.execution_status,
+                    ExecutionDirectoryStatus::Unavailable { .. }
+                ) =>
+            {
+                finding.launch_refused = true;
                 None
             }
             (
@@ -416,7 +451,13 @@ impl ClientModel {
                         .as_ref()
                         .is_some_and(|paths| paths.is_sidekick_workspace(&worked.path))
             })
-            .map_or(Found::Nothing, Found::Workspace)
+            .map(Found::Workspace)
+            .or_else(|| {
+                (*origin == Origin::Local && !finding.launch_refused)
+                    .then(|| self.landing.launched_in.clone())?
+                    .map(Found::LaunchedIn)
+            })
+            .unwrap_or(Found::Nothing)
     }
 }
 

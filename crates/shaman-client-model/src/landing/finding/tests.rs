@@ -698,6 +698,36 @@ fn a_client_launched_in_a_directory_stands_there_while_its_server_reads_it() {
 }
 
 #[test]
+fn a_launched_client_coming_back_to_nothing_stands_where_it_was_launched() {
+    let launched = root().join("launched");
+    let gone = |mut model: ClientModel| {
+        choose_machine(&mut model, studio());
+        choose_machine(&mut model, Origin::Local);
+        list(&mut model, &Origin::Local, Vec::new());
+        model
+    };
+    let mut model = standing_in(Workspace::directory(launched.clone()));
+    model.find_where_it_launched();
+    stand(&mut model, Workspace::directory(launched.clone()));
+    let mut model = gone(model);
+    list_sessions(&mut model, &Origin::Local, vec!["notes"]);
+    assert_eq!(asks(&mut model), root().join("notes"), "work comes first");
+    assert!(answer(&mut model, Err("no".to_owned())).is_none());
+    finds(&mut model, &Workspace::directory(launched.clone()));
+
+    let mut model = gone(model);
+    list_sessions(&mut model, &Origin::Local, Vec::new());
+    assert_eq!(asks(&mut model), launched);
+    assert!(answer(&mut model, Err("gone".to_owned())).is_none());
+    finds_nothing(&mut model);
+
+    // One with no directory of its own has none to stand in.
+    let mut model = gone(standing_in(directory("home")));
+    list_sessions(&mut model, &Origin::Local, Vec::new());
+    finds_nothing(&mut model);
+}
+
+#[test]
 fn sessions_that_cannot_be_read_settle_nothing_until_a_later_listing_answers() {
     let mut model = standing_in(directory("home"));
     choose_machine(&mut model, studio());
@@ -721,9 +751,9 @@ fn sessions_that_cannot_be_read_settle_nothing_until_a_later_listing_answers() {
     waits(&mut model);
     assert!(asked(&mut model).is_none(), "it is not asked for in a loop");
 
-    list_sessions(&mut model, &studio(), vec!["/work/widget"]);
-    assert_eq!(asks(&mut model), PathBuf::from("/work/widget"));
-    let there = resolved(Workspace::directory(PathBuf::from("/work/widget")));
+    list_sessions(&mut model, &studio(), vec!["widget"]);
+    assert_eq!(asks(&mut model), root().join("widget"));
+    let there = resolved(directory("widget"));
     let there = answer(&mut model, Ok(there)).expect("it stands there");
     model.adopt_landing(there.expect("it stands there"));
     assert_eq!(model.composer_line(), None);

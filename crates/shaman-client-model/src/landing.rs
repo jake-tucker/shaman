@@ -122,6 +122,9 @@ pub struct Landing {
     /// The directory a Client with none of its own to begin in opens in where
     /// nowhere was worked in, until the Landing first stands on this machine.
     opens_in: Option<PathBuf>,
+    /// The directory the Client was launched in, where it was in one: where
+    /// the Landing stands on this machine for want of anywhere better.
+    launched_in: Option<PathBuf>,
     /// The Workspace and Execution Directory the Landing last stood in on each
     /// Origin.
     workspaces: HashMap<Origin, Workspace>,
@@ -209,6 +212,7 @@ impl Landing {
             returns: None,
             finding: None,
             opens_in: None,
+            launched_in: None,
             workspaces: HashMap::from([(Origin::Local, Workspace::directory(path.clone()))]),
             directories: HashMap::from([(Origin::Local, Some(path))]),
             remembered: HashMap::new(),
