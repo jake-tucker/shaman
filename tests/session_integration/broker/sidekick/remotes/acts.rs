@@ -392,7 +392,7 @@ async fn a_client_names_no_author_whichever_server_it_reaches_a_session_through(
             &remote.token,
         ),
         (
-            "its own Server, turned toward the Remote",
+            "its own Server, on to the Remote",
             format!("{}/v1/remotes/{REMOTE}", own.base_url),
             &own.token,
         ),
@@ -578,7 +578,7 @@ async fn each_act_on_a_remotes_session_is_done_there_as_a_clients_is() {
 
 /// A directory on a Remote that no Session works in, and that the Remote
 /// holds nothing of, is no Workspace it lists; it is described all the same,
-/// as a Client turned toward that Remote describes it — resolved by the
+/// as a Client describes it there — resolved by the
 /// Remote itself, in its own path syntax — and is then a Workspace the Remote
 /// knows. The Remote's own Sidekick Workspace, reached so, still refuses.
 #[tokio::test]

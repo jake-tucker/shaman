@@ -848,7 +848,7 @@ fn a_remote_session_left_by_moving_the_landing_gives_its_prompts_back_when_next_
 }
 
 /// The reader moves the Landing to `origin`.
-fn turn_to(model: &mut ClientModel, origin: shaman_protocol::Origin) {
+fn move_landing_to(model: &mut ClientModel, origin: shaman_protocol::Origin) {
     crate::fixtures::act(model, crate::entrance::ReaderAct::MoveLanding(origin));
 }
 
@@ -869,11 +869,11 @@ fn open_as(model: &mut ClientModel, session: &SessionSnapshot, read: &SessionSna
     );
 }
 
-/// A model turned toward `studio` with `session` open there.
+/// A model whose Landing stands on `studio` with `session` open there.
 fn open_on_studio(session: &SessionSnapshot) -> ClientModel {
     let mut model = crate::fixtures::model();
     catalog(&mut model, &studio(), ManagedEvent::RemoteRecovered);
-    turn_to(&mut model, studio());
+    move_landing_to(&mut model, studio());
     open_as(&mut model, session, session);
     model
 }
@@ -889,8 +889,8 @@ fn a_remote_that_stops_unheard_while_the_landing_stands_away_gives_back_when_nex
     let key = draft_key(&model, &session);
     let (_, held) = admit(&mut model, &session, "Queued there", PromptDelivery::Queue);
 
-    turn_to(&mut model, shaman_protocol::Origin::Local);
-    turn_to(&mut model, studio());
+    move_landing_to(&mut model, shaman_protocol::Origin::Local);
+    move_landing_to(&mut model, studio());
     open_as(&mut model, &session, &as_restored(&held));
 
     assert_eq!(model.drafts().text(&key), "Queued there");
@@ -900,7 +900,7 @@ fn a_remote_that_stops_unheard_while_the_landing_stands_away_gives_back_when_nex
 /// from one stops nothing being heard, and its own stream says whether it
 /// went away.
 #[test]
-fn a_listed_remote_turned_away_from_is_judged_by_its_own_stream() {
+fn a_listed_remote_the_landing_left_is_judged_by_its_own_stream() {
     let session = working();
     let mut model = open_on_studio(&session);
     let _ = model
@@ -914,8 +914,8 @@ fn a_listed_remote_turned_away_from_is_judged_by_its_own_stream() {
         PromptDelivery::Queue,
     );
 
-    turn_to(&mut model, shaman_protocol::Origin::Local);
-    turn_to(&mut model, studio());
+    move_landing_to(&mut model, shaman_protocol::Origin::Local);
+    move_landing_to(&mut model, studio());
     let mut read_again = settling(&held, held.prompts.len() - 1, PromptStatus::Cancelled);
     read_again.revision = shaman_protocol::SessionRevision(held.revision.0 + 1);
     open_as(&mut model, &session, &read_again);

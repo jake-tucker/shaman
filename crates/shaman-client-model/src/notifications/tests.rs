@@ -2622,7 +2622,6 @@ fn a_remote_subagents_intervention_targets_it_where_this_client_reaches_it() {
     };
     assert_eq!(changes, vec![NotificationChange::raise(call.clone())]);
     assert_eq!(call.body(), "A subagent needs approval");
-    assert_eq!(call.origin(), &Origin::Local);
 
     // Choosing it opens the remote Subagent inside its parent's tree, the
     // Landing staying on the parent's Origin.

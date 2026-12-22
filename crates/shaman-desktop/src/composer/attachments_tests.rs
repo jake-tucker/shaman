@@ -505,7 +505,7 @@ fn non_image_file_writes_path_locally_and_file_manager_paste_matches_drop_and_re
     // Toward a reachable Remote: non-image file is refused with a notice; picture attaches.
     let (mut rt, mut replies, recorded_remote) = on_landing(Platform::Mac);
     rt.update(|window, _| {
-        fixtures::turned(window, Origin::Remote("studio".to_owned()));
+        fixtures::landing_moved(window, Origin::Remote("studio".to_owned()));
         fixtures::landing_in_repository(window);
         window.composer.focused = true;
     });
@@ -544,7 +544,7 @@ fn unreachable_remote_refuses_pictures_by_veil_words_and_ends_grace() {
     let (mut rt, mut replies, recorded) = on_landing(Platform::Mac);
     rt.update(|window, _| {
         let studio = Origin::Remote("studio".to_owned());
-        fixtures::turned(window, studio.clone());
+        fixtures::landing_moved(window, studio.clone());
         fixtures::landing_in_repository(window);
         // Inside 1-second grace: unreachable banner not yet shown.
         fixtures::mark_unreachable(window, studio);

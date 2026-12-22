@@ -41,12 +41,12 @@ pub(crate) const SCENES: &[Scene] = &[
         listed(w);
         fixtures::landing_in_repository(w);
     }),
-    // The Landing intending a new Worktree, turned toward a Remote: "on studio" in the band, the Remote before the
+    // The Landing intending a new Worktree on a Remote: "on studio" in the band, the Remote before the
     // Workspace, the intent after the Checkout State.
     ("landing-remote", |w| {
         attached(w, Platform::current());
         listed(w);
-        fixtures::turned(w, Origin::Remote("studio".to_owned()));
+        fixtures::landing_moved(w, Origin::Remote("studio".to_owned()));
         fixtures::landing_in_repository(w);
         w.model
             .landing_mut()
@@ -87,11 +87,11 @@ pub(crate) const SCENES: &[Scene] = &[
         fixtures::landing_in_repository(w);
         pose_workspace_picker(w);
     }),
-    // The Workspace Picker turned toward a Remote: "on studio" in the dialog's header.
+    // The Workspace Picker choosing on a Remote: "on studio" in the dialog's header.
     ("workspace-picker-remote", |w| {
         attached(w, Platform::current());
         listed(w);
-        fixtures::turned(w, Origin::Remote("studio".to_owned()));
+        fixtures::landing_moved(w, Origin::Remote("studio".to_owned()));
         fixtures::landing_in_repository(w);
         pose_workspace_picker(w);
     }),
@@ -166,7 +166,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("band-remote", |w| {
         attached(w, Platform::current());
         let studio = Origin::Remote("studio".to_owned());
-        fixtures::turned(w, studio.clone());
+        fixtures::landing_moved(w, studio.clone());
         open_on_a_branch(w, &studio, CheckoutKind::Linked, "remote-work");
     }),
     // The reader has closed the Aside.
@@ -801,7 +801,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("diff-sheet-unreachable", |w| {
         attached(w, Platform::current());
         let studio = Origin::Remote("studio".to_owned());
-        fixtures::turned(w, studio.clone());
+        fixtures::landing_moved(w, studio.clone());
         let open = listed(w);
         let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
         let (_, [_, _, edit]) = fixtures::worked(&mut snapshot);
@@ -1329,7 +1329,7 @@ pub(crate) const SCENES: &[Scene] = &[
         attached(w, Platform::current());
         listed(w);
         let studio = Origin::Remote("studio".to_owned());
-        fixtures::turned(w, studio.clone());
+        fixtures::landing_moved(w, studio.clone());
         fixtures::landing_in_repository(w);
         fixtures::mark_unreachable(w, studio.clone());
         w.model.present_recovery_now(&studio);
@@ -1591,7 +1591,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        fixtures::turned(w, studio.clone());
+        fixtures::landing_moved(w, studio.clone());
         let session = fixtures::session();
         let snap = fixtures::snapshot(&session, "Deploy check");
         let reference = shaman_protocol::SessionReference::new(studio.clone(), session.id);
@@ -1625,7 +1625,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        fixtures::turned(w, studio.clone());
+        fixtures::landing_moved(w, studio.clone());
         let _ = w.apply(ClientEvent::Catalog {
             origin: studio,
             event: Box::new(shaman_client_model::events::ManagedEvent::RemoteFailed {
@@ -1921,7 +1921,7 @@ pub(crate) const SCENES: &[Scene] = &[
         );
         let session = fixtures::session();
         let now = w.session_clock.now();
-        fixtures::turned(w, remote.clone());
+        fixtures::landing_moved(w, remote.clone());
         fixtures::listing(
             w,
             vec![fixtures::listed_at(
@@ -1945,14 +1945,14 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        fixtures::turned(w, remote.clone());
+        fixtures::landing_moved(w, remote.clone());
         fixtures::landing_in_repository(w);
         w.composer.text = "Run the remote build suite".to_owned();
         w.composed();
         w.submit(shaman_protocol::PromptDelivery::Queue);
         pose_remote_unreachable_past_grace(w, &remote, None);
     }),
-    // The Landing turned toward an Unreachable Remote: `unreachable` in the band and standing composer line.
+    // The Landing on an Unreachable Remote: `unreachable` in the band and standing composer line.
     ("unreachable-landing", |w| {
         attached(w, Platform::current());
         let remote = Origin::Remote("studio".to_owned());
@@ -1964,7 +1964,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        fixtures::turned(w, remote.clone());
+        fixtures::landing_moved(w, remote.clone());
         fixtures::landing_in_repository(w);
         pose_remote_unreachable_past_grace(w, &remote, None);
     }),
@@ -1980,7 +1980,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 shaman_protocol::RemoteStatus::Available,
             )],
         );
-        fixtures::turned(w, remote.clone());
+        fixtures::landing_moved(w, remote.clone());
         fixtures::landing_in_repository(w);
         pose_workspace_picker(w);
         pose_remote_unreachable_past_grace(w, &remote, None);
@@ -4733,7 +4733,7 @@ fn pose_directory_browser(window: &mut Window) {
         .load(ask.listing_id, Ok(listing));
 }
 
-/// Attached, turned toward `studio`, listing studio's Sessions with the first open.
+/// Attached, the Landing on `studio`, listing studio's Sessions with the first open.
 fn sidebar_remote(window: &mut Window) {
     attached(window, Platform::current());
     let studio = Origin::Remote("studio".to_owned());
@@ -4744,7 +4744,7 @@ fn sidebar_remote(window: &mut Window) {
             fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Available),
         ],
     );
-    fixtures::turned(window, studio.clone());
+    fixtures::landing_moved(window, studio.clone());
     let now = window.sidebar.clock.now();
     let first = fixtures::session();
     let second = fixtures::session();
@@ -5223,7 +5223,7 @@ fn pose_unreachable_remote_open(
             ),
         ],
     );
-    fixtures::turned(window, remote.clone());
+    fixtures::landing_moved(window, remote.clone());
     let mut snapshot = fixtures::snapshot(&studio_session, "Ship desktop release");
     fixtures::still_working(&mut snapshot);
     snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(

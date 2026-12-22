@@ -1784,7 +1784,7 @@ async fn origin_client_lists_its_remotes_workspace_registry() {
 /// A Client hears a Remote's Workspace listing as the Remote pushes it on
 /// the Session catalog stream the Client follows through the Pairing
 /// (ADR 0052): as that stream connects, and again once a Workspace is made
-/// known there — so a Client's Workspace Picker turned toward a Remote
+/// known there — so a Client's Workspace Picker choosing on a Remote
 /// opens on that Remote's Workspaces before it asks for them.
 #[tokio::test]
 async fn a_remotes_workspace_listing_reaches_a_client_through_the_pairing() {

@@ -576,7 +576,7 @@ impl Schedule {
                     .push(format!("reader moves the landing to {origin:?}"));
                 let mut asks =
                     owed::owed(self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin))));
-                asks.push(owed::turning(HashSet::new()));
+                asks.push(owed::moving_landing(HashSet::new()));
                 asks
             }
             // Something that moves nothing an answer is judged by, but asks

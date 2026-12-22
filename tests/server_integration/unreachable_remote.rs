@@ -123,7 +123,7 @@ impl DrivenClient {
         let catalog_origins = HashSet::from([origin.clone()]);
         self.act(
             ReaderAct::MoveLanding(origin),
-            vec![owed::turning(catalog_origins)],
+            vec![owed::moving_landing(catalog_origins)],
         );
     }
 
@@ -294,7 +294,7 @@ async fn stilled_turn_and_held_subagent_intervention_recover_when_remote_answers
         )
         .await;
 
-    // Attach a real Runtime + ClientModel on the connecting Server, turned toward `workstation`.
+    // Attach a real Runtime + ClientModel on the connecting Server, its Landing on `workstation`.
     let workstation = Origin::Remote("workstation".to_owned());
     let reference = SessionReference::new(workstation.clone(), session_id);
     let mut client =

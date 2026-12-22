@@ -326,7 +326,7 @@ async fn a_remotes_session_past_the_byte_budget_reads_in_slices_the_remote_takes
             "Entry 7.2 of Session `{long}` on the Remote `{REMOTE}` runs, on its own, past the \
              16 KiB this server reads of one answer from a Remote, so it cannot be read whole \
              from here. It can be read on `{REMOTE}` itself, where the user can open it, as \
-             they can from a Client turned toward that Remote."
+             they can from any Client that reaches that Remote."
         )
     );
 

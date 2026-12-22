@@ -1854,7 +1854,7 @@ fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
     let origin = Origin::Remote("studio".into());
     assert_eq!(terminal.client_model().landing_origin(), &origin);
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
-    rt.update(|w, _| fixtures::turned(w, origin.clone()));
+    rt.update(|w, _| fixtures::landing_moved(w, origin.clone()));
     for label in ["landing", "background", "open"] {
         if label != "landing" {
             let snapshot = fixtures::snapshot(&fixtures::session(), label);
@@ -2192,7 +2192,7 @@ fn offer_review_validates_names_and_binds_sharing_to_a_local_answer() {
         shaman_protocol::RemoteStatus::Unavailable,
     );
     land(&mut rt, server(ManagedEvent::Remotes(vec![remote])));
-    rt.update(|w, _| fixtures::turned(w, shaman_protocol::Origin::Remote("taken".into())));
+    rt.update(|w, _| fixtures::landing_moved(w, shaman_protocol::Origin::Remote("taken".into())));
     let mut offers = standing_offer(&peer);
     offers.held[0].supports_network_sharing_review = true;
     let review = shaman_client_model::paired_peers::PairBackOfferReview::of(&offers.held[0]);

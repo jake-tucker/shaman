@@ -49,7 +49,7 @@ fn pairing_removed_from_this_machine_under_open_session_leaves_for_landing_moves
             RemoteStatus::Available,
         )])),
     );
-    // Write a draft on this machine's Landing before turning to studio.
+    // Write a draft on this machine's Landing before moving it to studio.
     rt.update(|w, _| {
         w.composer.text = "Prior local landing draft".to_owned();
         w.composed();
@@ -63,7 +63,7 @@ fn pairing_removed_from_this_machine_under_open_session_leaves_for_landing_moves
     rt.update({
         let studio = studio.clone();
         move |w, _| {
-            fixtures::turned(w, studio);
+            fixtures::landing_moved(w, studio);
             fixtures::open(w, snap);
             w.show_draft();
             w.composer.text = "Session draft on studio".to_owned();
@@ -150,7 +150,7 @@ fn pairing_revoked_by_remote_under_open_session_leaves_for_landing_with_mono_pai
         rt.update({
             let studio = studio.clone();
             move |w, _| {
-                fixtures::turned(w, studio);
+                fixtures::landing_moved(w, studio);
                 fixtures::open(w, snap);
                 w.show_draft();
                 w.composer.text = "Draft kept from revoked session".to_owned();
@@ -244,7 +244,7 @@ fn revocation_before_the_listing_still_offers_to_pair_again() {
     let Opened { mut rt, .. } = Opening::new().open();
     let _replies = running(&mut rt);
     let origin = Origin::Remote("studio".into());
-    rt.update(|w, _| fixtures::turned(w, origin.clone()));
+    rt.update(|w, _| fixtures::landing_moved(w, origin.clone()));
     hand(
         &mut rt,
         RuntimeEvent::Catalog {
@@ -304,7 +304,7 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         rt.update({
             let studio = studio.clone();
             move |w, _| {
-                fixtures::turned(w, studio);
+                fixtures::landing_moved(w, studio);
                 fixtures::open(w, snap);
                 w.show_draft();
                 w.composer.text = "Draft from incompatible remote".to_owned();
@@ -581,7 +581,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
     rt.update({
         let studio = studio.clone();
         move |w, _| {
-            fixtures::turned(w, studio);
+            fixtures::landing_moved(w, studio);
             fixtures::open(w, snap);
             w.open_diff_sheet(edit_id);
             w.sidebar.choosing_scope = true;
@@ -631,7 +631,7 @@ fn pairing_ended_closes_overlays_pickers_diff_sheet_and_restores_composer_focus(
         )])),
     );
     rt.update(move |w, _| {
-        fixtures::turned(w, studio);
+        fixtures::landing_moved(w, studio);
         assert!(w.open_palette());
     });
     settle(&mut rt);
@@ -677,7 +677,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_landing_and_u
     rt.update({
         let studio = studio.clone();
         move |w, _| {
-            fixtures::turned(w, studio);
+            fixtures::landing_moved(w, studio);
             fixtures::open(w, snap);
             w.show_draft();
             w.composer.text = "Studio draft before status push".to_owned();
@@ -732,7 +732,7 @@ fn remotes_status_transition_before_remote_failed_and_other_remote_landing_and_u
     rt.update({
         let laptop = laptop.clone();
         move |w, _| {
-            fixtures::turned(w, laptop);
+            fixtures::landing_moved(w, laptop);
             fixtures::open(w, laptop_snap);
         }
     });

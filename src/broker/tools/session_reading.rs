@@ -469,7 +469,7 @@ fn too_large(
             "Entry {number} of Session `{session_id}` on the Remote `{name}` runs, on its own, \
              past the {budget} this server reads of one answer from a Remote, so it cannot be \
              read whole from here. It can be read on `{name}` itself, where the user can open \
-             it, as they can from a Client turned toward that Remote."
+             it, as they can from any Client that reaches that Remote."
         ),
     })
 }

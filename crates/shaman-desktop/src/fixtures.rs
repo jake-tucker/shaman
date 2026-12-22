@@ -724,8 +724,8 @@ pub(crate) fn reads_branch(
     });
 }
 
-/// The window's Landing standing on `origin`, as the reader turning it does.
-pub(crate) fn turned(window: &mut Window, origin: Origin) {
+/// The window's Landing standing on `origin`, as the reader moving it does.
+pub(crate) fn landing_moved(window: &mut Window, origin: Origin) {
     let _ = window.model.apply(ClientEvent::Reader(
         shaman_client_model::entrance::ReaderAct::MoveLanding(origin),
     ));

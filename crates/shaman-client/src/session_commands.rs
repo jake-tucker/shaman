@@ -1211,7 +1211,7 @@ impl SessionCommands {
 
     /// Sets a Session's Icon to a user's own choice from the Icon Catalog by
     /// name, on the Server this transport reaches: the Session's Origin,
-    /// wherever a caller turned it toward that.
+    /// which its caller made it for.
     pub async fn set_session_icon(
         &self,
         session_id: SessionId,
@@ -1279,7 +1279,7 @@ impl SessionCommands {
 
     /// Sets a Workspace's Icon to a user's own choice from the Icon Catalog by
     /// name, on the Server this transport reaches: the Workspace's Origin,
-    /// wherever a caller turned it toward that. The Workspace's identity
+    /// which its caller made it for. The Workspace's identity
     /// travels in the request body rather than a path segment, since a
     /// `WorkspaceId`'s inner string may itself contain path characters.
     pub async fn set_workspace_icon(&self, workspace_id: &WorkspaceId, icon: &str) -> Result<()> {

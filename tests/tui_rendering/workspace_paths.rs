@@ -215,7 +215,7 @@ fn remote_landing_paths_and_session_names_follow_the_remote_path_style() {
 }
 
 /// A Remote's Sidekick Workspace is no more a body of work to choose among
-/// than this Server's, so the picker turned toward that Remote leaves it out
+/// than this Server's, so the picker choosing on that Remote leaves it out
 /// as well, by the directory that Remote names for it.
 #[test]
 fn the_workspace_picker_offers_no_remotes_sidekick_workspace() {

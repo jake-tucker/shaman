@@ -14,7 +14,7 @@
 //!   once the claim is let go of the Landing goes back where it stood unless
 //!   `worktree.afterCreation` says to stay ([`ClientModel::return_landing`]).
 //! - Moving the Landing stands the Landing where it last stood on
-//!   the Server it moves to ([`Landing::turn_to`]).
+//!   the Server it moves to ([`Landing::stand_on`]).
 //!
 //! Which resolution a Client is waiting on, and the pickers that choose where
 //! to go, are still each Client's own.
@@ -651,7 +651,7 @@ impl Landing {
 
     /// Stands the Landing where it last stood on `origin`, where it stands now,
     /// or, where it never stood there, in `fallback`.
-    pub fn turn_to(&mut self, origin: &Origin, fallback: (Workspace, Option<PathBuf>)) {
+    pub fn stand_on(&mut self, origin: &Origin, fallback: (Workspace, Option<PathBuf>)) {
         let (workspace, directory) = fallback;
         self.workspace = self.workspaces.get(origin).cloned().unwrap_or(workspace);
         self.execution_status = self

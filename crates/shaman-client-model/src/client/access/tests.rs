@@ -64,7 +64,7 @@ fn operating_to(ceiling: PostureCeiling) -> PeerGrant {
     )
 }
 
-/// A model turned toward "studio", which grants `grant`.
+/// A model whose Landing stands on "studio", which grants `grant`.
 fn toward_studio(grant: PeerGrant) -> ClientModel {
     let mut model = crate::fixtures::model();
     grants(&mut model, grant);

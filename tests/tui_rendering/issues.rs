@@ -1477,7 +1477,7 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
         catalog_origins,
     } = desk.press(KeyCode::Char('S'))
     else {
-        panic!("the Client turns to the Remote as it lands")
+        panic!("the landing moves to the remote as it lands")
     };
     assert_eq!(origin, studio);
     assert!(catalog_origins.contains(&studio));

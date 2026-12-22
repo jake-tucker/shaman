@@ -168,8 +168,8 @@ fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
     }
 }
 
-/// Only its opening asks where the window opens. Once told, a window that turns toward a Remote and back asks where
-/// its Landing stands on its own Server, as any turn does; should its run end before that is answered, the next run
+/// Only its opening asks where the window opens. Once told, a window whose Landing goes to a Remote and back asks
+/// where it stands on its own Server, as any move does; should its run end before that is answered, the next run
 /// asks that again and never for the Workspace most recently worked in, which would move the Landing from where the
 /// reader left it.
 #[test]
@@ -465,7 +465,7 @@ fn an_unavailable_directory_and_a_landing_with_nowhere_to_begin_say_so() {
 #[test]
 fn toward_a_remote_the_band_says_on_studio_and_the_workspace_reading_is_preceded_by_the_remote() {
     let (mut rt, _) = on_the_landing();
-    rt.update(|window, _| fixtures::turned(window, Origin::Remote("studio".to_owned())));
+    rt.update(|window, _| fixtures::landing_moved(window, Origin::Remote("studio".to_owned())));
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
     assert_eq!(text_of(&rt, "band-origin"), "on studio");

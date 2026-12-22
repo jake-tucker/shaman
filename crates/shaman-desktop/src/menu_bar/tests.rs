@@ -675,7 +675,7 @@ fn working_subagent_queued_approval_paste_and_unreachable_remote_availability_re
     let remote_origin = Origin::Remote(remote.name.clone());
     rt.update(move |w, _| {
         fixtures::remotes(w, vec![remote]);
-        fixtures::turned(w, remote_origin.clone());
+        fixtures::landing_moved(w, remote_origin.clone());
         fixtures::mark_unreachable(w, remote_origin);
     });
     rt.frame(0.0);

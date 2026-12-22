@@ -40,7 +40,7 @@ use shaman_client_model::submission::{
 };
 use shaman_client_model::text_binding::TextBindings;
 use shaman_client_model::transcript::UnitKey;
-use shaman_client_model::workspaces::WorkspaceResolutionSurface;
+use shaman_client_model::workspaces::{LettingGo, WorkspaceResolutionSurface};
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
     Origin, PrepareCheckoutResult, PromptId, RecentWorkspaceRequest, ResolvedWorkspace,
@@ -114,27 +114,14 @@ impl Resolution {
                 .contains_key(&WorkspaceResolutionSurface::Landing)
     }
 
-    /// Numbers a new ask for `surface`, superseding any older ask on the same surface (and any superseded startup or
-    /// Workspace-choice ask). Reading where the open Session might Move displaces nothing the reader asked for on the
-    /// Landing, and asking to stand somewhere else displaces where the window opens only once that is answered: a
-    /// choice refused leaves the Landing where it would have opened.
+    /// Numbers a new ask for `surface`, superseding any older ask on the same surface and what
+    /// [`WorkspaceResolutionSurface::let_go_by`] says gives way to it.
     pub(crate) fn begin(&mut self, surface: WorkspaceResolutionSurface) -> u64 {
         self.asked += 1;
-        if matches!(
-            surface,
-            WorkspaceResolutionSurface::MovePicker | WorkspaceResolutionSurface::MoveWorkspace
-        ) {
-            self.pending.insert(surface, self.asked);
-            return self.asked;
-        }
         if surface == WorkspaceResolutionSurface::Landing {
             self.landing_asked = true;
         }
-        if surface != WorkspaceResolutionSurface::WorkspacePicker {
-            self.pending
-                .remove(&WorkspaceResolutionSurface::WorkspacePicker);
-            self.chosen_workspace = None;
-        }
+        self.let_go(LettingGo::AskedAfter(surface));
         self.pending.insert(surface, self.asked);
         self.asked
     }
@@ -214,20 +201,18 @@ impl Resolution {
         self.pending.remove(&surface).is_some()
     }
 
-    /// Drops every pending ask belonging to a route and returns the surfaces cancelled so the runtime can abort them.
-    /// Where the window opens and a Workspace chosen for the Landing carry the reader nowhere, so both are awaited
-    /// still, whatever else is opened.
-    pub(crate) fn cancel_route(&mut self) -> Vec<WorkspaceResolutionSurface> {
-        [
-            WorkspaceResolutionSurface::Sidekick,
-            WorkspaceResolutionSurface::WorktreeSelection,
-            WorkspaceResolutionSurface::WorktreeList,
-            WorkspaceResolutionSurface::MovePicker,
-            WorkspaceResolutionSurface::MoveWorkspace,
-        ]
-        .into_iter()
-        .filter(|surface| self.cancel(*surface))
-        .collect()
+    /// Drops every pending ask `by` lets go of and returns the surfaces dropped so the runtime can abort them.
+    pub(crate) fn let_go(&mut self, by: LettingGo) -> Vec<WorkspaceResolutionSurface> {
+        let dropped = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|surface| surface.let_go_by(by))
+            .collect::<Vec<_>>();
+        for surface in &dropped {
+            self.cancel(*surface);
+        }
+        dropped
     }
 
     /// Drops every pending ask of the Landing's as it moves to another Server, answering the surfaces dropped so the
@@ -235,18 +220,8 @@ impl Resolution {
     /// opens, not answered yet, is asked again as the Landing comes back to this machine; answered, it never is.
     pub(crate) fn landing_moved(&mut self) -> Vec<WorkspaceResolutionSurface> {
         self.opening_owed = self.has_yet_to_open();
-        self.chosen_workspace = None;
         self.deferred_remote_landing = None;
-        [
-            WorkspaceResolutionSurface::Landing,
-            WorkspaceResolutionSurface::WorkspacePicker,
-            WorkspaceResolutionSurface::Sidekick,
-            WorkspaceResolutionSurface::WorktreeSelection,
-            WorkspaceResolutionSurface::WorktreeList,
-        ]
-        .into_iter()
-        .filter(|surface| self.pending.remove(surface).is_some())
-        .collect()
+        self.let_go(LettingGo::LandingMoved)
     }
 
     /// A place the reader chose for the Landing is where it stands now, so where it stood before answers nothing any
@@ -824,7 +799,7 @@ impl Window {
         self.close_issues_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
-        let mut asks = self.cancel_to_begin_anew();
+        let mut asks = self.let_go_of_resolutions(self.model.beginning_anew());
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand::on_view(SemanticCommandId::SessionNew),
         )));
@@ -857,26 +832,13 @@ impl Window {
             .map(|_| LandingWait::Opening)
     }
 
-    /// Cancels every route-bound workspace resolution and returns the runtime asks to abort them.
-    pub(crate) fn cancel_route_resolutions(&mut self) -> Vec<Ask> {
+    /// Drops every resolution `by` lets go of and returns the runtime asks to abort them.
+    pub(crate) fn let_go_of_resolutions(&mut self, by: LettingGo) -> Vec<Ask> {
         self.resolution
-            .cancel_route()
+            .let_go(by)
             .into_iter()
             .map(|surface| Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(surface)))
             .collect()
-    }
-
-    /// What beginning anew lets go of: every route-bound resolution, and, asked for on the Landing itself, a Workspace
-    /// chosen there and still being read, which the reader is not going to. From a Session it comes back to that choice.
-    pub(crate) fn cancel_to_begin_anew(&mut self) -> Vec<Ask> {
-        let mut asks = self.cancel_route_resolutions();
-        let chosen = WorkspaceResolutionSurface::WorkspacePicker;
-        if self.model.open().route().is_none() && self.resolution.cancel(chosen) {
-            asks.push(Ask::Runtime(RuntimeRequest::CancelWorkspaceResolution(
-                chosen,
-            )));
-        }
-        asks
     }
 
     /// A run has attached: until its Server has answered where the Landing stands, it asks. A window that has yet to
@@ -954,6 +916,9 @@ impl Window {
         if !self.resolution.accept(surface, request_id) {
             return Vec::new();
         }
+        if result.is_ok() && surface.chooses_where_to_begin() {
+            self.resolution.landed();
+        }
         match surface {
             WorkspaceResolutionSurface::Landing => match result {
                 Ok(resolved) => {
@@ -978,7 +943,6 @@ impl Window {
                 let chosen = self.resolution.take_chosen_workspace(request_id);
                 match result {
                     Ok(resolved) => {
-                        self.resolution.landed();
                         self.adopt_resolved_landing(resolved);
                     }
                     Err(error) => {
@@ -1006,15 +970,16 @@ impl Window {
             WorkspaceResolutionSurface::WorktreeSelection => match result {
                 Ok(resolved) => {
                     self.model.landing_mut().forget_return();
-                    self.resolution.landed();
                     self.adopt_resolved_landing(resolved);
-                    self.close_pickers_and_focus_composer();
+                    // A Session opened meanwhile keeps the keys, and whatever is open over it.
+                    if self.model.worktree_picker().open {
+                        self.close_pickers_and_focus_composer();
+                    }
                 }
                 Err(error) => self.model.worktree_picker_mut().fail(error),
             },
             WorkspaceResolutionSurface::Sidekick => match result {
                 Ok(resolved) => {
-                    self.resolution.landed();
                     self.adopt_resolved_landing(resolved);
                     self.show_draft();
                     self.composer.focused = true;

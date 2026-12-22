@@ -21,6 +21,7 @@ use crate::{
     notice::NoticeKind,
     remotes::{LandingSentHome, OpenSessionRenamed, RemoteLeftReason},
     submission::{LandingPlace, PreparationFailure},
+    workspaces::{LettingGo, WorkspaceResolutionSurface},
 };
 
 /// Which Server each stands on: the Landing's, and the open Session's.
@@ -678,4 +679,53 @@ fn the_landings_remote_and_the_sessions_ending_together_are_each_seen_to() {
             );
         }
     }
+}
+
+#[test]
+fn a_choice_still_resolving_gives_way_to_a_newer_one_and_not_to_a_session_opened() {
+    use WorkspaceResolutionSurface as Surface;
+    let let_go = |by| {
+        [
+            Surface::WorktreeList,
+            Surface::WorktreeSelection,
+            Surface::Landing,
+            Surface::WorkspacePicker,
+            Surface::Sidekick,
+            Surface::MovePicker,
+            Surface::MoveWorkspace,
+        ]
+        .into_iter()
+        .filter(|surface| surface.let_go_by(by))
+        .collect::<Vec<_>>()
+    };
+    let choices = [
+        Surface::WorktreeSelection,
+        Surface::WorkspacePicker,
+        Surface::Sidekick,
+    ];
+    for newer in choices {
+        assert_eq!(let_go(LettingGo::AskedAfter(newer)), choices);
+    }
+    assert!(let_go(LettingGo::AskedAfter(Surface::MovePicker)).is_empty());
+    assert_eq!(
+        let_go(LettingGo::RouteLeft),
+        [
+            Surface::Sidekick,
+            Surface::MovePicker,
+            Surface::MoveWorkspace
+        ]
+    );
+
+    let mut model = standing_on(&studio());
+    assert_eq!(model.beginning_anew(), LettingGo::BegunAnew);
+    for choice in choices {
+        assert!(let_go(LettingGo::BegunAnew).contains(&choice));
+    }
+    open_at(&mut model, Origin::Local, &snapshot());
+    assert_eq!(model.beginning_anew(), LettingGo::RouteLeft);
+    assert_eq!(
+        model.resolution_origin(Surface::MoveWorkspace),
+        &Origin::Local
+    );
+    assert_eq!(model.resolution_origin(Surface::WorkspacePicker), &studio());
 }

@@ -2170,11 +2170,7 @@ impl RunLoop {
                 )?;
             }
             OwnSubmissionResult::OperationSucceeded => {}
-            OwnSubmissionResult::OperationFailed {
-                session: _,
-                asked_from,
-                error,
-            } => {
+            OwnSubmissionResult::OperationFailed { asked_from, error } => {
                 let asked_from = asked_from
                     .as_ref()
                     .map(|reference| self.application.resolve_reference(reference));
@@ -3003,7 +2999,7 @@ mod tests {
     }
 
     /// Every followed Origin's Workspace listing is kept, so the Workspace
-    /// Picker turned toward it opens on it at once, whether or not anything
+    /// Picker choosing there opens on it at once, whether or not anything
     /// lists that Origin's Sessions.
     #[test]
     fn a_background_origins_workspace_listing_is_taken() {

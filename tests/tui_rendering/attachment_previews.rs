@@ -1086,7 +1086,7 @@ fn moving_the_landing_drops_the_landings_thumbnails() {
         "the landing of another origin holds none of this one's thumbnails: {:#?}",
         readable_rows(&turned)
     );
-    // The image was pasted to the Server turned away from, so the draft's
+    // The image was pasted to the Server the Landing left, so the draft's
     // label stays as text there and no thumbnail is asked of the new one.
     assert_eq!(
         application.take_attachment_fetch(),

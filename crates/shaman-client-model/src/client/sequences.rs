@@ -13,6 +13,7 @@ use shaman_protocol::{
 use super::{AvailabilityContext, ClientModel, CommandAvailability};
 use crate::{
     commands::SemanticCommandId,
+    destination::DestinationPurpose,
     draft::{DraftKey, LeftBehind},
     entrance::{Applied, ClientTransition},
     moves::move_pending_acknowledgement,
@@ -98,8 +99,8 @@ impl ClientModel {
     /// nothing of a Session that may be open: its Agent Selection is
     /// remembered for the Server it leaves, its Worktree intent and the
     /// Session a Prompt on its way was asking that Server for are let go of,
-    /// and the Attachments its draft binds, stored there, are left behind as
-    /// plain labels.
+    /// the Attachments its draft binds, stored there, are left behind as plain
+    /// labels, and whatever was open to choose where it stands closes.
     pub(crate) fn stand_landing_on(&mut self, origin: Origin) -> LeftBehind {
         self.selections.remember_landing_for(&self.landing_origin);
         self.submissions.forget_beginning();
@@ -118,11 +119,21 @@ impl ClientModel {
             .why_browsing_not_allowed(&origin)
             .is_none()
             .then(|| PathBuf::from("."));
-        self.landing.turn_to(
+        self.landing.stand_on(
             &origin,
             (Workspace::directory(PathBuf::from(".")), directory),
         );
-        self.turn_to(origin);
+        self.follow_landing_to(origin);
+        // What was opened to choose where it stands lists the Server it left.
+        let chose_there = |purpose: Option<&DestinationPurpose>| {
+            purpose.is_some_and(|purpose| !purpose.is_move())
+        };
+        if chose_there(self.worktree_picker.purpose()) {
+            self.worktree_picker.close();
+        }
+        if chose_there(self.directory_browser.purpose()) {
+            self.directory_browser.close();
+        }
         self.selections.resume_landing_for(&self.landing_origin);
         left_behind
     }

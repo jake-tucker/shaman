@@ -137,7 +137,7 @@ fn enter_from_sidebar_footer_preserves_landing_session_and_restores_focus_withou
     let (mut rt, mut replies) = attach_with_pairings(vec![studio], Vec::new());
 
     rt.update(|w, tx| {
-        crate::fixtures::turned(w, Origin::Remote("Studio".to_owned()));
+        crate::fixtures::landing_moved(w, Origin::Remote("Studio".to_owned()));
         w.focus_main_foot(tx);
     });
     rt.frame(1.0 / 60.0);

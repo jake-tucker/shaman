@@ -511,7 +511,7 @@ fn a_description_being_written_says_why_it_cannot_be_saved() {
 }
 
 #[test]
-fn turning_to_a_remote_whose_directories_are_not_read_asks_for_none() {
+fn moving_the_landing_to_a_remote_whose_directories_are_not_read_asks_for_none() {
     let mut application = Application::default();
     crate::support::drawn::access_snapshot(&mut application);
     deliver_remotes(

@@ -248,7 +248,7 @@ fn an_acp_provider_is_drawn_by_the_plug_as_its_origins_catalog_says() {
     assert!(drawn(&rt));
 }
 
-/// The Landing turned to a paired Remote draws the Remote's ACP Provider by the plug, from the Remote's own catalog.
+/// The Landing on a paired Remote draws the Remote's ACP Provider by the plug, from the Remote's own catalog.
 #[test]
 fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_on_the_landing() {
     let mut rt = opened().rt;

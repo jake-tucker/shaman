@@ -86,7 +86,7 @@ fn open_remote_working_session() -> (
                     ),
                 ],
             );
-            fixtures::turned(w, remote);
+            fixtures::landing_moved(w, remote);
             let mut snapshot = fixtures::snapshot(&session, "Ship desktop release");
             fixtures::still_working(&mut snapshot);
             snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(
@@ -350,7 +350,7 @@ fn pending_intervention_leaves_composer_place_and_retakes_it_when_remote_answers
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote);
+            fixtures::landing_moved(w, remote);
             fixtures::listing(
                 w,
                 vec![fixtures::listed_at(&session, "Approval session", now)],
@@ -442,7 +442,7 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
                     ),
                 ],
             );
-            fixtures::turned(w, remote.clone());
+            fixtures::landing_moved(w, remote.clone());
             let mut snapshot = fixtures::snapshot(&parent, "Parent session");
             fixtures::still_working(&mut snapshot);
             snapshot.prompts.push(Prompt {
@@ -609,7 +609,7 @@ fn open_workspace_dialog_stays_open_shows_reason_keeps_rows_disabled_and_carries
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote.clone());
+            fixtures::landing_moved(w, remote.clone());
             fixtures::landing_in_repository(w);
             let request = w.model.open_workspace_picker(
                 shaman_client_model::destination::DestinationPurpose::Landing,
@@ -681,7 +681,7 @@ fn open_worktree_dialog_stays_open_shows_reason_inside_grace_on_refused_act_and_
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote.clone());
+            fixtures::landing_moved(w, remote.clone());
             let mut resolved = fixtures::in_a_repository(&root, &root, "main");
             resolved.checkouts.push(shaman_protocol::CheckoutSummary {
                 association: fixtures::worktree(
@@ -761,7 +761,7 @@ fn open_directory_browser_disables_rows_blocks_navigation_and_preserves_provenan
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote.clone());
+            fixtures::landing_moved(w, remote.clone());
             fixtures::landing_in_repository(w);
             // Open Workspace Picker first, then step into Directory Browser with FromWorkspacePicker provenance.
             let ws_req = w.model.open_workspace_picker(DestinationPurpose::Landing);
@@ -927,7 +927,7 @@ fn moving_the_landing_to_already_unreachable_remote_defers_resolution_until_reco
         !turn_asks
             .iter()
             .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ResolveWorkspace { .. }))),
-        "turning to an already-unreachable Remote defers ResolveWorkspace: {turn_asks:?}"
+        "moving the landing to an already-unreachable Remote defers ResolveWorkspace: {turn_asks:?}"
     );
     assert!(
         rt.state.model.composer_line().is_none(),
@@ -971,7 +971,7 @@ fn unheld_remote_session_reads_opens_when_it_answers_and_reattaches_on_recovery(
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote);
+            fixtures::landing_moved(w, remote);
             fixtures::listing(
                 w,
                 vec![fixtures::listed_at(
@@ -1046,7 +1046,7 @@ fn provisional_session_caught_on_its_way_keeps_row_and_asks_again_once() {
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote);
+            fixtures::landing_moved(w, remote);
             fixtures::landing_in_repository(w);
             w.composer.text = "Run the remote suite".to_owned();
             w.composed();
@@ -1474,7 +1474,7 @@ fn landing_toward_unreachable_remote_shows_band_refuses_readings_and_keeps_draft
                 w,
                 vec![fixtures::remote("studio", "aa", RemoteStatus::Available)],
             );
-            fixtures::turned(w, remote);
+            fixtures::landing_moved(w, remote);
             fixtures::landing_in_repository(w);
         }
     });

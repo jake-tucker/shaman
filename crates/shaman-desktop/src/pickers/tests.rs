@@ -1327,7 +1327,7 @@ fn directory_browser_tab_completes_partial_path_and_subdirectory_reading_opens_b
 fn unreachable_remote_refuses_opening_pickers_on_the_composer_line() {
     let (mut rt, mut replies) = on_repository_landing();
     let studio = Origin::Remote("studio".to_owned());
-    rt.update(|w, _| fixtures::turned(w, studio.clone()));
+    rt.update(|w, _| fixtures::landing_moved(w, studio.clone()));
     rt.frame(0.0);
     // Mark Remote "studio" unreachable as its catalog stream failing does.
     let failure =
@@ -1499,7 +1499,7 @@ fn sidekick_landing_reads_sidekick_with_no_worktree_reading() {
 fn toward_a_remote_each_dialog_names_it_and_lists_that_remotes_server() {
     let (mut rt, mut replies) = on_repository_landing();
     let studio = Origin::Remote("studio".to_owned());
-    rt.update(|w, _| fixtures::turned(w, studio.clone()));
+    rt.update(|w, _| fixtures::landing_moved(w, studio.clone()));
     rt.frame(0.0);
 
     // Workspace Picker toward Remote: header names Remote, lists Remote's Server, and uses cross-OS workspace_paths.

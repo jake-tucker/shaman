@@ -1287,7 +1287,7 @@ fn a_remote_whose_pairing_ends_stops_being_merely_unreachable() {
         })
         .expect("take the ended pairing");
 
-    // Pairing afresh and turning toward it must find a Remote like any other,
+    // Pairing afresh and moving the Landing there must find a Remote like any other,
     // not one this Client is still holding a lost connection for.
     turn_toward_studio(&mut application);
     assert_ne!(

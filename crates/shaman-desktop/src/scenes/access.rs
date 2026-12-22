@@ -334,16 +334,16 @@ pub(super) fn pose_peer_network_read_review(window: &mut Window) {
         .pose_edit(&target, |draft| draft.toggle(PeerCapability::NetworkRead));
 }
 
-/// The Remote every scene below is turned toward or lists.
+/// The Remote every scene below has its Landing on or lists.
 fn studio() -> Origin {
     Origin::Remote("studio".to_owned())
 }
 
-/// Attached, paired with "studio", which grants this side `grant`, and turned toward it.
+/// Attached, paired with "studio", which grants this side `grant`, and has the Landing.
 fn toward_studio(window: &mut Window, grant: PeerGrant) {
     attached(window, Platform::current());
     fixtures::remotes(window, vec![fixtures::granting("studio", grant)]);
-    fixtures::turned(window, studio());
+    fixtures::landing_moved(window, studio());
 }
 
 fn operating_to(ceiling: PostureCeiling) -> PeerGrant {
@@ -449,7 +449,7 @@ pub(super) fn pose_paused(window: &mut Window) {
             (studio(), vec![fixtures::listed_at(&there, TITLES[0], now)]),
         ],
     );
-    fixtures::turned(window, studio());
+    fixtures::landing_moved(window, studio());
     let mut snapshot = fixtures::snapshot(&there, TITLES[0]);
     fixtures::settled_conversation(&mut snapshot, 2);
     fixtures::open(window, snapshot);

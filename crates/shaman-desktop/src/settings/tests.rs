@@ -3761,7 +3761,7 @@ fn text_list_directory_browser_targets_local_under_remote_landing_commits_refuse
     };
     rt.update(|w, _| {
         w.model.stand_landing_in(resolved_dir(local_root.clone()));
-        fixtures::turned(w, Origin::Remote("studio".to_owned()));
+        fixtures::landing_moved(w, Origin::Remote("studio".to_owned()));
         w.model.stand_landing_in(resolved_dir(remote_dir.clone()));
     });
     rt.frame(0.0);
@@ -5355,7 +5355,7 @@ fn agent_selection_setting_picker_targets_local_while_active_landing_is_remote()
         w.model
             .model_picker_mut()
             .adopt_catalog(Origin::Local, agent_selection_test_catalog());
-        fixtures::turned(w, remote.clone());
+        fixtures::landing_moved(w, remote.clone());
         w.model
             .model_picker_mut()
             .adopt_catalog(remote.clone(), remote_catalog);

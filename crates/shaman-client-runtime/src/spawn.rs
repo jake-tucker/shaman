@@ -165,7 +165,6 @@ pub(crate) enum SubmissionResult {
     /// A Session this Client asked to settle was settled.
     SessionSettled(SessionReference),
     OperationFailed {
-        session: SessionReference,
         /// The Session open when it was asked for, whose composer its failure
         /// is said beneath, if that is still the one open.
         asked_from: Option<SessionReference>,
@@ -1051,7 +1050,6 @@ impl SessionOperation {
                         .refusals
                         .not_allowed(&session.origin, Some(&session), &error)
                         .unwrap_or_else(|| compaction_refusal(&error)),
-                    session,
                     asked_from: None,
                 },
             },
@@ -1256,7 +1254,6 @@ fn operation_result(
         Ok(()) => SubmissionResult::OperationSucceeded,
         Err(error) => SubmissionResult::OperationFailed {
             error: arrivals.said_of(&session, &error),
-            session,
             asked_from: None,
         },
     }
@@ -1271,12 +1268,8 @@ pub(crate) fn spawn_session_operation(
 ) {
     tokio::spawn(async move {
         let result = match operation.run(commands, session, &arrivals).await {
-            SubmissionResult::OperationFailed { session, error, .. } => {
-                SubmissionResult::OperationFailed {
-                    session,
-                    asked_from,
-                    error,
-                }
+            SubmissionResult::OperationFailed { error, .. } => {
+                SubmissionResult::OperationFailed { asked_from, error }
             }
             result => result,
         };

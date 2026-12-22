@@ -99,7 +99,7 @@ fn open_session(
         let snapshot = snapshot.clone();
         move |window, _| {
             if origin != Origin::Local {
-                fixtures::turned(window, origin);
+                fixtures::landing_moved(window, origin);
             }
             window.open_session(reference.clone());
             let _ = window.model.apply(

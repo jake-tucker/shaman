@@ -3,7 +3,7 @@
 //!
 //! An act at this Server is the very operation a Client's request performs.
 //! An act at a Remote is carried there through the Pairing as a Client's act
-//! on that Remote is — the request a Client turned toward it would send, to
+//! on that Remote is — the request a Client would send it, to
 //! the Remote's own Session API — with the Sidekick named as its author, and
 //! the Remote decides it as it decides every act: it refuses a Sidekick's act
 //! on its own Sidekick Workspace, and stands what it takes as a Sidekick's on

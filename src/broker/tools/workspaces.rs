@@ -5,8 +5,8 @@
 //! within a Workspace Root, each on its own Server or a Remote. A Remote's
 //! Workspaces are listed as that Remote lists them to anyone who asks, named
 //! in its own paths' syntax, each row carrying the Remote's name, and a
-//! Description is set on one of them as a Client turned toward that Remote
-//! sets one, through the Remote's own Workspace endpoint.
+//! Description is set on one of them as a Client
+//! sets one there, through the Remote's own Workspace endpoint.
 //!
 //! Every other Agent — a Sidekick's Subagents among them — is offered
 //! `list_workspaces` too, so that it knows where the user's other work lives
@@ -38,8 +38,8 @@
 //! every Client in the same catalog change, and makes a Workspace no Session
 //! has worked in yet one the Server knows; text with nothing in it clears it,
 //! so it may be derived again. On a Remote, a directory it lists no Workspace
-//! at is resolved by the Remote's own Workspace resolution, as a Client
-//! turned toward it resolves one, which judges the path as the very text
+//! at is resolved by the Remote's own Workspace resolution, as it
+//! resolves one a Client chooses there, which judges the path as the very text
 //! given, in that Server's own syntax, and refuses one it finds nothing at in
 //! its own words.
 //!
@@ -805,7 +805,7 @@ impl BrokerTools {
 
     /// Answers `set_workspace_description` for a Workspace the Remote `name`
     /// knows: sets, or clears, its Description through that Remote's own
-    /// Workspace endpoint, as a Client turned toward the Remote does, and
+    /// Workspace endpoint, as a Client does there, and
     /// says what it carries now — kept on one line as every Server keeps
     /// one.
     async fn describe_remote_workspace(
@@ -827,7 +827,7 @@ impl BrokerTools {
                     (known, path)
                 }
                 // A directory the Remote lists no Workspace at is resolved
-                // there, as a Client turned toward it resolves one, and is
+                // there, as one a Client chooses there is, and is
                 // described by that very text, which the Remote resolves
                 // again as it describes it.
                 None => {

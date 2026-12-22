@@ -358,7 +358,7 @@ impl ClientModel {
             }
             Some(WorkSheet::Links(_)) => match self.shown_links() {
                 Some(links) => self.pull_request_work.follow_checks(&links),
-                // Its reader has turned from the Session it is of.
+                // Its reader has left the Session it is of.
                 None => self.pull_request_work.close(),
             },
             Some(WorkSheet::Actions(sheet)) => {

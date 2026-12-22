@@ -2661,10 +2661,10 @@ fn an_answer_to_an_opening_moved_past_lands_nowhere_beside_the_pushes() {
 }
 
 /// What a Remote pushes is kept as that Remote's: it draws nothing in a
-/// picker turned toward another Server, and the picker turned toward the
+/// picker choosing on another Server, and the picker choosing on the
 /// Remote opens on it at once.
 #[test]
-fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
+fn a_remotes_listing_is_kept_for_the_picker_choosing_there() {
     let studio_work = workspace(&["studio", "work"]);
     let mut application = application_looking_at_studio();
     application
@@ -2699,7 +2699,7 @@ fn a_remotes_listing_is_kept_for_the_picker_turned_toward_it() {
     assert!(
         rows.iter().any(|row| row.contains("work"))
             && !rows.iter().any(|row| row.contains("notes")),
-        "the picker turned toward the remote opens on the remote's listing alone: {rows:?}"
+        "the picker choosing on the remote opens on the remote's listing alone: {rows:?}"
     );
 }
 

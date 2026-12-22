@@ -1624,7 +1624,10 @@ mod tests {
                     origin: shaman_protocol::Origin::Local,
                     workspace,
                 });
-            crate::fixtures::turned(window, shaman_protocol::Origin::Remote("studio".to_owned()));
+            crate::fixtures::landing_moved(
+                window,
+                shaman_protocol::Origin::Remote("studio".to_owned()),
+            );
             window.leave_session();
         });
         one.frame(0.0);

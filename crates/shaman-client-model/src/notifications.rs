@@ -123,15 +123,8 @@ impl NotificationCall {
         self.target() != &self.session
     }
 
-    /// The Landing choosing this call looks from: the top-level Session's
-    /// Origin, whose tree holds the Session it opens, wherever that lives.
-    pub const fn origin(&self) -> &Origin {
-        &self.session.origin
-    }
-
-    /// What choosing this call asks of the model, once the Landing stands on
-    /// [`Self::origin`]: opening the Session it targets, a Subagent's inside
-    /// the top-level Session's tree.
+    /// What choosing this call asks of the model: opening the Session it
+    /// targets, a Subagent's inside the top-level Session's tree.
     pub fn open_act(&self, moment: Instant) -> ReaderAct {
         if self.is_subagent() {
             ReaderAct::OpenInTree {

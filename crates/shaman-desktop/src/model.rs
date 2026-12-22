@@ -34,7 +34,6 @@ use shaman_client_model::{
         SemanticCommandId, slash_command_invocation_on, slash_text_invocation_on,
         tui_command_unavailable_message, unknown_slash_command_on,
     },
-    destination::DestinationPurpose,
     draft::DraftKey,
     entrance::{
         Applied, ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
@@ -43,7 +42,7 @@ use shaman_client_model::{
     listing::SessionListSurface,
     notifications::{NotificationCall, NotificationChange},
     remotes::{RemoteRenames, RemotesChanged},
-    workspaces::WorkspaceResolutionSurface,
+    workspaces::LettingGo,
 };
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
@@ -369,14 +368,7 @@ impl Window {
                 request_id,
                 result,
             } => {
-                // Where the open Session might Move is its own Server's to say; everything else resolved is for the
-                // Landing.
-                let asked_of = match surface {
-                    WorkspaceResolutionSurface::MovePicker
-                    | WorkspaceResolutionSurface::MoveWorkspace => self.model.open_origin(),
-                    _ => self.model.landing_origin(),
-                };
-                let mut asks = if origin == *asked_of {
+                let mut asks = if origin == *self.model.resolution_origin(surface) {
                     self.take_resolution(surface, request_id, result)
                 } else {
                     Vec::new()
@@ -766,9 +758,7 @@ impl Window {
         {
             tx.animated();
         }
-        let sent_home = applied.landing_sent_home.take();
-        let view_ended = remote_failed_origin.is_some()
-            && view_ended(&applied, sent_home.is_some(), &self.model);
+        let ending = RemoteEnding::take(&mut applied, &self.model);
         let left_workspace = applied
             .taken
             .as_ref()
@@ -795,7 +785,7 @@ impl Window {
         }
         if let Some(origin) = remote_failed_origin {
             self.cleanup_desktop_remote_origin(&origin);
-            self.follow_ended_remote(tx, sent_home.is_some(), view_ended, &mut asks);
+            self.follow_ended_remote(tx, ending, &mut asks);
             asks.extend(self.owed_metrics_reads());
         }
         if let Some(origin) = catalog_was_unreachable
@@ -963,8 +953,7 @@ impl Window {
             Err(_) => unreachable!("the model takes every lifecycle event"),
         };
         let remotes_changed = applied.remotes.take();
-        let sent_home = applied.landing_sent_home.take().is_some();
-        let view_ended = remotes_changed.is_some() && view_ended(&applied, sent_home, &self.model);
+        let ending = RemoteEnding::take(&mut applied, &self.model);
         // This machine's Server answered as the build an apply moved to: the window quits for it where the apply's
         // helper opens it again, and stays on the new build, reconnected, where it does not.
         if let Some(handoff) = applied.update_handoff.take() {
@@ -973,13 +962,7 @@ impl Window {
         self.adopt_settings_effects(tx, had_settings, was, settings_landed);
         let mut asks = owed::owed(applied);
         if let Some(changed) = remotes_changed {
-            self.finish_remotes_changed(
-                tx,
-                changed,
-                (sent_home, view_ended),
-                &before_origins,
-                &mut asks,
-            );
+            self.finish_remotes_changed(tx, changed, ending, &before_origins, &mut asks);
         }
         asks.extend(owed::after_lifecycle(&self.whereabouts()));
         asks.extend(self.listing_asks());
@@ -1104,25 +1087,16 @@ impl Window {
         }
     }
 
-    /// Follows what the model did as a Remote ended: the Landing `sent_home`
-    /// to this machine where it stood there, and what was in view ended where
-    /// `view_ended`, the reader on the Landing now. A Session open on another
-    /// Server stays as it is.
-    fn follow_ended_remote(
-        &mut self,
-        tx: &mut Tx,
-        sent_home: bool,
-        view_ended: bool,
-        asks: &mut Vec<Ask>,
-    ) {
-        if view_ended {
+    /// Follows what the model did as a Remote ended, as `ending` says. A Session open on another Server stays as it is.
+    fn follow_ended_remote(&mut self, tx: &mut Tx, ending: RemoteEnding, asks: &mut Vec<Ask>) {
+        if ending.took_the_view {
             self.shut_what_stood_over_the_view(asks);
         }
-        if sent_home {
+        if ending.sent_the_landing_home {
             asks.extend(self.follow_moved_landing());
             asks.push(self.resolve_landing_on(Origin::Local));
         }
-        if view_ended {
+        if ending.took_the_view {
             self.stand_at_the_landing(tx);
         }
     }
@@ -1176,13 +1150,13 @@ impl Window {
 
     /// Carries a pushed `ManagedEvent::Remotes` update across desktop-only state and queues the catalog and listing
     /// reconciliation it owes: purges removed Remotes first, follows what of the Landing and the view ended with them
-    /// (`(sent_home, view_ended)`, as [`Self::follow_ended_remote`] takes them), re-keys renamed Remotes atomically, re-subscribes an open Session on a renamed
-    /// Remote, and joins newly gained Remotes into the Sidebar's listing.
+    /// (`ending`), re-keys renamed Remotes atomically, re-subscribes an open Session on a renamed Remote, and joins newly
+    /// gained Remotes into the Sidebar's listing.
     fn finish_remotes_changed(
         &mut self,
         tx: &mut Tx,
         changed: RemotesChanged,
-        (sent_home, view_ended): (bool, bool),
+        ending: RemoteEnding,
         before_origins: &HashSet<Origin>,
         asks: &mut Vec<Ask>,
     ) {
@@ -1192,8 +1166,8 @@ impl Window {
         for (name, _) in &changed.status_failed {
             self.cleanup_desktop_remote_origin(&Origin::Remote(name.clone()));
         }
-        self.follow_ended_remote(tx, sent_home, view_ended, asks);
-        if sent_home || view_ended {
+        self.follow_ended_remote(tx, ending, asks);
+        if ending.sent_the_landing_home || ending.took_the_view {
             asks.extend(self.owed_metrics_reads());
         }
         let renames = RemoteRenames::from_renamed(&changed.renamed);
@@ -1274,19 +1248,10 @@ impl Window {
     }
 
     /// Lets every desktop surface holding a reading of the Landing follow it to the Server it now stands on, answering
-    /// what the runtime no longer need resolve: pictures on their way into its draft go to the Server it left, and what
-    /// was opened to choose where it stands lists that one's. What is open over a Session is left alone.
+    /// what the runtime no longer need resolve: pictures on their way into its draft go to the Server it left. What is
+    /// open over a Session is left alone.
     fn follow_moved_landing(&mut self) -> Vec<Ask> {
         self.abandon_uploads_for_draft(&DraftKey::Landing);
-        let chooses_a_place = |purpose: Option<&DestinationPurpose>| {
-            purpose.is_some_and(|purpose| !purpose.is_move())
-        };
-        if chooses_a_place(self.model.worktree_picker().purpose()) {
-            self.model.worktree_picker_mut().close();
-        }
-        if chooses_a_place(self.model.directory_browser().purpose()) {
-            self.model.directory_browser_mut().close();
-        }
         if !self.model.workspace_picker().is_open() {
             self.pickers.workspace_menu = None;
         }
@@ -1416,11 +1381,11 @@ impl Window {
         self.sidebar.unreachable_menu = None;
         self.sidebar.resting_on = None;
         let mut asks = self.close_all_pickers();
-        let turned = self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin.clone())));
+        let moved = self.apply(ClientEvent::Reader(ReaderAct::MoveLanding(origin.clone())));
         asks.extend(self.follow_moved_landing());
         self.composer_completion.reset();
-        asks.push(owed::turning(self.catalog_origins()));
-        asks.extend(owed::owed(turned));
+        asks.push(owed::moving_landing(self.catalog_origins()));
+        asks.extend(owed::owed(moved));
         if self.resolves_places_on(&origin) {
             asks.push(self.resolve_landing_on(origin));
         } else {
@@ -1468,7 +1433,7 @@ impl Window {
         self.dialogs.context.close();
         let followed = self.catalog_origins();
         let mut asks = self.close_move_pickers();
-        asks.extend(self.cancel_route_resolutions());
+        asks.extend(self.let_go_of_resolutions(LettingGo::RouteLeft));
         asks.extend(owed::owed(
             self.apply(ClientEvent::Reader(opened.act(Instant::now()))),
         ));
@@ -1518,7 +1483,7 @@ impl Window {
         self.model.close_subagent_picker();
         self.dialogs.context.close();
         let mut asks = self.close_move_pickers();
-        asks.extend(self.cancel_to_begin_anew());
+        asks.extend(self.let_go_of_resolutions(self.model.beginning_anew()));
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
             ReaderAct::Command(SemanticSessionCommand::on_view(
                 SemanticCommandId::SessionNew,
@@ -1902,10 +1867,26 @@ impl OpenedFrom {
     }
 }
 
-/// Whether what `applied` says came of a Remote ending took what was in view with it, leaving the reader on the
-/// Landing: the open Session, with nothing to step back to, or the Landing itself, where that was `sent_home`.
-fn view_ended(applied: &Applied, sent_home: bool, model: &ClientModel) -> bool {
-    model.open().route().is_none() && (applied.ended.is_some() || sent_home)
+/// What a Remote ending came to for what stood on it.
+#[derive(Clone, Copy, Debug)]
+struct RemoteEnding {
+    /// The Landing stood there, and stands on this machine now.
+    sent_the_landing_home: bool,
+    /// What was in view went with it, leaving the reader on the Landing: the open Session, with nothing to step back
+    /// to, or the Landing itself.
+    took_the_view: bool,
+}
+
+impl RemoteEnding {
+    /// Reads off `applied` what came of a Remote ending, where one did.
+    fn take(applied: &mut Applied, model: &ClientModel) -> RemoteEnding {
+        let sent_the_landing_home = applied.landing_sent_home.take().is_some();
+        RemoteEnding {
+            sent_the_landing_home,
+            took_the_view: model.open().route().is_none()
+                && (applied.ended.is_some() || sent_the_landing_home),
+        }
+    }
 }
 
 /// The span of `was` an edit that left `is` changed, and what it wrote there: the longest run the two begin with alike

@@ -379,7 +379,9 @@ impl PointableSpan {
     }
 }
 
-pub use shaman_client_model::workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface};
+pub use shaman_client_model::workspaces::{
+    LettingGo, WorkspaceListRequest, WorkspaceResolutionSurface,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelListRequest {
@@ -1084,7 +1086,7 @@ impl TuiState {
     /// work, which it would only refuse: the Landing stands where the Client
     /// last worked there, or nowhere until a Workspace is chosen.
     pub(super) fn move_landing(&mut self, origin: Origin) {
-        self.move_landing_to_stand(origin);
+        self.move_landing_to_chosen_place(origin);
         self.ask_where_the_landing_stands();
     }
 
@@ -1105,7 +1107,7 @@ impl TuiState {
 
     /// Moves the Landing to `origin` to stand in a Workspace of its Server
     /// already chosen, which is what is resolved there.
-    pub(super) fn move_landing_to_stand(&mut self, origin: Origin) {
+    pub(super) fn move_landing_to_chosen_place(&mut self, origin: Origin) {
         if *self.model.landing_origin() == origin {
             return;
         }
@@ -1116,16 +1118,12 @@ impl TuiState {
         self.forget_route_resolutions();
         self.opening_led = None;
         self.let_go_of_any_claim();
-        let turned = self.apply_reader(ReaderAct::MoveLanding(origin));
+        let moved = self.apply_reader(ReaderAct::MoveLanding(origin));
         self.leave_route_surfaces();
-        self.report_attachments_left_behind(turned.left_behind);
+        self.report_attachments_left_behind(moved.left_behind);
         self.model_options = ModelOptions::default();
         self.pending_model_options = false;
         self.session_picker.close();
-        self.workspace_picker.close_menu();
-        self.model.worktree_picker_mut().close();
-        self.model.directory_browser_mut().close();
-        self.directory_browser.clear_pressed();
         // A Session the Sidebar was opening is left with the route.
         self.sidebar.abandon_attach();
         self.finish_moving_the_landing();
@@ -1148,50 +1146,18 @@ impl TuiState {
         self.clipboard_pastes.abandon_uploads_into(&landing);
         self.attachment_checks.forget(&landing);
         self.chosen_workspace = None;
-        self.pending_workspace_resolutions.retain(|surface, _| {
-            matches!(
-                surface,
-                WorkspaceResolutionSurface::MovePicker | WorkspaceResolutionSurface::MoveWorkspace
-            )
-        });
-        if self
-            .model
-            .worktree_picker()
-            .purpose()
-            .is_some_and(|purpose| !purpose.is_move())
-        {
-            self.model.worktree_picker_mut().close();
+        self.let_go_of_resolutions(LettingGo::LandingMoved);
+        if !self.model.workspace_picker().is_open() {
+            self.workspace_picker.close_menu();
         }
-        if self
-            .model
-            .directory_browser()
-            .purpose()
-            .is_some_and(|purpose| !purpose.is_move())
-        {
-            self.model.directory_browser_mut().close();
+        if !self.model.directory_browser().is_open() {
             self.directory_browser.clear_pressed();
         }
-        self.landing_workspace_moved();
-        let origin = self.model.landing_origin().clone();
-        self.model
-            .workspace_picker_mut()
-            .adopt_origin(origin.clone());
-        if let Some(paths) = self
-            .model
-            .checkouts_and_paths()
-            .workspace_paths()
-            .get(&origin)
-            .cloned()
-        {
-            self.model
-                .workspace_picker_mut()
-                .adopt_workspace_paths(paths);
-        }
-        self.sync_composer_completion();
+        self.landing_moved();
         // Onboarding is the Client's own Server's, so what was offered is
         // withdrawn as the Landing moves to a Remote and offered again as it
         // comes back.
-        if origin == Origin::Local {
+        if *self.model.landing_origin() == Origin::Local {
             self.offer_onboarding();
         } else {
             self.withdraw_onboarding();
@@ -1216,33 +1182,16 @@ impl TuiState {
             self.landing_unresolved = false;
         }
         self.workspace_resolution_sequence = self.workspace_resolution_sequence.wrapping_add(1);
-        // Reading where the open Session might Move is no asking to work
-        // anywhere, so it displaces nothing.
-        if matches!(
-            surface,
-            WorkspaceResolutionSurface::MovePicker | WorkspaceResolutionSurface::MoveWorkspace
-        ) {
-            let id = self.workspace_resolution_sequence;
-            self.pending_workspace_resolutions.insert(surface, id);
-            return id;
-        }
-        if !matches!(
-            surface,
-            WorkspaceResolutionSurface::Landing | WorkspaceResolutionSurface::WorktreeList
-        ) {
-            self.pending_workspace_resolutions
-                .remove(&WorkspaceResolutionSurface::Landing);
-        }
-        // Anywhere else the reader asks to work is asked for later than the
-        // Workspace the Landing is waiting on was chosen, so its answer is
-        // the one adopted, whichever of the two the Server gives first.
-        if surface != WorkspaceResolutionSurface::WorkspacePicker {
-            self.pending_workspace_resolutions
-                .remove(&WorkspaceResolutionSurface::WorkspacePicker);
-        }
+        self.let_go_of_resolutions(LettingGo::AskedAfter(surface));
         let id = self.workspace_resolution_sequence;
         self.pending_workspace_resolutions.insert(surface, id);
         id
+    }
+
+    /// Lets go of every resolution still on its way that `by` ends.
+    fn let_go_of_resolutions(&mut self, by: LettingGo) {
+        self.pending_workspace_resolutions
+            .retain(|surface, _| !surface.let_go_by(by));
     }
 
     fn accept_workspace_resolution(
@@ -1268,8 +1217,7 @@ impl TuiState {
     /// choice of where to begin and carries nobody anywhere, so it is awaited
     /// still.
     fn forget_route_resolutions(&mut self) {
-        self.pending_workspace_resolutions
-            .remove(&WorkspaceResolutionSurface::Sidekick);
+        self.let_go_of_resolutions(LettingGo::RouteLeft);
         self.close_move_pickers();
     }
 
@@ -7113,17 +7061,14 @@ impl Application {
                 request_id,
                 result,
             } => {
-                // Where the open Session might Move is its own Server's to
-                // say; everything else resolved is for the Landing.
-                let asked_of = match surface {
-                    WorkspaceResolutionSurface::MovePicker
-                    | WorkspaceResolutionSurface::MoveWorkspace => self.state.model.open_origin(),
-                    _ => self.state.model.landing_origin(),
-                };
-                if origin != *asked_of
+                if origin != *self.state.model.resolution_origin(surface)
                     || !self.state.accept_workspace_resolution(surface, request_id)
                 {
                     return Ok(ApplicationTransition::Continue);
+                }
+                if result.is_ok() && surface.chooses_where_to_begin() {
+                    self.state
+                        .cancel_workspace_resolution(WorkspaceResolutionSurface::Landing);
                 }
                 match result {
                     Ok(workspace) => {
@@ -7195,7 +7140,7 @@ impl Application {
                             WorkspaceResolutionSurface::Landing => {
                                 self.state.landing_unresolved = true;
                                 if self.state.model.landing_stands_nowhere() {
-                                    self.state.model.landing_mut().turn_to(
+                                    self.state.model.landing_mut().stand_on(
                                         &origin,
                                         (Workspace::directory(PathBuf::from(".")), None),
                                     );
@@ -9342,16 +9287,16 @@ impl Application {
         origin: Origin,
         land: impl FnOnce(&mut Self) -> ApplicationTransition,
     ) -> ApplicationTransition {
-        let turned = origin != *self.state.model.landing_origin();
-        if turned {
-            self.state.move_landing_to_stand(origin);
+        let moves = origin != *self.state.model.landing_origin();
+        if moves {
+            self.state.move_landing_to_chosen_place(origin);
         }
         match land(self) {
             ApplicationTransition::DetachSessionAndResolveWorkspace {
                 origin,
                 request_id,
                 request,
-            } if turned => ApplicationTransition::MoveLandingAndResolveWorkspace {
+            } if moves => ApplicationTransition::MoveLandingAndResolveWorkspace {
                 catalog_origins: self.state.catalog_origins(),
                 origin,
                 request_id,
@@ -10414,14 +10359,9 @@ impl Application {
             // any claim standing, whose TUI half goes first, while the Landing
             // is still the one in view.
             SemanticCommandId::SessionNew => {
-                self.state.forget_route_resolutions();
-                // Asked for on the Landing itself, it says the reader is not
-                // going to a Workspace still being read there; from a Session
-                // it comes back to what was chosen.
-                if self.state.model.open().route().is_none() {
-                    self.state
-                        .cancel_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
-                }
+                self.state
+                    .let_go_of_resolutions(self.state.model.beginning_anew());
+                self.state.close_move_pickers();
                 self.state.opening_led = None;
                 self.state.let_go_of_any_claim();
             }
@@ -11179,7 +11119,7 @@ impl Application {
     /// its Model Catalog alone, while the Aside names a Session there.
     /// A model search also follows catalogs and reachability. The
     /// Workspace listing of every Origin followed is kept, so the Workspace
-    /// Picker turned toward it opens on it at once.
+    /// Picker choosing there opens on it at once.
     pub(super) fn accepts_catalog_event(&self, origin: &Origin, event: &ManagedEvent) -> bool {
         let listed_by_sidebar = self.state.model.sidebar().includes_origin(origin);
         let listed_by_picker = self.state.session_picker.includes_origin(origin);

@@ -953,7 +953,7 @@ fn a_preparation_cut_off_before_its_server_is_heard_to_go_is_asked_again() {
     assert_eq!(asked, request);
 }
 
-/// A model turned toward `studio`, which answers, its own Server having
+/// A model whose Landing stands on `studio`, which answers, its own Server having
 /// answered once as `instance`.
 fn turned_to_studio(instance: SessionId) -> ClientModel {
     let mut model = model();

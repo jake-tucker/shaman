@@ -7132,7 +7132,7 @@ async fn recent_workspace(state: &AppState) -> Option<crate::protocol::ResolvedW
 /// root's parent, and its child directories. `~` is read from this Server's
 /// home and a relative path from the base the Client gives, as Workspace
 /// resolution reads one; a Peer reaches it as it reaches the rest of the
-/// Session API, so a Client turned toward a Remote browses the Remote's own.
+/// Session API, so a Client browsing on a Remote browses the Remote's own.
 async fn list_directory(
     State(state): State<AppState>,
     query: std::result::Result<Query<ListDirectoryRequest>, QueryRejection>,
@@ -7180,8 +7180,8 @@ async fn list_directory(
 /// Answers with this Server's Sidekick Workspace, made first if it is not
 /// there yet, resolved as a Workspace a Session can begin in — which is how
 /// `/sidekick` opens the Landing there. A Peer reaches it as it reaches the
-/// rest of the Session API, so a Client turned toward a Remote opens that
-/// Remote's own.
+/// rest of the Session API, so a Client whose Landing stands on a Remote
+/// opens that Remote's own.
 async fn resolve_sidekick_workspace(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();

@@ -12,8 +12,8 @@
 //! itself onboarded.
 //!
 //! The Client offers the flow while its own Server has not been onboarded,
-//! and withdraws what it offered once the Server has been or the Client
-//! turns to a Remote; a flow the reader asked for is theirs to leave.
+//! and withdraws what it offered once the Server has been or the Landing
+//! moves to a Remote; a flow the reader asked for is theirs to leave.
 //!
 //! Which step is on show is the overlay's own business. Each step keeps its
 //! state in a place of its own beside the others, so going Back and then Next

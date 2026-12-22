@@ -1,4 +1,4 @@
-//! The transport to the machine's own Server on loopback, turned toward the
+//! The transport to the machine's own Server on loopback, reaching the
 //! Server one Origin names: the local Server itself, or a Remote reached
 //! through the local Server's proxy beneath `/v1/remotes/{name}`.
 

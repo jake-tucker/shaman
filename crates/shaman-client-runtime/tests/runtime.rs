@@ -381,7 +381,7 @@ async fn a_session_created_after_the_landing_turned_away_lands_nowhere() {
     assert!(!snapshot, "nothing opens");
     assert!(
         !taken.contains(&"created"),
-        "the Session made by the Server turned from was not taken: {taken:?}"
+        "the Session made by the Server the Landing left was not taken: {taken:?}"
     );
     client.stop().await;
 }

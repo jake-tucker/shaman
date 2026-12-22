@@ -196,13 +196,13 @@ fn each_origin_keeps_where_its_landing_last_stood() {
     model.adopt_landing(in_a_repository(root(), root(), "main"));
     act(&mut model, ReaderAct::MoveLanding(studio()));
     let far = PathBuf::from("/studio/work");
-    model.landing_mut().turn_to(
+    model.landing_mut().stand_on(
         &studio(),
         (Workspace::directory(far.clone()), Some(far.clone())),
     );
     assert_eq!(model.landing().execution_directory(), Some(far.as_path()));
     act(&mut model, ReaderAct::MoveLanding(Origin::Local));
-    model.landing_mut().turn_to(
+    model.landing_mut().stand_on(
         &Origin::Local,
         (Workspace::directory(PathBuf::from(".")), None),
     );

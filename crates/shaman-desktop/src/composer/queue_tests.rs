@@ -902,7 +902,7 @@ fn pre_b3_remote_shows_queued_card_on_idle_session_and_its_cross_cancels_it() {
     let remote_ref = SessionReference::new(remote.clone(), snapshot.session.id);
 
     rt.update(|window, _| {
-        fixtures::turned(window, remote);
+        fixtures::landing_moved(window, remote);
         fixtures::open(window, snapshot);
     });
     settle(&mut rt);
@@ -1038,7 +1038,7 @@ fn a_queued_prompt_is_let_alone_where_its_session_may_only_be_read() {
     grants(&mut rt, PeerGrantPreset::Operate.grant());
     rt.update(move |window, tx| {
         window.platform = platform;
-        fixtures::turned(window, studio);
+        fixtures::landing_moved(window, studio);
         fixtures::open(window, snapshot);
         assert!(window.run_command(SemanticCommandId::QueuedPromptsOpen, tx));
     });

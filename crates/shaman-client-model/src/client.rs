@@ -52,6 +52,7 @@ use crate::{
     transcript::TranscriptPlanner,
     view::{LiveOutputs, SessionView},
     workspace_picker::WorkspacePicker,
+    workspaces::{LettingGo, WorkspaceResolutionSurface},
     worktree_picker::{CheckoutRemovalId, WorktreePicker},
 };
 
@@ -1714,10 +1715,10 @@ impl ClientModel {
         &mut self.open
     }
 
-    /// Turns the Client toward another Server. What it had open on the one it
-    /// turns from is let go of by whoever turns it, which knows what else
-    /// leaving that Session gives up.
-    pub(crate) fn turn_to(&mut self, origin: Origin) {
+    /// Has what reads of the Landing's Server follow the Landing to `origin`,
+    /// where it stands from now on: the Workspace Picker lists that one's, and
+    /// the Model Picker reads whichever Server is in view then.
+    pub(crate) fn follow_landing_to(&mut self, origin: Origin) {
         self.landing_origin = origin.clone();
         self.workspace_picker.adopt_origin(origin.clone());
         if let Some(paths) = self.checkouts_and_paths.paths_for(&origin) {
@@ -1759,6 +1760,26 @@ impl ClientModel {
         match self.worktree_picker.purpose() {
             Some(DestinationPurpose::Move { session }) => &session.origin,
             _ => &self.landing_origin,
+        }
+    }
+
+    /// The Server `surface`'s resolution is asked of: the open Session's for
+    /// where it might Move, and the Landing's for everything else.
+    pub fn resolution_origin(&self, surface: WorkspaceResolutionSurface) -> &Origin {
+        if surface.moves_a_session() {
+            self.open_origin()
+        } else {
+            &self.landing_origin
+        }
+    }
+
+    /// What beginning anew does to the resolutions still on their way, `/new`
+    /// asked for where the reader is now.
+    pub fn beginning_anew(&self) -> LettingGo {
+        if self.open.route().is_some() {
+            LettingGo::RouteLeft
+        } else {
+            LettingGo::BegunAnew
         }
     }
 

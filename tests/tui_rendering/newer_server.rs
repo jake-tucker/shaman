@@ -43,7 +43,7 @@ fn studio_session(workspace: &std::path::Path, answer: &str) -> (Application, Se
     (studio_showing(snapshot.clone()), snapshot)
 }
 
-/// An Application turned toward `studio`, showing `snapshot` of its Session.
+/// An Application whose Landing stands on `studio`, showing `snapshot` of its Session.
 fn studio_showing(snapshot: SessionSnapshot) -> Application {
     let mut application = application_looking_at_studio();
     application
@@ -239,7 +239,7 @@ fn each_newer_remote_is_said_of_in_its_own_right() {
     let workspace = workspace_dir();
     let (mut application, snapshot) = studio_session(workspace.path(), "Answered.");
 
-    // The Remote the reader is not turned toward speaks through its catalog
+    // The Remote nothing in view stands on speaks through its catalog
     // and its trees.
     application
         .handle_event(ApplicationEvent::OriginCatalog {

@@ -88,7 +88,7 @@ pub fn opening_subagent<C: Client>(session: SessionReference) -> Ask<C> {
 }
 
 /// What moving the Landing owes, the catalogs of `catalog_origins` kept.
-pub fn turning<C: Client>(catalog_origins: HashSet<Origin>) -> Ask<C> {
+pub fn moving_landing<C: Client>(catalog_origins: HashSet<Origin>) -> Ask<C> {
     Ask::Runtime(RuntimeRequest::MoveLanding { catalog_origins })
 }
 

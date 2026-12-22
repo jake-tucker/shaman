@@ -47,3 +47,54 @@ pub enum WorkspaceResolutionSurface {
     /// answer concludes by.
     MoveWorkspace,
 }
+
+/// What may let go of a resolution still on its way, whose late answer then
+/// moves nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LettingGo {
+    /// A later resolution asked for, for this surface.
+    AskedAfter(WorkspaceResolutionSurface),
+    /// The Landing moved to another Server.
+    LandingMoved,
+    /// The view was left for another Session, or a Session for the Landing.
+    RouteLeft,
+    /// `/new`, asked for on the Landing itself.
+    BegunAnew,
+}
+
+impl WorkspaceResolutionSurface {
+    /// Whether it says where the open Session might Move, and so nothing of
+    /// where the Landing stands.
+    pub const fn moves_a_session(self) -> bool {
+        matches!(self, Self::MovePicker | Self::MoveWorkspace)
+    }
+
+    /// Whether it answers the reader's own choice of where to begin, which once
+    /// answered stands in place of where the Landing opened.
+    pub const fn chooses_where_to_begin(self) -> bool {
+        matches!(
+            self,
+            Self::WorkspacePicker | Self::WorktreeSelection | Self::Sidekick
+        )
+    }
+
+    /// Whether `by` lets go of this surface's resolution where it is still on
+    /// its way.
+    ///
+    /// A choice of where to begin gives way to whatever is asked of the
+    /// Landing after it, and to beginning anew there. Opening a Session leaves
+    /// it, being the Landing's, but for `/sidekick`, which would carry the
+    /// reader out of that Session as it is answered. Where the Landing opened,
+    /// which nobody chose, gives way only as a choice is answered: one refused
+    /// leaves the Landing standing there.
+    pub const fn let_go_by(self, by: LettingGo) -> bool {
+        match by {
+            LettingGo::AskedAfter(later) => {
+                !later.moves_a_session() && self.chooses_where_to_begin()
+            }
+            LettingGo::LandingMoved => !self.moves_a_session(),
+            LettingGo::RouteLeft => self.moves_a_session() || matches!(self, Self::Sidekick),
+            LettingGo::BegunAnew => self.moves_a_session() || self.chooses_where_to_begin(),
+        }
+    }
+}

@@ -86,7 +86,7 @@ impl Paired {
 }
 
 /// How this Server reaches its Remotes for a read: through the Pairing, as a
-/// Client's request turned toward one is carried, giving each Remote
+/// Client's request to one is carried, giving each Remote
 /// `timeout` to answer and reading no more than `budget` bytes of it.
 #[derive(Clone)]
 pub(crate) struct RemoteReach {

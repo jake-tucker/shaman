@@ -2534,7 +2534,7 @@ fn coalesced_remove_and_rename_onto_the_removed_name_keeps_the_surviving_remote_
                 }),
             })
             .unwrap();
-        // Select laptop (row 2: 0=local, 1=studio, 2=laptop) and turn toward it.
+        // Select laptop (row 2: 0=local, 1=studio, 2=laptop) and move the landing there.
         press(&mut application, KeyCode::Down);
         press(&mut application, KeyCode::Down);
         press(&mut application, KeyCode::Enter);

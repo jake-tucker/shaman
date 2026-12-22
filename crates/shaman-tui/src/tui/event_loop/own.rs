@@ -583,7 +583,6 @@ pub(super) enum OwnSubmissionResult {
     /// stream, so it is answered with nothing.
     OperationSucceeded,
     OperationFailed {
-        session: SessionReference,
         /// The Session open when it was asked for, whose composer its failure
         /// is said beneath, if that is still the one open.
         asked_from: Option<SessionReference>,
@@ -919,7 +918,6 @@ fn spawn_approval_posture_update(
             Ok(_) => OwnSubmissionResult::OperationSucceeded,
             Err(error) => OwnSubmissionResult::OperationFailed {
                 error: refusals.said(&session.origin, &error),
-                session,
                 asked_from,
             },
         };
@@ -968,7 +966,6 @@ impl OwnSessionOperation {
                     Ok(_) => OwnSubmissionResult::OperationSucceeded,
                     Err(error) => OwnSubmissionResult::OperationFailed {
                         error: refusals.said(&session.origin, &error),
-                        session,
                         asked_from: None,
                     },
                 }
@@ -1156,12 +1153,8 @@ fn spawn_own_session_operation(
 ) {
     tokio::spawn(async move {
         let result = match operation.run(commands, session, &refusals).await {
-            OwnSubmissionResult::OperationFailed { session, error, .. } => {
-                OwnSubmissionResult::OperationFailed {
-                    session,
-                    asked_from,
-                    error,
-                }
+            OwnSubmissionResult::OperationFailed { error, .. } => {
+                OwnSubmissionResult::OperationFailed { asked_from, error }
             }
             result => result,
         };

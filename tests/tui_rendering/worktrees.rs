@@ -525,12 +525,12 @@ fn landing_remote_and_path_icons_are_measured_by_existing_truncation() {
     );
 }
 
-/// Moving the Landing is turning toward another Server's world. The Landing
+/// The Landing
 /// answers for the Server it stands on alone, so a Checkout State the Server
 /// it left resolved is left behind with it: until the Remote resolves a context
 /// of its own the footer has nothing to say beyond the path.
 #[test]
-fn turning_to_a_remote_leaves_the_local_checkout_state_behind() {
+fn moving_the_landing_to_a_remote_leaves_the_local_checkout_state_behind() {
     let layout = Layout::new();
     let mut local = layout.context.clone();
     local.checkouts[1].revision = Some(CheckoutRevision::Branch {

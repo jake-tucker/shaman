@@ -987,9 +987,9 @@ impl<C: Client> Runtime<C> {
         Some(Event::Runtime(event))
     }
 
-    /// What a Session's Server answered, dropped where the Client has
-    /// turned from the Server that answered or left the Session it answers
-    /// for.
+    /// What a Session's Server answered, dropped where the Landing
+    /// has moved from the Server that answered or the reader has left the
+    /// Session it answers for.
     fn submission(&mut self, result: SubmissionResult) -> Option<RuntimeEvent> {
         Some(match result {
             SubmissionResult::CheckoutPrepared {
@@ -1077,11 +1077,7 @@ impl<C: Client> Runtime<C> {
             },
             // Said beneath the composer it was asked from alone, whichever
             // Server the Session it was asked of lives on.
-            SubmissionResult::OperationFailed {
-                session: _,
-                asked_from,
-                error,
-            } => {
+            SubmissionResult::OperationFailed { asked_from, error } => {
                 let asked_from = asked_from
                     .as_ref()
                     .map(|reference| self.known_remotes.resolve_reference(reference));

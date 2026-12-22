@@ -371,7 +371,7 @@ fn a_deleted_session_is_remembered_on_its_origin_alone() {
 fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
     let mut model = model();
     let studio = Origin::Remote("studio".to_owned());
-    model.turn_to(studio.clone());
+    model.follow_landing_to(studio.clone());
 
     model.take_origin_reachability(&studio, &ManagedEvent::Recovering(recovering(3)));
     assert!(model.unreachable_remote().is_none());
@@ -385,7 +385,7 @@ fn the_remote_turned_toward_is_unreachable_once_its_loss_is_presented() {
     );
 
     // The local Server's loss is the whole frame's, never the banner's.
-    model.turn_to(Origin::Local);
+    model.follow_landing_to(Origin::Local);
     model.take_lifecycle(&Origin::Local, &ManagedEvent::Recovering(recovering(1)));
     model.present_recovery(&Origin::Local);
     assert!(model.unreachable_remote().is_none());
