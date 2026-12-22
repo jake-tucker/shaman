@@ -135,11 +135,13 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(true) },
             },
         ]),
@@ -157,6 +159,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "alpha_mode",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Detailed),
                 },
@@ -164,6 +167,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "beta_mode",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Balanced),
                 },
@@ -171,6 +175,7 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "gamma_mode",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Compact),
                 },
@@ -190,11 +195,13 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(true) },
             },
         ]),
@@ -212,11 +219,13 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingEnabled { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingEnabled { value: Some(true) },
             },
         ]),
@@ -536,7 +545,7 @@ fn real_schema_lists_all_nine_groups_and_all_desktop_fixed_client_and_server_set
         );
     }
 
-    // Config Document spelling -> words (e.g. `current_workspace` -> "Current workspace"), and plain words where the schema has them.
+    // Config Document spelling -> words (e.g. `current_workspace` -> "Current workspace").
     press(&mut rt, &nav_key(SettingGroup::General));
     let control_text = text_of(&rt, &row_control_key("sidebar.initialScope"));
     assert!(
@@ -5425,6 +5434,7 @@ static SYNTHETIC_AGENT_SELECTION_SCHEMA: &[SettingDescriptor] = &[SettingDescrip
             SettingChoice {
                 value: "auto",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::DerivationErrand {
                     value: Some(shaman_protocol::DerivationErrand::FollowSession),
                 },
@@ -5432,6 +5442,7 @@ static SYNTHETIC_AGENT_SELECTION_SCHEMA: &[SettingDescriptor] = &[SettingDescrip
             SettingChoice {
                 value: "disabled",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::DerivationErrand {
                     value: Some(shaman_protocol::DerivationErrand::Off),
                 },

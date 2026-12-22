@@ -1290,7 +1290,7 @@ async fn an_aside_width_below_the_floor_is_ignored_individually_with_a_diagnosti
 }
 
 #[tokio::test]
-async fn a_this_machine_sidebar_at_launch_pins_from_a_document_and_resets_to_everywhere() {
+async fn a_this_machine_sidebar_at_launch_pins_from_a_document_and_resets_to_all_workspaces() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     std::fs::write(
@@ -1349,7 +1349,7 @@ async fn a_this_machine_sidebar_at_launch_pins_from_a_document_and_resets_to_eve
         .expect("reset the setting");
     assert_eq!(
         answered.settings.sidebar.initial_scope,
-        SidebarScope::Everywhere,
+        SidebarScope::AllWorkspaces,
         "unpinning it lets the whole body of work resume"
     );
     assert_eq!(answered.pinned_keys(), [] as [String; 0]);
@@ -1462,7 +1462,7 @@ async fn an_invalid_sidebar_scope_names_all_three_accepted_values() {
         .1;
     assert_eq!(
         snapshot.settings.sidebar.initial_scope,
-        SidebarScope::Everywhere,
+        SidebarScope::AllWorkspaces,
         "the rejected value leaves the built-in default in force"
     );
     let [diagnostic] = snapshot.diagnostics.as_slice() else {
@@ -1471,7 +1471,7 @@ async fn an_invalid_sidebar_scope_names_all_three_accepted_values() {
     assert_eq!(diagnostic.key.as_deref(), Some("sidebar.initialScope"));
     assert_eq!(
         diagnostic.message,
-        "ignored because its value is not one of \"everywhere\", \"this_machine\", or \"current_workspace\""
+        "ignored because its value is not one of \"all_workspaces\", \"this_machine\", or \"current_workspace\""
     );
 
     server.shutdown().await.expect("shut down server");

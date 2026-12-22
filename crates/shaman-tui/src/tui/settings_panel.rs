@@ -2196,15 +2196,17 @@ impl SettingsPanel {
     pub(super) fn cycle(
         &mut self,
         settings: &EffectiveSettings,
-        remote_paired: bool,
+        offers_machines: bool,
         inventory: &InventoryHold,
     ) -> Option<SettingMutation> {
         self.forget_said();
         match self.selected(inventory)? {
             Selected::Row(PanelEntry::Setting(descriptor))
-            | Selected::Own(_, OwnItem::Setting(descriptor)) => {
-                Some(descriptor.next_choice(settings, remote_paired)?.mutation())
-            }
+            | Selected::Own(_, OwnItem::Setting(descriptor)) => Some(
+                descriptor
+                    .next_choice(settings, offers_machines)?
+                    .mutation(),
+            ),
             Selected::Row(PanelEntry::Provider(provider)) => provider.toggle(settings),
             Selected::Own(provider, OwnItem::Enable) => enablement_change(&provider.entry, true),
             Selected::Own(provider, OwnItem::AcpPermissions) => Some(acp_permissions_change(

@@ -1117,6 +1117,10 @@ pub struct SettingChoice {
     /// spelling alone. A Config Document, a Sidekick's Tools and a diagnostic
     /// always spell the value, and the TUI shows the spelling too.
     pub plain: Option<PlainWords>,
+    /// Whether the value says nothing until there is another machine to choose,
+    /// as one telling this machine's work from every other's does, so a
+    /// settings panel offers it only then.
+    pub needs_remote: bool,
     /// Builds the mutation that pins this value, even when it is the built-in default.
     pub build_mutation: fn() -> SettingMutation,
 }
@@ -1153,17 +1157,6 @@ impl SettingChoice {
     pub fn mutation(&self) -> SettingMutation {
         (self.build_mutation)()
     }
-
-    /// Whether this choice tells one machine's work from another's, which says
-    /// nothing until a Remote is paired.
-    fn takes_a_remote(&self) -> bool {
-        matches!(
-            self.mutation(),
-            SettingMutation::SidebarInitialScope {
-                value: Some(SidebarScope::ThisMachine),
-            }
-        )
-    }
 }
 
 impl SettingDescriptor {
@@ -1193,18 +1186,19 @@ impl SettingDescriptor {
         }
     }
 
-    /// Whether a settings panel offers `choice`, given whether a Remote is
-    /// paired. A choice that says nothing without one is left out, save while
-    /// it is the value in force: a Config Document may pin it regardless, and
-    /// a row shows what it holds.
+    /// Whether a settings panel offers `choice`, given whether there is
+    /// another machine than this one to choose. A choice that
+    /// [needs one](SettingChoice::needs_remote) is left out without, save
+    /// while it is the value in force: a Config Document may pin it
+    /// regardless, and a row shows what it holds.
     pub fn offers(
         &self,
         choice: &SettingChoice,
         settings: &EffectiveSettings,
-        remote_paired: bool,
+        offers_machines: bool,
     ) -> bool {
-        remote_paired
-            || !choice.takes_a_remote()
+        offers_machines
+            || !choice.needs_remote
             || self
                 .effective(settings)
                 .is_some_and(|held| held.value == choice.value)
@@ -1217,7 +1211,7 @@ impl SettingDescriptor {
     pub fn next_choice(
         &self,
         settings: &EffectiveSettings,
-        remote_paired: bool,
+        offers_machines: bool,
     ) -> Option<&'static SettingChoice> {
         let named = self.values.named();
         let first = self
@@ -1225,7 +1219,7 @@ impl SettingDescriptor {
             .map_or(0, |current| current + 1);
         (0..named.len())
             .map(|step| &named[(first + step) % named.len()])
-            .find(|choice| self.offers(choice, settings, remote_paired))
+            .find(|choice| self.offers(choice, settings, offers_machines))
     }
 
     /// What the values the schema does not name are, phrased to stand last in
@@ -1563,6 +1557,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[SettingChoice {
                 value: "system",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceTheme {
                     value: Some("system".to_owned()),
                 },
@@ -1587,6 +1582,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "system",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceMode {
                     value: Some(AppearanceMode::System),
                 },
@@ -1594,6 +1590,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "dark",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceMode {
                     value: Some(AppearanceMode::Dark),
                 },
@@ -1601,6 +1598,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "light",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceMode {
                     value: Some(AppearanceMode::Light),
                 },
@@ -1619,6 +1617,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "Minimal",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceLandingPage {
                     value: Some(LandingPage::Minimal),
                 },
@@ -1626,6 +1625,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "Fancy",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceLandingPage {
                     value: Some(LandingPage::Fancy),
                 },
@@ -1644,11 +1644,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AppearanceShowIcons { value: Some(true) },
             },
         ]),
@@ -1665,6 +1667,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "folded",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
                     value: Some(FoldPosture::Folded),
                 },
@@ -1672,6 +1675,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "expanded",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
                     value: Some(FoldPosture::Expanded),
                 },
@@ -1690,6 +1694,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "collapsed",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptGroups {
                     value: Some(GroupPosture::Collapsed),
                 },
@@ -1697,6 +1702,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "expanded",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptGroups {
                     value: Some(GroupPosture::Expanded),
                 },
@@ -1704,6 +1710,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "off",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptGroups {
                     value: Some(GroupPosture::Off),
                 },
@@ -1722,6 +1729,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "hidden",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptReasoningVisibility {
                     value: Some(ReasoningVisibility::Hidden),
                 },
@@ -1729,6 +1737,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "shown",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptReasoningVisibility {
                     value: Some(ReasoningVisibility::Shown),
                 },
@@ -1747,6 +1756,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "shown",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptToolCallVisibility {
                     value: Some(ToolCallVisibility::Shown),
                 },
@@ -1754,6 +1764,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "hidden",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptToolCallVisibility {
                     value: Some(ToolCallVisibility::Hidden),
                 },
@@ -1778,6 +1789,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Off",
                     meaning: "Leaves running commands and tool calls folded until you expand them",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptCommandAutoExpand {
                     value: Some(CommandAutoExpand::Off),
                 },
@@ -1804,11 +1816,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptImagePreviews { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptImagePreviews { value: Some(false) },
             },
         ]),
@@ -1825,11 +1839,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptCompactProgress { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TranscriptCompactProgress {
                     value: Some(false),
                 },
@@ -1855,6 +1871,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     meaning: "Load visible published HTML visuals as live interactive pages \
                               automatically",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::VisualsDisplay {
                     value: Some(VisualDisplayMode::Interactive),
                 },
@@ -1865,6 +1882,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "On demand",
                     meaning: "Show the still preview until you activate a visual",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::VisualsDisplay {
                     value: Some(VisualDisplayMode::OnDemand),
                 },
@@ -1875,6 +1893,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Static",
                     meaning: "Keep the still preview and run no page scripts",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::VisualsDisplay {
                     value: Some(VisualDisplayMode::Static),
                 },
@@ -1893,6 +1912,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[SettingChoice {
                 value: "fill",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SessionContentWidth {
                     value: Some(SessionContentWidth::Fill),
                 },
@@ -1920,6 +1940,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 SettingChoice {
                     value: "session",
                     plain: None,
+                    needs_remote: false,
                     build_mutation: || SettingMutation::DerivationErrand {
                         value: Some(DerivationErrand::FollowSession),
                     },
@@ -1927,6 +1948,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 SettingChoice {
                     value: "off",
                     plain: None,
+                    needs_remote: false,
                     build_mutation: || SettingMutation::DerivationErrand {
                         value: Some(DerivationErrand::Off),
                     },
@@ -1974,6 +1996,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "shown",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarInitialVisibility {
                     value: Some(SidebarVisibility::Shown),
                 },
@@ -1981,6 +2004,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "hidden",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarInitialVisibility {
                     value: Some(SidebarVisibility::Hidden),
                 },
@@ -2012,18 +2036,17 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         sidekick: SidekickAccess::ReadAndChange,
         values: SettingValues::Fixed(&[
             SettingChoice {
-                value: "everywhere",
-                plain: Some(PlainWords {
-                    words: "All workspaces",
-                    meaning: "Every workspace on every machine you can reach",
-                }),
+                value: "all_workspaces",
+                plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarInitialScope {
-                    value: Some(SidebarScope::Everywhere),
+                    value: Some(SidebarScope::AllWorkspaces),
                 },
             },
             SettingChoice {
                 value: "this_machine",
                 plain: None,
+                needs_remote: true,
                 build_mutation: || SettingMutation::SidebarInitialScope {
                     value: Some(SidebarScope::ThisMachine),
                 },
@@ -2031,6 +2054,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "current_workspace",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarInitialScope {
                     value: Some(SidebarScope::CurrentWorkspace),
                 },
@@ -2049,6 +2073,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "detailed",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Detailed),
                 },
@@ -2056,6 +2081,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "balanced",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Balanced),
                 },
@@ -2063,6 +2089,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "compact",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarRowDensity {
                     value: Some(SidebarRowDensity::Compact),
                 },
@@ -2084,6 +2111,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[SettingChoice {
                 value: "off",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::SidebarAutoSettle {
                     value: Some(AutoSettle::Off),
                 },
@@ -2108,6 +2136,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "shown",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AsideInitialVisibility {
                     value: Some(AsideVisibility::Shown),
                 },
@@ -2115,6 +2144,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "hidden",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::AsideInitialVisibility {
                     value: Some(AsideVisibility::Hidden),
                 },
@@ -2152,6 +2182,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "release",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TextSelectionCopy {
                     value: Some(TextSelectionCopy::Release),
                 },
@@ -2159,6 +2190,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "manual",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TextSelectionCopy {
                     value: Some(TextSelectionCopy::Manual),
                 },
@@ -2177,6 +2209,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "visible",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TextSelectionPlainText {
                     value: Some(TextSelectionPlainText::Visible),
                 },
@@ -2184,6 +2217,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "markdown",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::TextSelectionPlainText {
                     value: Some(TextSelectionPlainText::Markdown),
                 },
@@ -2202,11 +2236,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(false) },
             },
         ]),
@@ -2223,6 +2259,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "all",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::NotificationsEvents {
                     value: Some(NotificationEvents::All),
                 },
@@ -2230,6 +2267,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "attention",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::NotificationsEvents {
                     value: Some(NotificationEvents::Attention),
                 },
@@ -2237,6 +2275,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "none",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::NotificationsEvents {
                     value: Some(NotificationEvents::None),
                 },
@@ -2258,6 +2297,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[SettingChoice {
                 value: "off",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::WorktreeAutoReclaim {
                     value: Some(AutoReclaim::Off),
                 },
@@ -2282,6 +2322,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "return",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::WorktreeAfterCreation {
                     value: Some(AfterWorktreeCreation::Return),
                 },
@@ -2289,6 +2330,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "stay",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::WorktreeAfterCreation {
                     value: Some(AfterWorktreeCreation::Stay),
                 },
@@ -2307,11 +2349,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::WorktreeNewForIssues { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::WorktreeNewForIssues { value: Some(true) },
             },
         ]),
@@ -2351,6 +2395,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Repository conventions",
                     meaning: "Read as the repository's recent commits do",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::SourceControlWritingStyle {
                     value: Some(WritingStyle::RepositoryConventions),
                 },
@@ -2361,6 +2406,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Conventional Commits",
                     meaning: "Begin with a type such as feat or fix, as Conventional Commits says",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::SourceControlWritingStyle {
                     value: Some(WritingStyle::ConventionalCommits),
                 },
@@ -2371,6 +2417,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Custom instructions",
                     meaning: "Follow the writing instructions you set",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::SourceControlWritingStyle {
                     value: Some(WritingStyle::CustomInstructions),
                 },
@@ -2412,11 +2459,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexEnabled { value: Some(false) },
             },
         ]),
@@ -2435,6 +2484,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "auto",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::Auto),
                 },
@@ -2442,6 +2492,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "concise",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::Concise),
                 },
@@ -2449,6 +2500,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "detailed",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::Detailed),
                 },
@@ -2456,6 +2508,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "none",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexReasoningSummary {
                     value: Some(ReasoningSummaryDetail::None),
                 },
@@ -2477,6 +2530,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Ask each time",
                     meaning: "Asks before every command and every edit, unless a Codex rule allows it",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
                     value: Some(CodexApprovalPolicy::Untrusted),
                 },
@@ -2487,6 +2541,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Ask when needed",
                     meaning: "Works inside the sandbox unasked, and asks when the agent wants out of it",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
                     value: Some(CodexApprovalPolicy::OnRequest),
                 },
@@ -2497,6 +2552,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Never ask",
                     meaning: "Asks nothing, and refuses what the sandbox stops",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexApprovalPolicy {
                     value: Some(CodexApprovalPolicy::Never),
                 },
@@ -2518,6 +2574,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Read only",
                     meaning: "Unasked work reads anywhere and writes nothing, with no network",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexSandboxMode {
                     value: Some(CodexSandboxMode::ReadOnly),
                 },
@@ -2528,6 +2585,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Write in workspace",
                     meaning: "Unasked work writes in the session's directory and temp directories, with no network",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexSandboxMode {
                     value: Some(CodexSandboxMode::WorkspaceWrite),
                 },
@@ -2538,6 +2596,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Full access",
                     meaning: "No sandbox: reads and writes anywhere, network included",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCodexSandboxMode {
                     value: Some(CodexSandboxMode::DangerFullAccess),
                 },
@@ -2556,11 +2615,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotEnabled { value: Some(false) },
             },
         ]),
@@ -2580,6 +2641,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Ask each time",
                     meaning: "Asks before each kind of tool use, reads and fetches included",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotPermissions {
                     value: Some(CopilotPermissions::Ask),
                 },
@@ -2590,6 +2652,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Auto",
                     meaning: "Copilot's judge passes what it recommends and asks about the rest",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotPermissions {
                     value: Some(CopilotPermissions::Auto),
                 },
@@ -2600,6 +2663,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Allow everything",
                     meaning: "Asks nothing, unless your organisation requires a person's decision",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotPermissions {
                     value: Some(CopilotPermissions::AllowAll),
                 },
@@ -2618,11 +2682,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudeEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudeEnabled { value: Some(false) },
             },
         ]),
@@ -2642,6 +2708,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Ask each time",
                     meaning: "Asks before an edit, a command that changes anything, or a fetch from the network",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::Default),
                 },
@@ -2652,6 +2719,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Accept edits",
                     meaning: "Edits, moves and deletes files in the working directory unasked; asks before other commands",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::AcceptEdits),
                 },
@@ -2662,6 +2730,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Never ask",
                     meaning: "Asks nothing, and refuses what it would have asked about",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::DontAsk),
                 },
@@ -2672,6 +2741,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Allow everything",
                     meaning: "Asks nothing but what your own Claude rules say to ask or refuse",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::BypassPermissions),
                 },
@@ -2682,6 +2752,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Auto",
                     meaning: "Claude's classifier lets routine work run and blocks what it judges risky",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderClaudePermissionMode {
                     value: Some(ClaudePermissionMode::Auto),
                 },
@@ -2700,11 +2771,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerEnabled { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerEnabled { value: Some(false) },
             },
         ]),
@@ -2726,6 +2799,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerCrossWorkspaceSubagents {
                     value: Some(true),
                 },
@@ -2733,6 +2807,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerCrossWorkspaceSubagents {
                     value: Some(false),
                 },
@@ -2759,6 +2834,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Everything",
                     meaning: "Agents may also merge and approve pull requests",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerForgeWrites {
                     value: Some(BrokerForgeWrites::Full),
                 },
@@ -2769,6 +2845,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "No merging or approving",
                     meaning: "Agents may open, update and comment, but never merge or approve",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerForgeWrites {
                     value: Some(BrokerForgeWrites::NoMergeOrApprove),
                 },
@@ -2779,6 +2856,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     words: "Read only",
                     meaning: "Agents may read, link and watch, and change nothing",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerForgeWrites {
                     value: Some(BrokerForgeWrites::ReadOnly),
                 },
@@ -2799,6 +2877,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[SettingChoice {
                 value: "off",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::BrokerSubagentInactivityTimeout {
                     value: Some(SubagentInactivityTimeout::Off),
                 },
@@ -2864,11 +2943,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingEnabled { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingEnabled { value: Some(true) },
             },
         ]),
@@ -2885,11 +2966,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingListener { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingListener { value: Some(false) },
             },
         ]),
@@ -2921,6 +3004,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             named: &[SettingChoice {
                 value: "auto",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingUdpPort {
                     value: Some(ServingUdpPort::Auto),
                 },
@@ -2946,6 +3030,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 SettingChoice {
                     value: "127.0.0.1",
                     plain: None,
+                    needs_remote: false,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                     },
@@ -2953,6 +3038,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 SettingChoice {
                     value: "::1",
                     plain: None,
+                    needs_remote: false,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
                     },
@@ -2960,6 +3046,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 SettingChoice {
                     value: "0.0.0.0",
                     plain: None,
+                    needs_remote: false,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
                     },
@@ -2967,6 +3054,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                 SettingChoice {
                     value: "::",
                     plain: None,
+                    needs_remote: false,
                     build_mutation: || SettingMutation::ServingBindAddress {
                         value: Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
                     },
@@ -3026,11 +3114,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingDiscovery { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ServingDiscovery { value: Some(false) },
             },
         ]),
@@ -3049,11 +3139,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::NetworkMapTailscale { value: Some(true) },
             },
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::NetworkMapTailscale { value: Some(false) },
             },
         ]),
@@ -3112,6 +3204,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotFusionTiers {
                     value: Some(false),
                 },
@@ -3119,6 +3212,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::ProviderCopilotFusionTiers {
                     value: Some(true),
                 },
@@ -3137,6 +3231,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::CompactionScheduledEnabled {
                     value: Some(false),
                 },
@@ -3144,6 +3239,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::CompactionScheduledEnabled {
                     value: Some(true),
                 },
@@ -3182,6 +3278,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "active",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::CompactionScheduledSessions {
                     value: Some(ScheduledCompactionSessions::Active),
                 },
@@ -3189,6 +3286,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "all",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::CompactionScheduledSessions {
                     value: Some(ScheduledCompactionSessions::All),
                 },
@@ -3209,11 +3307,13 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::InteractivePairing { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::InteractivePairing { value: Some(true) },
             },
         ]),
@@ -3233,6 +3333,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "auto",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::UpdatesMode {
                     value: Some(UpdateMode::Auto),
                 },
@@ -3240,6 +3341,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "check_only",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::UpdatesMode {
                     value: Some(UpdateMode::CheckOnly),
                 },
@@ -3247,6 +3349,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "off",
                 plain: None,
+                needs_remote: false,
                 build_mutation: || SettingMutation::UpdatesMode {
                     value: Some(UpdateMode::Off),
                 },
@@ -3272,6 +3375,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     meaning: "Download and verify the preview browser on first preview, unless on \
                               a low-data or metered connection",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::VisualsPreviewBrowser {
                     value: Some(PreviewBrowserMode::Automatic),
                 },
@@ -3283,6 +3387,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     meaning: "Use an installed preview browser and point to explicit setup when \
                               missing",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::VisualsPreviewBrowser {
                     value: Some(PreviewBrowserMode::Manual),
                 },
@@ -3294,6 +3399,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
                     meaning: "Withhold HTML visual authoring tools while keeping Mermaid diagrams \
                               and existing visuals usable",
                 }),
+                needs_remote: false,
                 build_mutation: || SettingMutation::VisualsPreviewBrowser {
                     value: Some(PreviewBrowserMode::Disabled),
                 },

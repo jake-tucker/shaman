@@ -1181,7 +1181,7 @@ impl SettingsView {
         descriptor: &SettingDescriptor,
         control: RowControl,
         settings: &EffectiveSettings,
-        remote_paired: bool,
+        offers_machines: bool,
         model_picker: &ModelPicker,
     ) -> String {
         let current_index = self.displayed_choice_index(descriptor, settings);
@@ -1195,7 +1195,7 @@ impl SettingsView {
             }
             RowControl::Segments { choices } => format_offered_value(
                 choices,
-                &offered_choices(descriptor, settings, remote_paired),
+                &offered_choices(descriptor, settings, offers_machines),
                 current_index,
             ),
             RowControl::PureNumeric { numeric } => {
@@ -1324,14 +1324,14 @@ fn default_choice_index(descriptor: &SettingDescriptor) -> usize {
 fn offered_choices(
     descriptor: &SettingDescriptor,
     settings: &EffectiveSettings,
-    remote_paired: bool,
+    offers_machines: bool,
 ) -> Vec<usize> {
     descriptor
         .values
         .named()
         .iter()
         .enumerate()
-        .filter(|(_, choice)| descriptor.offers(choice, settings, remote_paired))
+        .filter(|(_, choice)| descriptor.offers(choice, settings, offers_machines))
         .map(|(index, _)| index)
         .collect()
 }

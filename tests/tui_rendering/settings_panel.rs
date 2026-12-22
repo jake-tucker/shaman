@@ -4191,7 +4191,7 @@ fn the_sidebar_scope_row_offers_this_machine_only_while_a_remote_is_paired() {
     for (remotes, cycle) in [
         (
             Vec::new(),
-            vec![SidebarScope::CurrentWorkspace, SidebarScope::Everywhere],
+            vec![SidebarScope::CurrentWorkspace, SidebarScope::AllWorkspaces],
         ),
         (
             vec![crate::tui_rendering::support::remote_granting(
@@ -4200,7 +4200,7 @@ fn the_sidebar_scope_row_offers_this_machine_only_while_a_remote_is_paired() {
             vec![
                 SidebarScope::ThisMachine,
                 SidebarScope::CurrentWorkspace,
-                SidebarScope::Everywhere,
+                SidebarScope::AllWorkspaces,
             ],
         ),
     ] {

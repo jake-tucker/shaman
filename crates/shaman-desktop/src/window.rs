@@ -1561,7 +1561,7 @@ mod tests {
     #[test]
     fn the_window_opens_under_each_setting_of_scope() {
         for (setting, scope) in [
-            (SidebarScope::Everywhere, ListingScope::AllWorkspaces),
+            (SidebarScope::AllWorkspaces, ListingScope::AllWorkspaces),
             (
                 SidebarScope::ThisMachine,
                 ListingScope::Origin(shaman_protocol::Origin::Local),

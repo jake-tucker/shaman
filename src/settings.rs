@@ -2239,6 +2239,7 @@ mod tests {
     const FOLDED: &[SettingChoice] = &[SettingChoice {
         value: "folded",
         plain: None,
+        needs_remote: false,
         build_mutation: || SettingMutation::TranscriptDefaultFoldPosture {
             value: Some(FoldPosture::Folded),
         },
@@ -2423,7 +2424,7 @@ mod tests {
                 "one of \"session\", \"off\", or an agent selection".to_owned(),
                 "one of \"shown\" or \"hidden\"".to_owned(),
                 "an integer of at least 24".to_owned(),
-                "one of \"everywhere\", \"this_machine\", or \"current_workspace\"".to_owned(),
+                "one of \"all_workspaces\", \"this_machine\", or \"current_workspace\"".to_owned(),
                 "one of \"detailed\", \"balanced\", or \"compact\"".to_owned(),
                 "one of \"off\" or a whole number of days, at least 1".to_owned(),
                 "one of \"shown\" or \"hidden\"".to_owned(),

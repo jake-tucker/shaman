@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 185;
+pub const PROTOCOL_VERSION: u32 = 186;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -2330,7 +2330,7 @@ pub enum AsideVisibility {
 pub enum SidebarScope {
     /// Every Workspace on every Server the client can reach.
     #[default]
-    Everywhere,
+    AllWorkspaces,
     /// Every Workspace on the reader's own Server alone.
     ThisMachine,
     /// Only the Workspace the Landing opens on.

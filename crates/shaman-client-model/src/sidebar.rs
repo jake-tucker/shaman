@@ -140,7 +140,7 @@ impl SidebarListing {
     /// once and is then the reader's to overrule.
     pub fn seed_scope(&mut self, initial: InitialSidebarScope) {
         self.scope = match initial {
-            InitialSidebarScope::Everywhere => ListingScope::AllWorkspaces,
+            InitialSidebarScope::AllWorkspaces => ListingScope::AllWorkspaces,
             InitialSidebarScope::ThisMachine => ListingScope::Origin(Origin::Local),
             InitialSidebarScope::CurrentWorkspace => self.listing.current_workspace_scope(),
         };

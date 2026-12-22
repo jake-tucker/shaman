@@ -222,7 +222,7 @@ impl<'a> DetailsPane<'a> {
     pub(super) fn of(
         focus: PanelFocus<'a>,
         settings: &EffectiveSettings,
-        remote_paired: bool,
+        offers_machines: bool,
         diagnostics: &'a [SettingsDiagnostic],
         paths: &WorkspacePaths,
     ) -> Self {
@@ -266,12 +266,12 @@ impl<'a> DetailsPane<'a> {
         );
         let account = match (provider, subject) {
             (Some(provider), _) => {
-                Account::Provider(ProviderAccount::new(provider, settings, remote_paired))
+                Account::Provider(ProviderAccount::new(provider, settings, offers_machines))
             }
             (None, FocusSubject::Setting(setting)) => Account::Setting(SettingAccount::new(
                 setting,
                 settings,
-                remote_paired,
+                offers_machines,
                 pinned,
             )),
             (None, subject) => Account::Described(DescribedAccount::of(subject)),
@@ -393,7 +393,7 @@ enum Spacing {
 }
 
 impl ProviderAccount {
-    fn new(provider: ProviderFocus, settings: &EffectiveSettings, remote_paired: bool) -> Self {
+    fn new(provider: ProviderFocus, settings: &EffectiveSettings, offers_machines: bool) -> Self {
         let ProviderFocus {
             row,
             enablement,
@@ -421,7 +421,7 @@ impl ProviderAccount {
                 FocusSubject::Setting(descriptor) => Picked::Setting(SettingAccount::new(
                     descriptor,
                     settings,
-                    remote_paired,
+                    offers_machines,
                     picked_pinned,
                 )),
                 subject => Picked::Described(DescribedAccount::of(subject)),
@@ -555,7 +555,7 @@ impl SettingAccount {
     fn new(
         descriptor: &'static SettingDescriptor,
         settings: &EffectiveSettings,
-        remote_paired: bool,
+        offers_machines: bool,
         pinned: bool,
     ) -> Self {
         let defaults = EffectiveSettings::default();
@@ -564,7 +564,7 @@ impl SettingAccount {
         let named = descriptor.values.named();
         let mut values = named
             .iter()
-            .filter(|choice| descriptor.offers(choice, settings, remote_paired))
+            .filter(|choice| descriptor.offers(choice, settings, offers_machines))
             .map(|choice| AcceptedValue {
                 rows: vec![choice.value.to_owned()],
                 in_force: in_force.as_deref() == Some(choice.value),

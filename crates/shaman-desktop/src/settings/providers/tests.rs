@@ -1440,6 +1440,7 @@ fn other_provider_settings_use_shared_setting_row_without_fixed_only_filter() {
     static OPEN_NAMED: &[SettingChoice] = &[SettingChoice {
         value: "auto",
         plain: None,
+        needs_remote: false,
         build_mutation: open_named_mutation,
     }];
     static SYNTHETIC_SCHEMA: &[SettingDescriptor] = &[SettingDescriptor {
@@ -1944,6 +1945,7 @@ fn other_provider_settings_render_synthetic_numeric_text_list_and_agent_selectio
         SettingChoice {
             value: "auto",
             plain: None,
+            needs_remote: false,
             build_mutation: helper_auto,
         },
         SettingChoice {
@@ -1952,6 +1954,7 @@ fn other_provider_settings_render_synthetic_numeric_text_list_and_agent_selectio
                 words: "Disabled",
                 meaning: "Never run helper",
             }),
+            needs_remote: false,
             build_mutation: helper_off,
         },
     ];
