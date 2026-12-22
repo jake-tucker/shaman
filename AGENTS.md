@@ -1,12 +1,13 @@
 You have access to the following codebases under ./references/ you should use for inspiration
-- t3-code - The main inspiration for the core provider setup & server architecture
+- t3code - The main inspiration for the core provider setup & server architecture
 - opencode - Use as a reference for how the TUI should look and function
 - codex - OpenAI's CLI application for using thier models, use when building our Codex integration
 - copilot-sdk - GitHub Copilot SDK. Use for building the Copilot integrations
 
 ## Development Notes
-- Shaman supports the Codex, Copilot, and Claude Providers; additional Providers may be added later.
-- Build Provider functionality across all three through generic interfaces that can support future Providers.
+- Shaman supports the Native Providers Codex, Copilot, and Claude, and ACP Providers hosted through the Agent Client
+  Protocol; additional Providers may be added later.
+- Build Provider functionality across all of them through generic interfaces that can support future Providers.
 - This application is very early in development. Freely make breaking changes if they result in better code.
 - Do not account for backwards compatibility with previous versions, but for the two wires below.
 - The Relay is one exception: once it is released, what a Server and a Relay say to each other, what a Relay stores, and a Server's identity key and Logins stay backward compatible (ADR-0047). Until that first release it changes as freely as everything else.
@@ -66,8 +67,6 @@ understood Activity types. A plugin loader and public plugin API are deferred, b
 command IDs so future plugins and mouse input can invoke the same behavior.
 
 ## Agent skills
-
-Skills are present under the .agents/skills directory. Read from there if a skill trigger fails.
 
 ### Issue tracker
 

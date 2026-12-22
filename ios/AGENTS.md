@@ -22,16 +22,16 @@ from `../assets/icon/AppIcon.icon`, shared with the macOS desktop app.
 
 ## The rule that comes first
 
-**Run `scripts/build-ios-core.sh` before `xcodebuild`, and again after any change under
+**Run `../scripts/build-ios-core.sh` before `xcodebuild`, and again after any change under
 `crates/shaman-thin-client/` or a crate it uses.** The views draw the types UniFFI generates, so nothing in Swift
 builds until the script has run once, and Swift built against a stale core fails or misbehaves. No build phase runs
 it.
 
 ```sh
-scripts/build-ios-core.sh            # the simulator slice, unoptimised: the everyday loop
-scripts/build-ios-core.sh device     # the phone's slice, size-optimised (the `size` profile)
-scripts/build-ios-core.sh both       # both slices in one XCFramework
-scripts/build-ios-core.sh sim release   # any slice with a cargo profile of your choosing
+../scripts/build-ios-core.sh            # the simulator slice, unoptimised: the everyday loop
+../scripts/build-ios-core.sh device     # the phone's slice, size-optimised (the `size` profile)
+../scripts/build-ios-core.sh both       # both slices in one XCFramework
+../scripts/build-ios-core.sh sim release   # any slice with a cargo profile of your choosing
 ```
 
 ## The loop
@@ -370,17 +370,9 @@ a minute to boot; so do the package's tests, and the hosted ones alone. `-parall
 there, for a test that wants the simulator as it stands or the app's container read after.
 `xcrun simctl --set testing list devices` lists the clones of every run under way on the Mac, and nothing otherwise.
 
-Times, as [#722](https://github.com/jake-tucker/shaman/issues/722) gave them on 22 November 2026, measured on the Mac
-the app is written on, at `67a9181f` and before any of this: the app's 135 tests took 41 minutes on the Pro one after
-another, and 17 with classes in parallel on four clones, where four of them failed, which have been mended since. A full
-run as that ticket laid it out, with the closed Duo's whole suite and the Pro Max's columns, came to about 40 minutes in
-parallel and an hour and a half serially, both by sum and neither run. The script says how long each run took.
-
-The full run of 26 November 2026, at `8230dab0`, on the same Mac under another checkout's load: the package's tests
-took 1m58s, the Pro's app tests 29m8s on four clones, the closed Duo's row 25m52s and the Pro Max's row 33m15s, and the
-whole of `scripts/ios-test.sh all` 1h31m by the clock, the core's build included. That run predates the hosted tests
-waiting for one another's windows (`OneWindowAtATime`), which has them take about 11 to 12 minutes alone in parallel
-mode.
+A full run, `all`, takes an hour and a half or more by the clock on the Mac the app is written on. The hosted tests wait
+for one another's windows (`OneWindowAtATime`), so they take 11 to 12 minutes even in parallel mode. The script says how
+long each run took.
 
 On clones each test shares the Mac with three more, so a test that waits on a clock fails there and not alone. Look for
 what is to come and let the deadline be long, as it costs nothing where it comes; let nothing depend on how soon the
@@ -488,8 +480,11 @@ swift format lint --strict --recursive Shaman ShamanUI/Package.swift ShamanUI/So
 swift format format --in-place --recursive Shaman ShamanUI/Package.swift ShamanUI/Sources ShamanUI/Tests ShamanTests ShamanUITests
 ```
 
-**The core's own tests** run with the rest of the workspace: `cargo nextest run --locked --tests -p shaman-thin-client`. They run on
-every platform, so keep anything iOS-only out of the crate.
+**The core's own tests** run with the rest of the workspace. From the workspace root,
+`cargo nextest run --locked --tests -E 'package(shaman-thin-client)'` runs them alone, and
+`cargo nextest run --locked --test integration` builds and runs only the integration tests. While iterating on this
+crate alone, `-p shaman-thin-client` is fine if you keep to it, as the root `AGENTS.md` says. They run on every
+platform, so keep anything iOS-only out of the crate.
 
 **CI** (`.github/workflows/ios.yml`) is a job for each simulator, one that builds for the phone and one that lints, side
 by side on the `xcode-27` runner, on pull requests that touch the app or its core and by hand. It is no gate for what
@@ -501,8 +496,8 @@ lands on main, which the Mac's loop is. Run the same commands to reproduce a fai
   reached `UserDefaults`. It runs on no clones: that check reads the app's container on the simulator, as clones are gone
   with theirs, and it is made whether or not the tests passed. UIKit keeps the split view's column widths there itself,
   which the check lets by. Its result bundles are the artifact `ios-test-results-<simulator>` where it fails or is
-  cancelled, as one out of time is. The Pro took 59 minutes for the app's 135 tests when last run there, and each job is
-  given what its row may come to; give a job more as its row grows.
+  cancelled, as one out of time is. Each job is given what its row may come
+  to; give a job more as its row grows.
 - **The job that builds for the phone** builds the phone's core and the app in Release, unsigned
   (`CODE_SIGNING_ALLOWED=NO`), as the optimiser warns of what a debug build does not and every warning is an error, and
   checks it holds no fake.
