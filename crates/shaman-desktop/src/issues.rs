@@ -29,6 +29,7 @@ use shaman_client_model::issues::{
     IssuesAnswer, IssuesBrowser, IssuesFocus, IssuesOutcome, IssuesSheet, OriginScope,
     StartFromIssue, TextField, ThreadItem, ViewId,
 };
+use shaman_client_model::landing::LandedBy;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{IssueReactionKind, SessionReference};
 
@@ -638,7 +639,7 @@ impl Window {
                     .model
                     .landing()
                     .workspace_request(self.model.landing_origin(), workspace);
-                self.land_in_chosen_workspace(workspace.clone(), request);
+                self.land_in_chosen_workspace(workspace.clone(), request, LandedBy::Beginning);
                 self.model.begin_from_issue(start);
                 self.show_draft();
                 self.focus_main_foot(tx);

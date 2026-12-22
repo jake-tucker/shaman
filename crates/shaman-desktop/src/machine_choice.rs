@@ -12,6 +12,7 @@
 use rune::{LiveRegion, Tx};
 use rune_kit::{Kit, Menu, MenuItem};
 use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::entrance::{ClientEvent, ReaderAct};
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::remotes::{
     RemoteChosen, choose_to_begin_on, machine_label, why_not_begin_on,
@@ -340,6 +341,7 @@ impl Window {
             self.close_issues_quietly();
             self.move_landing(origin);
         }
+        self.apply_and_reply(ClientEvent::Reader(ReaderAct::RememberLandingMachine));
         self.return_from(&choice, tx);
     }
 

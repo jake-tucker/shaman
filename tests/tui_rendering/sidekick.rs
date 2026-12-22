@@ -23,12 +23,13 @@ use crossterm::event::{
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        Activity, ActivityId, Answer, Author, EffectiveSettings, Message, MessageId, MessageRole,
-        MessageStatus, Origin, Prompt, PromptDelivery, PromptId, PromptOrder, PromptStatus,
-        Question, QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireId,
-        QuestionnaireOutcome, ResolvedWorkspace, SessionDeleted, SessionId, SessionReference,
-        SessionSnapshot, SessionStatus, SessionTimestamp, SettingsSnapshot, SidebarVisibility,
-        TranscriptItem, Turn, TurnId, TurnStatus, WorkspacePaths,
+        Activity, ActivityId, Answer, Author, EffectiveSettings, LandingChoice, LandingMachine,
+        LandingWorkspace, Message, MessageId, MessageRole, MessageStatus, Origin, Prompt,
+        PromptDelivery, PromptId, PromptOrder, PromptStatus, Question, QuestionAnswer,
+        QuestionChoice, Questionnaire, QuestionnaireId, QuestionnaireOutcome, ResolvedWorkspace,
+        SessionDeleted, SessionId, SessionReference, SessionSnapshot, SessionStatus,
+        SessionTimestamp, SettingsSnapshot, SidebarVisibility, TranscriptItem, Turn, TurnId,
+        TurnStatus, WorkspaceId, WorkspacePaths,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId,
@@ -184,6 +185,17 @@ fn the_landing_opens_in_the_sidekick_workspace_once_the_server_answers_from_an_o
         transition,
         ApplicationTransition::DetachSession,
         "the session being left is let go of, and the landing opens"
+    );
+    assert_eq!(
+        application.take_asked_again(),
+        [ApplicationTransition::RememberLandingChoice(
+            LandingChoice::Workspace(LandingWorkspace {
+                machine: LandingMachine::ThisMachine,
+                workspace_id: WorkspaceId::directory(&home.sidekick),
+                path: home.sidekick.clone(),
+            })
+        )],
+        "/sidekick is remembered as any workspace chosen is"
     );
     assert_eq!(
         landing_location(&application),

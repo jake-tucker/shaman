@@ -745,6 +745,17 @@ pub enum LandingWait<'a> {
     Opening,
 }
 
+/// What put the Landing in a Workspace whose Server is asked to resolve it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LandedBy {
+    /// The reader chose it as where to begin, which is remembered
+    /// ([`ReaderAct::RememberLandingWorkspace`](crate::entrance::ReaderAct::RememberLandingWorkspace)).
+    Choice,
+    /// It is where the issue or pull request the reader begins from belongs,
+    /// which is not.
+    Beginning,
+}
+
 /// One reading of the line beneath the Landing's composer, in the order the
 /// Landing says them, which each Client draws in its own hand.
 #[derive(Clone, Debug, Eq, PartialEq)]

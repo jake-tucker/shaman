@@ -1492,6 +1492,14 @@ fn a_session_begins_on_the_remote_its_issue_is_reached_through() {
             result: Ok(resolved),
         })
         .expect("the Landing is resolved");
+    assert!(
+        !desk
+            .app
+            .take_asked_again()
+            .iter()
+            .any(|ask| matches!(ask, ApplicationTransition::RememberLandingChoice(_))),
+        "where an issue belongs is not where the reader chose to begin"
+    );
     // Which agent the Remote begins on is the Remote's to say, and the new
     // worktree waits to know whom it is made for.
     desk.app

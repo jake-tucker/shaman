@@ -12,10 +12,10 @@ use shaman_protocol::{
     AgentSelection, CheckoutBranchOutcome, CheckoutKind, CheckoutRemovalInspection,
     CheckoutRemovalPreview, CheckoutRemovalTarget, CheckoutRevision, CheckoutSummary,
     ChildDirectory, DirectoryListing, DirectorySourceControl, ExecutionDirectoryStatus, Health,
-    LifecycleState, Origin, PathStyle, ProviderId, RemoveCheckoutResult, Repository, RepositoryId,
-    RepositoryLocation, ResolvedWorkspace, ServerIdentity, SourceControlAvailability,
-    SourceControlCapabilities, SourceControlCapability, Workspace, WorkspaceListing,
-    WorkspaceListingRevision, WorkspacePaths, WorkspaceUnavailability,
+    LandingChoice, LandingMachine, LandingWorkspace, LifecycleState, Origin, PathStyle, ProviderId,
+    RemoveCheckoutResult, Repository, RepositoryId, RepositoryLocation, ResolvedWorkspace,
+    ServerIdentity, SourceControlAvailability, SourceControlCapabilities, SourceControlCapability,
+    Workspace, WorkspaceListing, WorkspaceListingRevision, WorkspacePaths, WorkspaceUnavailability,
 };
 
 use super::{DIALOG_WIDTH, directory, workspace, worktree};
@@ -646,6 +646,14 @@ fn a_workspace_chosen_before_the_window_knows_where_it_opens_is_where_it_stands(
         },
     );
     assert_eq!(rt.state.model.landing().workspace().path, alpha);
+    assert_eq!(
+        crate::testing::remembered(&mut replies),
+        [LandingChoice::Workspace(LandingWorkspace {
+            machine: LandingMachine::ThisMachine,
+            workspace_id: rt.state.model.landing().workspace().id.clone(),
+            path: alpha.clone(),
+        })]
+    );
 
     rt.update(|window, _| window.end_run());
     let mut replies = running(&mut rt);
@@ -1049,8 +1057,10 @@ fn worktree_selector_refuses_when_session_open_and_ignores_while_workspace_resol
     // On Landing while a chosen Workspace is resolving: Choose worktree opens nothing.
     let (mut rt, mut replies) = on_repository_landing();
     rt.update(|w, tx| {
-        w.resolution
-            .begin_workspace_choice(Workspace::directory(home_dir().join("pending")));
+        w.resolution.begin_workspace_choice(
+            Workspace::directory(home_dir().join("pending")),
+            shaman_client_model::landing::LandedBy::Choice,
+        );
         let _ = w.run_command(SemanticCommandId::WorktreeList, tx);
     });
     rt.frame(0.0);

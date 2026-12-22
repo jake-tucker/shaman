@@ -1295,6 +1295,9 @@ pub fn application_looking_at_studio() -> Application {
         .expect("probe the remote");
     key(&mut application, KeyCode::Down);
     key(&mut application, KeyCode::Enter);
+    // What choosing it asks beside the move is no part of what a test begins
+    // with.
+    application.take_asked_again();
     application
 }
 

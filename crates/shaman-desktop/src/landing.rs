@@ -36,7 +36,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
-use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandingReading, LandingWait};
+use shaman_client_model::landing::{CHOOSE_WORKSPACE, LandedBy, LandingReading, LandingWait};
 use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
     creation_stopped_answering,
@@ -90,6 +90,14 @@ pub(crate) const RETRY_HINT: &str =
 /// stands its whole [`WIDTH`] in the main view a window has at the size it opens at beside both panes.
 const SIDES: f32 = 6.0;
 
+/// A Workspace the Landing was put in, while its Server resolves it.
+#[derive(Clone, Debug)]
+pub(crate) struct ChosenWorkspace {
+    request_id: u64,
+    pub(crate) workspace: Workspace,
+    pub(crate) landed_by: LandedBy,
+}
+
 /// The window's pending workspace resolutions across surfaces, plus the Workspace chosen in a picker while its Server
 /// resolves it so the Landing can name it beside a Spinner and keep Send waiting, and whether its Server has yet to
 /// say where the window opens, which keeps Send waiting beside a Spinner with no Workspace to name.
@@ -101,7 +109,7 @@ pub(crate) struct Resolution {
     /// the Landing comes back to this machine.
     opening_owed: bool,
     pending: HashMap<WorkspaceResolutionSurface, u64>,
-    chosen_workspace: Option<(u64, Workspace)>,
+    chosen_workspace: Option<ChosenWorkspace>,
     /// The ask that says where the window opens, while it is the one awaited: until it is answered the Landing
     /// stands nowhere a reader could be told of.
     opening_place: Option<u64>,
@@ -167,9 +175,17 @@ impl Resolution {
 
     /// Numbers a Workspace-choice resolution, remembering `workspace` so the Landing names it beside a Spinner until
     /// its Server answers.
-    pub(crate) fn begin_workspace_choice(&mut self, workspace: Workspace) -> u64 {
+    pub(crate) fn begin_workspace_choice(
+        &mut self,
+        workspace: Workspace,
+        landed_by: LandedBy,
+    ) -> u64 {
         let id = self.begin(WorkspaceResolutionSurface::WorkspacePicker);
-        self.chosen_workspace = Some((id, workspace));
+        self.chosen_workspace = Some(ChosenWorkspace {
+            request_id: id,
+            workspace,
+            landed_by,
+        });
         id
     }
 
@@ -183,13 +199,13 @@ impl Resolution {
     }
 
     /// Takes the chosen Workspace remembered for `request_id`, where it matches.
-    pub(crate) fn take_chosen_workspace(&mut self, request_id: u64) -> Option<Workspace> {
+    pub(crate) fn take_chosen_workspace(&mut self, request_id: u64) -> Option<ChosenWorkspace> {
         if self
             .chosen_workspace
             .as_ref()
-            .is_some_and(|(id, _)| *id == request_id)
+            .is_some_and(|chosen| chosen.request_id == request_id)
         {
-            self.chosen_workspace.take().map(|(_, workspace)| workspace)
+            self.chosen_workspace.take()
         } else {
             None
         }
@@ -197,12 +213,12 @@ impl Resolution {
 
     /// The Workspace chosen in a picker whose Server has not answered yet, if any.
     pub(crate) fn resolving_workspace(&self) -> Option<&Workspace> {
-        let (id, workspace) = self.chosen_workspace.as_ref()?;
+        let chosen = self.chosen_workspace.as_ref()?;
         (self
             .pending
             .get(&WorkspaceResolutionSurface::WorkspacePicker)
-            == Some(id))
-        .then_some(workspace)
+            == Some(&chosen.request_id))
+        .then_some(&chosen.workspace)
     }
 
     /// Drops any pending ask for `surface`, answering whether one was awaited.
@@ -918,6 +934,16 @@ impl Window {
         self.model.sidebar_mut().adopt_workspace(origin, workspace);
     }
 
+    /// Has this window's own Server remember the Workspace the Landing now stands in, where the reader chose it.
+    pub(crate) fn remember_landed(&mut self, landed_by: LandedBy) -> Vec<Ask> {
+        match landed_by {
+            LandedBy::Choice => {
+                owed::owed(self.apply(ClientEvent::Reader(ReaderAct::RememberLandingWorkspace)))
+            }
+            LandedBy::Beginning => Vec::new(),
+        }
+    }
+
     /// Stands the Landing in `resolved`, where its Server says the window opens, and has the Sidebar take that as
     /// where the window opened (see [`shaman_client_model::sidebar::SidebarListing::adopt_opening_workspace`]).
     fn adopt_opening_place(&mut self, resolved: ResolvedWorkspace) {
@@ -969,12 +995,15 @@ impl Window {
                 match result {
                     Ok(resolved) => {
                         self.adopt_resolved_landing(resolved);
+                        if let Some(chosen) = chosen {
+                            return self.remember_landed(chosen.landed_by);
+                        }
                     }
                     Err(error) => {
-                        let name = chosen.map(|workspace| {
+                        let name = chosen.map(|chosen| {
                             self.model
                                 .checkouts_and_paths()
-                                .workspace_name(self.model.landing_origin(), &workspace.path)
+                                .workspace_name(self.model.landing_origin(), &chosen.workspace.path)
                         });
                         match name {
                             Some(name) => self.model.say_at_landing(format!(
@@ -1008,6 +1037,7 @@ impl Window {
                     self.adopt_resolved_landing(resolved);
                     self.show_draft();
                     self.composer.focused = true;
+                    return self.remember_landed(LandedBy::Choice);
                 }
                 Err(error) => self.model.say(error),
             },

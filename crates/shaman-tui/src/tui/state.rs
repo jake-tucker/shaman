@@ -34,6 +34,7 @@ use shaman_client_model::{
     },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
     keys::{InterruptTarget, QueuedPromptStep},
+    landing::LandedBy,
     model_picker::PostureCycle,
     remote_access::AccessMoved,
     remotes::RemoteChosen,
@@ -530,6 +531,15 @@ struct LedOpening {
     named: &'static str,
 }
 
+/// The Workspace chosen in the Workspace Picker, or the directory chosen in
+/// the Directory Browser, with the resolution it was chosen as.
+#[derive(Clone, Debug)]
+struct ChosenWorkspace {
+    request_id: u64,
+    workspace: Workspace,
+    landed_by: LandedBy,
+}
+
 #[derive(Clone, Debug)]
 pub struct TuiState {
     /// What this Client holds of the Servers it reads, which it shares with
@@ -556,10 +566,9 @@ pub struct TuiState {
     initial_context_resolved: bool,
     workspace_resolution_sequence: u64,
     pending_workspace_resolutions: HashMap<WorkspaceResolutionSurface, u64>,
-    /// The Workspace last chosen in the Workspace Picker, or the directory
-    /// last chosen in the Directory Browser, with the resolution it was
-    /// chosen as; see [`Self::resolving_workspace`].
-    chosen_workspace: Option<(u64, Workspace)>,
+    /// Where the reader last chose to begin; see
+    /// [`Self::resolving_workspace`].
+    chosen_workspace: Option<ChosenWorkspace>,
     /// Whether the open Session has Moved since the Move picker last read it;
     /// taken by [`Application::take_move_picker_read`].
     move_picker_stale: bool,
@@ -1274,7 +1283,7 @@ impl TuiState {
         std::iter::once(self.model.landing_mut().workspace_mut()).chain(
             self.chosen_workspace
                 .as_mut()
-                .map(|(_, workspace)| workspace),
+                .map(|chosen| &mut chosen.workspace),
         )
     }
 
@@ -1292,12 +1301,12 @@ impl TuiState {
     /// then: the Landing begins no Session and offers no Worktree in a place
     /// the Server has yet to say.
     pub(super) fn resolving_workspace(&self) -> Option<&Workspace> {
-        let (request_id, workspace) = self.chosen_workspace.as_ref()?;
+        let chosen = self.chosen_workspace.as_ref()?;
         (self
             .pending_workspace_resolutions
             .get(&WorkspaceResolutionSurface::WorkspacePicker)
-            == Some(request_id))
-        .then_some(workspace)
+            == Some(&chosen.request_id))
+        .then_some(&chosen.workspace)
     }
 
     fn cancel_workspace_resolution(&mut self, surface: WorkspaceResolutionSurface) -> bool {
@@ -7180,7 +7189,9 @@ impl Application {
                             WorkspaceResolutionSurface::WorkspacePicker => {
                                 self.state.return_landing();
                                 self.state.adopt_context(workspace);
-                                self.state.chosen_workspace = None;
+                                if let Some(chosen) = self.state.chosen_workspace.take() {
+                                    self.remember_landed(chosen.landed_by);
+                                }
                                 // Nor is the Landing still waiting, whatever
                                 // it told a reader who pressed Enter meanwhile.
                                 if self.state.model.open().route().is_none() {
@@ -7191,6 +7202,7 @@ impl Application {
                             WorkspaceResolutionSurface::Sidekick => {
                                 self.state.return_landing();
                                 self.state.adopt_context(workspace);
+                                self.remember_landed(LandedBy::Choice);
                                 Ok(self.open_landing())
                             }
                         }
@@ -7247,19 +7259,21 @@ impl Application {
                             // since a refused choice moves nothing, and says
                             // why above the draft the reader goes on keeping.
                             WorkspaceResolutionSurface::WorkspacePicker => {
-                                let (_, chosen) = self
+                                let chosen = self
                                     .state
                                     .chosen_workspace
                                     .take()
                                     .expect("a workspace picker resolution names its choice");
                                 if self.state.model.why_browsing_not_allowed(&origin).is_some() {
-                                    let listed = self.state.model.workspace_as_listed(chosen);
+                                    let listed =
+                                        self.state.model.workspace_as_listed(chosen.workspace);
                                     self.state.adopt_context(listed);
+                                    self.remember_landed(chosen.landed_by);
                                     return Ok(ApplicationTransition::Continue);
                                 }
                                 let name = self.state.workspace_name(
                                     self.state.model.landing_origin(),
-                                    &chosen.path,
+                                    &chosen.workspace.path,
                                 );
                                 self.state.model.say_at_landing(format!(
                                     "Could not open the {name} workspace: {error}"
@@ -8859,10 +8873,15 @@ impl Application {
         self.state
             .connect_overlay
             .close(&mut self.state.model.discovery);
-        if self.state.model.landing_is_shown() && *self.state.model.landing_origin() == origin {
-            return ApplicationTransition::Continue;
-        }
-        self.begin_on(origin)
+        let shown = if self.state.model.landing_is_shown()
+            && *self.state.model.landing_origin() == origin
+        {
+            ApplicationTransition::Continue
+        } else {
+            self.begin_on(origin)
+        };
+        self.remember_on_landing(ReaderAct::RememberLandingMachine);
+        shown
     }
 
     /// Shows the Landing on `origin`, the machine the reader chose to begin
@@ -9284,23 +9303,47 @@ impl Application {
             Destination::Workspace(workspace) => {
                 self.state.workspace_picker.close_menu();
                 self.state.model.workspace_picker_mut().close();
-                self.land_in_workspace(workspace)
+                self.land_in_workspace(workspace, LandedBy::Choice)
             }
             // Until the Server answers, all the client knows of where the
             // reader chose is the directory itself, so that is what the
             // Landing names while it waits.
             Destination::Directory(chosen) => {
                 let directory = Workspace::directory(chosen.path.clone());
-                self.land_in_chosen_workspace(directory, chosen.into_workspace_resolution())
+                self.land_in_chosen_workspace(
+                    directory,
+                    chosen.into_workspace_resolution(),
+                    LandedBy::Choice,
+                )
             }
         }
     }
 
     /// Opens the Landing in `workspace`, one of the Server's the Landing stands
     /// on.
-    pub(super) fn land_in_workspace(&mut self, workspace: Workspace) -> ApplicationTransition {
+    pub(super) fn land_in_workspace(
+        &mut self,
+        workspace: Workspace,
+        landed_by: LandedBy,
+    ) -> ApplicationTransition {
         let request = self.workspace_landing_request(self.state.model.landing_origin(), &workspace);
-        self.land_in_chosen_workspace(workspace, request)
+        self.land_in_chosen_workspace(workspace, request, landed_by)
+    }
+
+    /// Has the Client's own Server remember the Workspace the Landing now
+    /// stands in, where the reader chose it, after what the event just taken
+    /// asks.
+    fn remember_landed(&mut self, landed_by: LandedBy) {
+        if landed_by == LandedBy::Choice {
+            self.remember_on_landing(ReaderAct::RememberLandingWorkspace);
+        }
+    }
+
+    fn remember_on_landing(&mut self, act: ReaderAct) {
+        let remembering = application_transition(self.state.apply_reader(act).transition);
+        if remembering != ApplicationTransition::Continue {
+            self.state.asked_again.push(remembering);
+        }
     }
 
     /// Opens the Workspace Picker for the next Session to begin in what is
@@ -9414,6 +9457,7 @@ impl Application {
         &mut self,
         workspace: Workspace,
         request: ResolveWorkspaceRequest,
+        landed_by: LandedBy,
     ) -> ApplicationTransition {
         let ApplicationTransition::DetachSession = self.open_landing() else {
             unreachable!("opening the landing lets go of the session being left");
@@ -9429,12 +9473,17 @@ impl Application {
             self.state.landing_unresolved = false;
             let listed = self.state.model.workspace_as_listed(workspace);
             self.state.adopt_context(listed);
+            self.remember_landed(landed_by);
             return ApplicationTransition::DetachSession;
         }
         let request_id = self
             .state
             .begin_workspace_resolution(WorkspaceResolutionSurface::WorkspacePicker);
-        self.state.chosen_workspace = Some((request_id, workspace));
+        self.state.chosen_workspace = Some(ChosenWorkspace {
+            request_id,
+            workspace,
+            landed_by,
+        });
         ApplicationTransition::DetachSessionAndResolveWorkspace {
             origin: self.state.model.landing_origin().clone(),
             request_id,

@@ -19,6 +19,7 @@ use std::time::Duration;
 use rune::{TextEdit, Tx};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::forge_guidance::GuidanceAction;
+use shaman_client_model::landing::LandedBy;
 use shaman_client_model::pull_request_work::{
     ActionPlan, CheckoutDestination, LandInCheckout, LinkAct, LinkKey, WorkAnswer, WorkField,
     WorkOutcome, WorkSheet,
@@ -511,7 +512,7 @@ impl Window {
                 if origin != *self.model.landing_origin() {
                     self.move_landing(origin);
                 }
-                self.land_in_chosen_workspace(workspace, request);
+                self.land_in_chosen_workspace(workspace, request, LandedBy::Beginning);
                 self.focus_main_foot(tx);
             }
         }

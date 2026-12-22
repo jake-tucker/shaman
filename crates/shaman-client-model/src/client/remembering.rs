@@ -1,0 +1,61 @@
+//! What was chosen on the Landing, handed to the Client's own Server to
+//! remember and heard from it as the Client opens (ADR-0129).
+
+use shaman_protocol::{LandingChoice, LandingMachine, LandingMemory, LandingWorkspace, Origin};
+
+use super::ClientModel;
+
+impl ClientModel {
+    /// `origin` as a machine the Landing is remembered on. `None` for a Remote
+    /// this machine is no longer paired with.
+    pub(crate) fn landing_machine(&self, origin: &Origin) -> Option<LandingMachine> {
+        match origin.remote_name() {
+            None => Some(LandingMachine::ThisMachine),
+            Some(name) => self
+                .remotes
+                .named(name)
+                .map(|remote| LandingMachine::Remote {
+                    fingerprint: remote.fingerprint.clone(),
+                }),
+        }
+    }
+
+    /// Remembers the machine the Landing stands on, as the one last chosen,
+    /// answering what its own Server is to be told.
+    pub(crate) fn remember_landing_machine(&mut self) -> Option<LandingChoice> {
+        let machine = self.landing_machine(&self.landing_origin)?;
+        Some(self.remember_landing(LandingChoice::Machine(machine)))
+    }
+
+    /// Remembers the Workspace the Landing stands in, as the one last chosen
+    /// on its machine, answering what its own Server is to be told.
+    pub(crate) fn remember_landing_workspace(&mut self) -> Option<LandingChoice> {
+        let machine = self.landing_machine(&self.landing_origin)?;
+        let workspace = self.landing.workspace();
+        let choice = LandingChoice::Workspace(LandingWorkspace {
+            machine,
+            workspace_id: workspace.id.clone(),
+            path: workspace.path.clone(),
+        });
+        Some(self.remember_landing(choice))
+    }
+
+    fn remember_landing(&mut self, choice: LandingChoice) -> LandingChoice {
+        self.remembered.choose(choice.clone());
+        choice
+    }
+
+    /// Takes what the Client's own Server remembers was chosen on the Landing.
+    /// It is read once, as the Client opens.
+    pub(crate) fn hear_landing_memory(&mut self, memory: LandingMemory) {
+        if self.remembered.hear(memory) {
+            self.clear_mismatched_landing_posture();
+        }
+    }
+
+    /// The Client's own Server could not remember what was chosen on the
+    /// Landing, for `error`. The choice stands in this Client.
+    pub(crate) fn landing_choice_not_remembered(&mut self, error: &str) {
+        self.say_at_landing(format!("Your choice won't be remembered: {error}"));
+    }
+}

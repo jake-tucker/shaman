@@ -1,8 +1,8 @@
 //! The Agent Selection, as the model sequences it over what the Client holds.
 
 use shaman_protocol::{
-    AgentSelection, AgentSelectionOperationId, LandingChoice, LandingMemory, Origin,
-    ProviderCapabilities, ProviderId,
+    AgentSelection, AgentSelectionOperationId, LandingChoice, Origin, ProviderCapabilities,
+    ProviderId,
 };
 
 use super::ClientModel;
@@ -216,19 +216,5 @@ impl ClientModel {
                 None
             }
         }
-    }
-
-    /// Takes what the Client's own Server remembers was chosen on the Landing.
-    /// It is read once, as the Client opens.
-    pub(crate) fn hear_landing_memory(&mut self, memory: LandingMemory) {
-        if self.remembered.hear(memory) {
-            self.clear_mismatched_landing_posture();
-        }
-    }
-
-    /// The Client's own Server could not remember what was chosen on the
-    /// Landing, for `error`. The choice stands in this Client.
-    pub(crate) fn landing_choice_not_remembered(&mut self, error: &str) {
-        self.say_at_landing(format!("Your choice won't be remembered: {error}"));
     }
 }

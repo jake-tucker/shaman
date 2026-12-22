@@ -22,13 +22,13 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         AgentSelection, AutoSettle, ChildDirectory, DirectoryListing, DirectorySourceControl,
-        EffectiveSettings, ListDirectoryRequest, ModelAvailability, ModelCatalog, ModelId, Origin,
-        ProviderCatalogStatus, ProviderId, ProviderModelCatalog, RepositoryId, ResolvedWorkspace,
-        Session, SessionId, SessionListItem, SessionStatus, SessionSummary, SessionTimestamp,
-        SidebarSettings, SidebarVisibility, SkillCatalog, SkillCatalogCapabilities,
-        SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, SkillPromptDelivery,
-        Workspace, WorkspaceListing, WorkspaceListingRevision, WorkspacePaths,
-        WorkspaceUnavailability,
+        EffectiveSettings, LandingChoice, LandingMachine, LandingWorkspace, ListDirectoryRequest,
+        ModelAvailability, ModelCatalog, ModelId, Origin, ProviderCatalogStatus, ProviderId,
+        ProviderModelCatalog, RepositoryId, ResolvedWorkspace, Session, SessionId, SessionListItem,
+        SessionStatus, SessionSummary, SessionTimestamp, SidebarSettings, SidebarVisibility,
+        SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest, SkillCatalogStatus,
+        SkillDescriptor, SkillId, SkillPromptDelivery, Workspace, WorkspaceListing,
+        WorkspaceListingRevision, WorkspacePaths, WorkspaceUnavailability,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, DirectoryListingId,
@@ -1177,6 +1177,17 @@ fn the_answer_fills_in_the_landing_beneath_the_draft_written_while_it_waited() {
         answer_workspace_resolution(&mut application, resolution),
         ApplicationTransition::Continue,
         "the landing is already open, so the answer has no session to let go of"
+    );
+    assert_eq!(
+        application.take_asked_again(),
+        [ApplicationTransition::RememberLandingChoice(
+            LandingChoice::Workspace(LandingWorkspace {
+                machine: LandingMachine::ThisMachine,
+                workspace_id: shaman::protocol::WorkspaceId::directory(&atlas),
+                path: atlas.clone(),
+            })
+        )],
+        "the workspace chosen is remembered"
     );
 
     let landing = rendered_application_rows_at(&application, 120, 20).join("\n");

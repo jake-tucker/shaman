@@ -347,6 +347,13 @@ pub enum ReaderAct {
     },
     /// Turn the Client toward another Server.
     MoveLanding(Origin),
+    /// The machine the Landing stands on is the one the reader just chose in
+    /// a list of machines, which its own Server is to remember.
+    RememberLandingMachine,
+    /// The Workspace the Landing stands in is the one the reader just chose
+    /// ([`LandedBy::Choice`](crate::landing::LandedBy::Choice)), which its own
+    /// Server is to remember.
+    RememberLandingWorkspace,
     /// The Landing's Worktree intent was left behind by where the reader now
     /// works.
     LeaveWorktreeIntent,
@@ -739,6 +746,13 @@ impl Applied {
                 ClientTransition::UpdateAgentSelection { session, request }
             }
         })
+    }
+
+    fn remembering(choice: Option<LandingChoice>) -> Self {
+        Self::asking(choice.map_or(
+            ClientTransition::Continue,
+            ClientTransition::RememberLandingChoice,
+        ))
     }
 
     fn releasing(released: Option<ProvisionalSession>) -> Self {
@@ -1300,6 +1314,12 @@ impl ClientModel {
                 let applied = self.move_landing(origin);
                 self.note_left_behind_attachments(&applied.left_behind.in_draft);
                 applied
+            }
+            ReaderAct::RememberLandingMachine => {
+                Applied::remembering(self.remember_landing_machine())
+            }
+            ReaderAct::RememberLandingWorkspace => {
+                Applied::remembering(self.remember_landing_workspace())
             }
             ReaderAct::LeaveWorktreeIntent => Applied::releasing(self.leave_worktree_intent()),
             ReaderAct::MoveTo {

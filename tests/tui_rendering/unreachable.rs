@@ -1700,7 +1700,10 @@ fn opening_an_unheld_session_of_an_unreachable_remote_waits_and_reattaches_when_
         })
         .expect("take studio answering after reader left");
     assert!(
-        application.take_asked_again().is_empty(),
+        !application
+            .take_asked_again()
+            .iter()
+            .any(|ask| matches!(ask, ApplicationTransition::AttachSession(_))),
         "leaving a waiting Session cancels automatic reopen on recovery"
     );
 }

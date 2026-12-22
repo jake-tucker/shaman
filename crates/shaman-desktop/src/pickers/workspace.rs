@@ -8,6 +8,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, MenuItem, Spinner, conte
 use shaman_client_model::chord::{Chord as ModelChord, Key as ModelKey};
 use shaman_client_model::destination::DestinationPurpose;
 use shaman_client_model::directory_browser::DirectoryBrowserProvenance;
+use shaman_client_model::landing::LandedBy;
 use shaman_client_model::workspace_picker::{
     DescriptionEdit, WorkspacePickerChoice, WorkspacePickerRowKind,
 };
@@ -705,7 +706,7 @@ impl Window {
                         .model
                         .landing()
                         .workspace_request(self.model.landing_origin(), &workspace);
-                    self.land_in_chosen_workspace(workspace, request);
+                    self.land_in_chosen_workspace(workspace, request, LandedBy::Choice);
                 }
                 DestinationPurpose::Move { session } => {
                     let request = self

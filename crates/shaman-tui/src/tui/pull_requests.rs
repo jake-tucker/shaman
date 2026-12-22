@@ -13,6 +13,7 @@ use crossterm::event::{
     Event as InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::layout::Position;
+use shaman_client_model::landing::LandedBy;
 use shaman_client_model::pull_request_work::{
     ACTIONS, ActionPlan, CheckoutDestination, LandInCheckout, LinkAct, LinkKey, PullRequestWork,
     RunStanding, WorkField, WorkOutcome, WorkSheet,
@@ -730,7 +731,7 @@ impl Application {
                     request,
                 } = *land;
                 self.land_on(origin, |app| {
-                    app.land_in_chosen_workspace(workspace, request)
+                    app.land_in_chosen_workspace(workspace, request, LandedBy::Beginning)
                 })
             }
         }

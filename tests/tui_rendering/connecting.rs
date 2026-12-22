@@ -13,11 +13,12 @@ use ratatui::style::Color;
 use shaman::{
     managed_client::ManagedEvent,
     protocol::{
-        AgentSelection, InvitePreview, ModelAvailability, ModelCatalog, ModelId, Origin,
-        PeerGrantPreset, PreparedInvite, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
-        RedeemInviteRequest, Relay, RelayListing, RelayState, Remote, RemoteHealth, RemoteRemoval,
-        RemoteStatus, Session, SessionCreated, SessionId, SessionListItem, SessionReference,
-        SessionStatus, SessionSummary, SessionTimestamp, UnreachableReason, Way, Workspace,
+        AgentSelection, InvitePreview, LandingChoice, LandingMachine, ModelAvailability,
+        ModelCatalog, ModelId, Origin, PeerGrantPreset, PreparedInvite, ProviderCatalogStatus,
+        ProviderId, ProviderModelCatalog, RedeemInviteRequest, Relay, RelayListing, RelayState,
+        Remote, RemoteHealth, RemoteRemoval, RemoteStatus, Session, SessionCreated, SessionId,
+        SessionListItem, SessionReference, SessionStatus, SessionSummary, SessionTimestamp,
+        UnreachableReason, Way, Workspace,
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, ConnectRequest,
@@ -748,32 +749,7 @@ fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition 
 
 fn application_looking_at_studio() -> Application {
     let mut application = super::support::access_application();
-    hear_remotes(&mut application, vec![studio_remote()]);
-    type_terminal_text(&mut application, "/connect");
-    press(&mut application, KeyCode::Enter);
-    application
-        .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
-        .unwrap();
-    application
-        .handle_event(ApplicationEvent::RemoteProbed {
-            name: "studio".to_owned(),
-            result: Ok(RemoteHealth {
-                protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
-                status: RemoteStatus::Available,
-                unreachable: None,
-                wrong_pin: false,
-                host: None,
-            }),
-        })
-        .unwrap();
-    press(&mut application, KeyCode::Down);
-    assert_eq!(
-        press(&mut application, KeyCode::Enter),
-        ApplicationTransition::MoveLanding {
-            origin: Origin::Remote("studio".to_owned()),
-            catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
-        }
-    );
+    turn_to_studio(&mut application);
     application
 }
 
@@ -851,6 +827,15 @@ pub(super) fn turn_to(application: &mut Application, name: &str) {
             origin: Origin::Remote(name.to_owned()),
             catalog_origins: HashSet::from([Origin::Remote(name.to_owned())]),
         }
+    );
+    assert_eq!(
+        application.take_asked_again(),
+        [ApplicationTransition::RememberLandingChoice(
+            LandingChoice::Machine(LandingMachine::Remote {
+                fingerprint: studio_remote().fingerprint,
+            })
+        )],
+        "the machine chosen is remembered"
     );
 }
 

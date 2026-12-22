@@ -1637,6 +1637,14 @@ fn a_pull_request_is_checked_out_from_the_worktree_selector_and_begun_on() {
     assert_eq!(surface, WorkspaceResolutionSurface::WorkspacePicker);
     assert_eq!(request.path, directory);
     resolve(&mut desk, &transition, &directory);
+    assert!(
+        !desk
+            .app
+            .take_asked_again()
+            .iter()
+            .any(|ask| matches!(ask, ApplicationTransition::RememberLandingChoice(_))),
+        "where it is checked out is not where the reader chose to begin"
+    );
     let frame = desk.frame(WIDE);
     assert_shows(
         &frame,

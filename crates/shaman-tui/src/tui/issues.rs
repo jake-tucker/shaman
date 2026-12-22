@@ -26,6 +26,7 @@ use shaman_client_model::{
         ActiveSession, InspectorItem, IssueAt, IssuesBrowser, IssuesFocus, IssuesOutcome,
         IssuesSheet, StartFromIssue, TextField,
     },
+    landing::LandedBy,
 };
 
 pub use shaman_client_model::issues::{IssuesAnswer, IssuesAsk};
@@ -1058,7 +1059,7 @@ impl Application {
             return beginning;
         };
         let landed = self.land_on(start.origin.clone(), |app| {
-            app.land_in_workspace(workspace.clone())
+            app.land_in_workspace(workspace.clone(), LandedBy::Beginning)
         });
         self.state.model.begin_from_issue(start);
         landed

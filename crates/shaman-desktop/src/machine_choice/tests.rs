@@ -7,7 +7,9 @@ use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
-use shaman_protocol::{Origin, PeerCapability, PeerGrant, PostureCeiling, RemoteStatus};
+use shaman_protocol::{
+    LandingChoice, LandingMachine, Origin, PeerCapability, PeerGrant, PostureCeiling, RemoteStatus,
+};
 
 use super::machine_key;
 use crate::fixtures;
@@ -15,7 +17,7 @@ use crate::landing::MACHINE_KEY;
 use crate::run::{Ask, Desktop, OwnAnswer, OwnRequest};
 use crate::testing::{
     Opened, Opening, a11y_node, a11y_states, asked, element, find, hand, hand_own, land, opens_in,
-    press, rect, running, server, text_of, within,
+    press, rect, remembered, running, server, text_of, within,
 };
 use crate::window::Window;
 
@@ -212,6 +214,26 @@ fn refused_on_its_row(rt: &Runtime<Window>, name: &str, why: &str) {
     assert!(!said.contains("version"), "{said}");
     assert!(rt.state.choosing_machine_at_the_landing(), "the list stays");
     assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
+}
+
+#[test]
+fn a_machine_chosen_is_remembered_even_where_the_landing_already_stands_on_it() {
+    let (mut rt, mut replies) = told(&[("studio", RemoteStatus::Available)]);
+    for (origin, machine) in [
+        (Origin::Local, LandingMachine::ThisMachine),
+        (
+            studio(),
+            LandingMachine::Remote {
+                fingerprint: "studio-fp".to_owned(),
+            },
+        ),
+    ] {
+        connect(&mut rt);
+        asked(&mut replies);
+        press(&mut rt, &machine_key(&origin));
+        settle(&mut rt);
+        assert_eq!(remembered(&mut replies), [LandingChoice::Machine(machine)]);
+    }
 }
 
 #[test]

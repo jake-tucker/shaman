@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{Color, Key, KeyEvent, Mods, Runtime};
+use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::forge_media::ForgeMediaBytes;
 use shaman_client_model::issues::{IssuesAsk, IssuesRequest};
 use shaman_client_runtime::{Replies, RuntimeEvent};
@@ -114,6 +115,9 @@ impl Desk {
                 Ask::Runtime(RuntimeRequest::Issues(ask)) => asks.push(ask),
                 Ask::Runtime(RuntimeRequest::PullRequestStatuses(ask)) => statuses.push(ask),
                 Ask::Runtime(other) => self.others.push(other),
+                Ask::Model(ClientTransition::RememberLandingChoice(choice)) => {
+                    panic!("where an issue begins is not remembered: {choice:?}")
+                }
                 _ => {}
             }
         }

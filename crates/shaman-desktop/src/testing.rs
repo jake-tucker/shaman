@@ -413,6 +413,21 @@ pub(crate) fn hand(rt: &mut Runtime<Window>, event: shaman_client_runtime::Runti
     land(rt, handed(event));
 }
 
+/// What the window has had its own Server remember of the Landing since its asks were last read, which this reads.
+pub(crate) fn remembered(
+    replies: &mut shaman_client_runtime::Replies<crate::run::Desktop>,
+) -> Vec<shaman_protocol::LandingChoice> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            crate::run::Ask::Model(
+                shaman_client_model::entrance::ClientTransition::RememberLandingChoice(choice),
+            ) => Some(choice),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Everything the window asked of its run since this was last asked, in the order it asked.
 pub(crate) fn asked(
     replies: &mut shaman_client_runtime::Replies<crate::run::Desktop>,

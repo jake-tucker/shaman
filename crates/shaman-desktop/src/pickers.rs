@@ -21,6 +21,7 @@ use shaman_client_model::entrance::{
     SemanticSessionCommand,
 };
 use shaman_client_model::keys::FocusedSurface;
+use shaman_client_model::landing::LandedBy;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_model::worktree_picker::{WorktreeChoice, WorktreeRemovalAsk};
 use shaman_client_runtime::{RuntimeRequest, owed};
@@ -674,11 +675,12 @@ impl Window {
         owed::owed(applied)
     }
 
-    /// Lands in `workspace`, showing it immediately beside a Spinner while its Server resolves `request`.
+    /// Lands in `workspace`, as `landed_by` says, showing it immediately beside a Spinner while its Server resolves `request`.
     pub(super) fn land_in_chosen_workspace(
         &mut self,
         workspace: Workspace,
         request: ResolveWorkspaceRequest,
+        landed_by: LandedBy,
     ) {
         self.close_pickers_and_focus_composer();
         let mut asks = self.leave_for_landing();
@@ -689,10 +691,12 @@ impl Window {
             let place = self.model.workspace_as_listed(workspace);
             self.resolution.landed();
             self.adopt_resolved_landing(place);
+            let asks = self.remember_landed(landed_by);
+            self.reply(asks);
             self.show_draft();
             return;
         }
-        let request_id = self.resolution.begin_workspace_choice(workspace);
+        let request_id = self.resolution.begin_workspace_choice(workspace, landed_by);
         asks.push(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             origin: self.model.landing_origin().clone(),
             surface: WorkspaceResolutionSurface::WorkspacePicker,
@@ -708,7 +712,7 @@ impl Window {
     pub(super) fn land_in_chosen_directory(&mut self, chosen: ChosenDirectory) {
         let workspace = Workspace::directory(chosen.path.clone());
         let request = chosen.into_workspace_resolution();
-        self.land_in_chosen_workspace(workspace, request);
+        self.land_in_chosen_workspace(workspace, request, LandedBy::Choice);
     }
 
     /// Lands in a Worktree chosen in the Worktree Selector (either arming a new-Worktree intent or resolving an

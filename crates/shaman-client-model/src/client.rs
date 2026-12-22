@@ -76,6 +76,9 @@ mod landing_agent_tests;
 mod losing;
 mod pull_request_work;
 mod questionnaires;
+mod remembering;
+#[cfg(test)]
+mod remembering_tests;
 mod selecting;
 mod sequences;
 mod server;

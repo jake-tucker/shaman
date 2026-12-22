@@ -349,9 +349,10 @@ fn where_the_window_opens_is_asked_again_as_the_landing_comes_back_unanswered() 
 fn a_workspace_still_being_read_survives_a_session_opened_and_not_beginning_anew_there() {
     let (mut rt, mut replies, _) = apart(&Origin::Local);
     rt.update(|window, _| {
-        window
-            .resolution
-            .begin_workspace_choice(fixtures::session().workspace);
+        window.resolution.begin_workspace_choice(
+            fixtures::session().workspace,
+            shaman_client_model::landing::LandedBy::Choice,
+        );
     });
     let lets_go = |replies: &mut Replies<Desktop>| {
         asked(replies).iter().any(|ask| {
