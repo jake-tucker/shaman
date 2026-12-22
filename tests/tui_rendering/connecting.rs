@@ -58,7 +58,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
         .unwrap();
 
     let picker = rendered_application_rows(&application).join("\n");
-    assert!(picker.contains("Local"));
+    assert!(picker.contains("This machine"));
     assert!(picker.contains("studio  Available"));
 
     press(&mut application, KeyCode::Down);
@@ -71,11 +71,11 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
     );
 
     let landing = rendered_application_rows(&application).join("\n");
-    assert!(!landing.contains("Paired remotes"));
-    assert!(landing.contains("studio · ."), "{landing}");
+    assert!(!landing.contains("Begin on"));
+    assert!(landing.contains("On studio · ."), "{landing}");
     let rows = landing.lines().collect::<Vec<_>>();
     let composer_bottom = rows.iter().position(|row| row.contains('└')).unwrap();
-    assert_eq!(rows[composer_bottom + 1].trim(), "studio · .");
+    assert_eq!(rows[composer_bottom + 1].trim(), "On studio · .");
     assert!(!rows.last().unwrap().contains("studio"));
     type_terminal_text(&mut application, "draft");
     application
@@ -89,7 +89,7 @@ fn choosing_a_remote_names_it_beside_the_workspace_on_landing_and_in_the_session
         let rendered = compact.join("\n");
         assert!(rendered.contains("draft"), "{rendered}");
         assert!(rendered.contains("refused"), "{rendered}");
-        assert!(rendered.contains("studio · ."), "{rendered}");
+        assert!(rendered.contains("On studio · ."), "{rendered}");
     }
 
     application
@@ -465,7 +465,7 @@ fn choosing_the_current_landing_only_closes_the_picker() {
     assert!(
         !rendered_application_rows(&application)
             .join("\n")
-            .contains("Paired remotes")
+            .contains("Begin on")
     );
 }
 
@@ -801,17 +801,40 @@ fn open_connect(application: &mut Application) {
 }
 
 pub(super) fn turn_to_studio(application: &mut Application) {
+    turn_to(application, "studio");
+}
+
+/// Has `application` told of studio, and of no other Remote.
+pub(super) fn hear_studio(application: &mut Application) {
     if !application.client_model().access_reading().ready {
         crate::support::drawn::access_snapshot(application);
     }
     hear_remotes(application, vec![studio_remote()]);
-    open_connect(application);
+}
+
+/// Answers `/connect`'s own asking, with studio alone.
+pub(super) fn list_studio(application: &mut Application) {
     application
         .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
         .unwrap();
+}
+
+pub(super) fn turn_to(application: &mut Application, name: &str) {
+    let named = || Remote {
+        name: name.to_owned(),
+        ..studio_remote()
+    };
+    if !application.client_model().access_reading().ready {
+        crate::support::drawn::access_snapshot(application);
+    }
+    hear_remotes(application, vec![named()]);
+    open_connect(application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![named()]))
+        .unwrap();
     application
         .handle_event(ApplicationEvent::RemoteProbed {
-            name: "studio".to_owned(),
+            name: name.to_owned(),
             result: Ok(RemoteHealth {
                 protocol_version: Some(shaman::protocol::PROTOCOL_VERSION),
                 status: RemoteStatus::Available,
@@ -825,9 +848,125 @@ pub(super) fn turn_to_studio(application: &mut Application) {
     assert_eq!(
         press(application, KeyCode::Enter),
         ApplicationTransition::MoveLanding {
+            origin: Origin::Remote(name.to_owned()),
+            catalog_origins: HashSet::from([Origin::Remote(name.to_owned())]),
+        }
+    );
+}
+
+/// Opens `/connect` with studio reading `status` and chooses it.
+fn choose_studio_reading(
+    application: &mut Application,
+    status: RemoteStatus,
+) -> ApplicationTransition {
+    let remote = Remote {
+        status,
+        ..studio_remote()
+    };
+    hear_remotes(application, vec![remote.clone()]);
+    open_connect(application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![remote]))
+        .unwrap();
+    press(application, KeyCode::Down);
+    press(application, KeyCode::Enter)
+}
+
+/// A Remote out of reach is chosen like any other: the Landing goes there and
+/// says so.
+#[test]
+fn a_remote_that_cannot_be_reached_can_be_begun_on() {
+    let mut application = super::support::access_application();
+    assert_eq!(
+        choose_studio_reading(&mut application, RemoteStatus::Unavailable),
+        ApplicationTransition::MoveLanding {
             origin: Origin::Remote("studio".to_owned()),
             catalog_origins: HashSet::from([Origin::Remote("studio".to_owned())]),
         }
+    );
+    let studio = Origin::Remote("studio".to_owned());
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            origin: studio.clone(),
+            event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_millis(5),
+                unreachable: None,
+            }),
+        })
+        .unwrap();
+    application
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(studio))
+        .unwrap();
+    let landing = rendered_application_rows(&application).join("\n");
+    assert!(landing.contains("On studio · "), "{landing}");
+    assert!(landing.contains("studio is unreachable"), "{landing}");
+}
+
+/// A Remote whose Pairing ended, or that one side is too old to speak with, is
+/// refused over the list, which says why; the Landing stays, and the next key
+/// takes the refusal away.
+#[test]
+fn a_remote_ended_or_too_old_is_refused_where_it_was_chosen() {
+    for (status, why) in [
+        (RemoteStatus::Revoked, "studio removed this machine."),
+        (RemoteStatus::Behind, "studio runs an older Shaman."),
+        (
+            RemoteStatus::Ahead,
+            "Update Shaman on this machine to reach studio.",
+        ),
+    ] {
+        let mut application = super::support::access_application();
+        assert_eq!(
+            choose_studio_reading(&mut application, status),
+            ApplicationTransition::Continue,
+            "{status:?}"
+        );
+        let refused = rendered_application_rows_at(&application, 120, 30).join("\n");
+        assert!(refused.contains("Begin on"), "the list stays: {refused}");
+        assert!(refused.contains("This machine [current]"), "{refused}");
+        assert!(refused.contains(why), "{status:?}: {refused}");
+        assert!(!refused.contains("version"), "{refused}");
+        assert_eq!(application.client_model().landing_origin(), &Origin::Local);
+
+        press(&mut application, KeyCode::Up);
+        press(&mut application, KeyCode::Esc);
+        let landing = rendered_application_rows(&application).join("\n");
+        assert!(!landing.contains("Begin on"), "{landing}");
+    }
+}
+
+/// The list opens at the machine the Landing stands on and marks it, and
+/// choosing it out of a Session shows the Landing without moving it.
+#[test]
+fn choosing_the_machine_begun_on_already_leaves_a_session_for_the_landing() {
+    let mut application = application_looking_at_studio();
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            navigable_session_snapshot(SessionId::new(), std::path::Path::new("."), 1),
+        ))
+        .unwrap();
+    open_connect(&mut application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
+        .unwrap();
+    let picker = rendered_application_rows(&application);
+    let row = |named: &str| {
+        picker
+            .iter()
+            .find(|row| row.contains(named))
+            .unwrap_or_else(|| panic!("{named}: {picker:#?}"))
+    };
+    assert!(row("studio  ").contains("› studio"), "{picker:#?}");
+    assert!(row("studio  ").contains("[current]"), "{picker:#?}");
+    assert!(!row("This machine").contains("[current]"), "{picker:#?}");
+
+    press(&mut application, KeyCode::Enter);
+    let landing = rendered_application_rows(&application).join("\n");
+    assert!(landing.contains("On studio · ."), "{landing}");
+    assert_eq!(
+        application.client_model().landing_origin(),
+        &Origin::Remote("studio".to_owned())
     );
 }
 
@@ -1516,7 +1655,7 @@ fn successful_redemption_opens_the_paired_remote_picker() {
         .unwrap();
 
     let picker = rendered_application_rows(&application).join("\n");
-    assert!(picker.contains("Paired remotes"));
+    assert!(picker.contains("Begin on"));
     assert!(picker.contains("studio  Available"));
 }
 
@@ -1693,7 +1832,7 @@ fn connect_is_semantic_and_an_empty_remote_listing_still_opens_the_picker() {
     type_terminal_text(&mut application, "/connect");
     let completion = rendered_application_rows(&application).join("\n");
     assert!(completion.contains("/connect"));
-    assert!(completion.contains("Choose a remote"));
+    assert!(completion.contains("Begin on machine"));
     assert_eq!(SemanticCommandId::ConnectOpen.as_str(), "connect.open");
     assert_eq!(
         press(&mut application, KeyCode::Enter),
@@ -1705,8 +1844,8 @@ fn connect_is_semantic_and_an_empty_remote_listing_still_opens_the_picker() {
         .expect("open the remote picker for an empty remote listing");
 
     let picker = rendered_application_rows(&application).join("\n");
-    assert!(picker.contains("Paired remotes"), "{picker}");
-    assert!(picker.contains("Local"), "{picker}");
+    assert!(picker.contains("Begin on"), "{picker}");
+    assert!(picker.contains("This machine"), "{picker}");
     assert!(!picker.contains("Paste invite"), "{picker}");
     assert!(picker.contains("a pair another"), "{picker}");
 }
@@ -1786,7 +1925,7 @@ fn removing_a_remote_takes_two_presses_and_says_the_remote_answered() {
 
     hear_remotes(&mut application, vec![]);
     let settled = rendered_application_rows(&application).join("\n");
-    assert!(settled.contains("Paired remotes"), "{settled}");
+    assert!(settled.contains("Begin on"), "{settled}");
     assert!(!settled.contains("studio  Available"), "{settled}");
     assert!(settled.contains("Removed studio"), "{settled}");
 
@@ -3074,7 +3213,7 @@ fn a_withdrawal_after_closing_connect_still_reports_unconfirmed_cleanup() {
         }))
         .unwrap();
     let landing = rendered_application_rows(&application).join("\n");
-    assert!(!landing.contains("Paired remotes"), "{landing}");
+    assert!(!landing.contains("Begin on"), "{landing}");
     assert!(landing.contains("may still allow"), "{landing}");
     assert!(
         application

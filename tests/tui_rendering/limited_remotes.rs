@@ -141,7 +141,7 @@ fn a_remote_that_limits_nothing_is_worked_with_as_ever() {
     for grant in [None, Some(PeerGrantPreset::Full.grant())] {
         let mut application = looking_at(grant);
         let landing = said(&application, (140, 40));
-        assert!(landing.contains("studio · ."), "{landing}");
+        assert!(landing.contains("On studio · ."), "{landing}");
         assert!(landing.contains("Type a prompt"), "{landing}");
         open_session(
             &mut application,
@@ -545,7 +545,7 @@ fn moving_the_landing_to_a_remote_whose_directories_are_not_read_asks_for_none()
     key(&mut application, KeyCode::Enter);
     let landing = said(&application, (140, 40));
     assert!(
-        landing.contains("studio · Choose a workspace to start a session"),
+        landing.contains("On studio · Choose a workspace to start a session"),
         "{landing}"
     );
 
@@ -592,7 +592,7 @@ fn a_landing_refused_as_it_was_being_resolved_is_resolved_once_that_is_allowed_a
             .expect("hear it is refused");
     }
     assert!(
-        said(&application, (140, 40)).contains("studio · Choose a workspace to start a session")
+        said(&application, (140, 40)).contains("On studio · Choose a workspace to start a session")
     );
 
     grants(&mut application, PeerGrantPreset::Full.grant());

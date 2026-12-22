@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 
+use shaman_client_model::remotes::why_not_begin_on;
 use uuid::Uuid;
 
 use crate::protocol::{
@@ -168,6 +169,20 @@ impl RemoteProbeStatus {
             RemoteStatus::Behind => Self::Behind,
             RemoteStatus::Ahead => Self::Ahead,
         }
+    }
+
+    /// The status it comes to, unless it is still being asked for.
+    fn known(&self) -> Option<RemoteStatus> {
+        Some(match self {
+            Self::Checking => return None,
+            Self::Available => RemoteStatus::Available,
+            Self::Behind => RemoteStatus::Behind,
+            Self::Ahead => RemoteStatus::Ahead,
+            Self::Unavailable(_) | Self::Unreachable(_) | Self::WrongPin => {
+                RemoteStatus::Unavailable
+            }
+            Self::Revoked => RemoteStatus::Revoked,
+        })
     }
 
     fn probed(health: RemoteHealth) -> Self {
@@ -1588,12 +1603,12 @@ impl ConnectOverlay {
     /// Whether the most recent explicit Check connectivity for `name` observed
     /// a mismatched server identity pin (attempt-scoped; never revoked).
     pub(super) fn checked_status(&self, name: &str) -> Option<RemoteStatus> {
-        match self.remote_statuses.get(name)? {
-            RemoteProbeStatus::Behind => Some(RemoteStatus::Behind),
-            RemoteProbeStatus::Ahead => Some(RemoteStatus::Ahead),
-            RemoteProbeStatus::Revoked => Some(RemoteStatus::Revoked),
-            _ => None,
-        }
+        self.remote_statuses.get(name)?.known().filter(|status| {
+            matches!(
+                status,
+                RemoteStatus::Behind | RemoteStatus::Ahead | RemoteStatus::Revoked
+            )
+        })
     }
     pub(super) fn checked_reason(&self, name: &str) -> Option<&UnreachableReason> {
         match self.remote_statuses.get(name)? {
@@ -1659,15 +1674,35 @@ impl ConnectOverlay {
         let ConnectOverlayState::RemotePicker { selected, .. } = self.state else {
             return None;
         };
-        if selected == 0 {
-            return Some(Origin::Local);
+        match self.offers.rows(&self.known_remotes).at(selected)? {
+            PickerRow::Local => Some(Origin::Local),
+            PickerRow::Remote(remote) => Some(Origin::Remote(remote.name.clone())),
+            PickerRow::Offer(_) => None,
         }
-        let remote = self.known_remotes.get(selected - 1)?;
-        matches!(
-            self.remote_statuses.get(&remote.name),
-            Some(RemoteProbeStatus::Available)
-        )
-        .then(|| Origin::Remote(remote.name.clone()))
+    }
+
+    /// Refuses the selected machine where the Landing can't be moved to it as
+    /// its row reads, saying why on the picker, which stays; answers whether
+    /// it did.
+    pub(super) fn refuse_to_begin_on_selected(&mut self) -> bool {
+        let Some(PickerRow::Remote(remote)) = self.selected_row() else {
+            return false;
+        };
+        let status = self
+            .remote_statuses
+            .get(&remote.name)
+            .and_then(RemoteProbeStatus::known)
+            .unwrap_or(remote.status);
+        let Some(why) = why_not_begin_on(&remote.name, status) else {
+            return false;
+        };
+        if let ConnectOverlayState::RemotePicker { note, .. } = &mut self.state {
+            *note = Some(PickerNote {
+                text: why,
+                failed: true,
+            });
+        }
+        true
     }
 }
 

@@ -1598,7 +1598,7 @@ fn remote_commands_open_local_controls_without_sending_a_prompt() {
         tap(&mut rt, Key::Enter);
         assert!(draft(&rt).is_empty());
         if command == SemanticCommandId::ConnectOpen {
-            assert!(rt.state.sidebar.choosing_scope);
+            assert!(rt.state.choosing_machine_in_the_sidebar());
         } else {
             assert!(rt.state.settings.is_open());
             assert_eq!(

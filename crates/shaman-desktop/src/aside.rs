@@ -1482,7 +1482,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
                 && window.model.open_approval().is_none()
                 && !window.model.subagent_picker().is_open()
                 && !window.sidebar.search.focused
-                && !window.sidebar.choosing_scope
+                && !window.choosing_scope_or_machine()
                 && window.sidebar.menu.is_none()
                 && window.sidebar.unreachable_menu.is_none()
             {

@@ -38,6 +38,7 @@ use crate::{
     entrance::Applied,
     issues::plain::one_line_within,
     pull_request_work::PullRequestLook,
+    remotes::THIS_MACHINE,
     submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
 };
 
@@ -747,8 +748,8 @@ pub enum LandingWait<'a> {
 /// Landing says them, which each Client draws in its own hand.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LandingReading<'a> {
-    /// The Remote the Landing stands on.
-    Remote(&'a str),
+    /// The machine the Landing stands on: this one, or a Remote.
+    Machine { origin: &'a Origin, label: String },
     /// The Workspace, by its presented root: the one the Landing stands in,
     /// or the one chosen while its Server resolves it.
     Workspace {
@@ -768,18 +769,23 @@ pub enum LandingReading<'a> {
     WorktreeIntent,
     /// Nowhere to begin a Session yet.
     ChooseWorkingCopy,
+    /// Nowhere to begin a Session until one of the Workspaces its Remote
+    /// lists is chosen ([`ClientModel::landing_stands_nowhere`]).
+    ChooseWorkspace,
 }
 
 impl LandingReading<'_> {
-    /// What a press on the reading opens, where it is a way in: the Remote
-    /// into `/connect`, the Workspace into the Workspace Picker, a Checkout
-    /// State read and a pending Worktree intent into the Worktree Selector,
-    /// and the subdirectory into the Directory Browser. The rest are not
-    /// choices.
+    /// What a press on the reading opens, where it is a way in: the machine
+    /// into `/connect`, the Workspace and the want of one into the Workspace
+    /// Picker, a Checkout State read and a pending Worktree intent into the
+    /// Worktree Selector, and the subdirectory into the Directory Browser. The
+    /// rest are not choices.
     pub fn press(&self) -> Option<SemanticCommandId> {
         match self {
-            Self::Remote(_) => Some(SemanticCommandId::ConnectOpen),
-            Self::Workspace { .. } => Some(SemanticCommandId::WorkspaceList),
+            Self::Machine { .. } => Some(SemanticCommandId::ConnectOpen),
+            Self::Workspace { .. } | Self::ChooseWorkspace => {
+                Some(SemanticCommandId::WorkspaceList)
+            }
             Self::Checkout(reading) => reading
                 .revision
                 .is_some()
@@ -950,10 +956,19 @@ impl ClientModel {
         )
     }
 
-    /// The readings beneath the Landing's composer, in order: the Remote the
-    /// Landing stands on, then the Workspace by its presented root. While the
-    /// Landing waits on a Workspace chosen, they name it alone, its Server yet
-    /// to answer, and while it waits to be told where it opens they name none.
+    /// Whether the Landing says which machine it stands on: while there is
+    /// another to choose, and whenever it stands on a Remote.
+    pub fn landing_says_its_machine(&self) -> bool {
+        *self.landing_origin() != Origin::Local || self.remotes().offers_machines()
+    }
+
+    /// The readings beneath the Landing's composer, in order: the machine the
+    /// Landing stands on, where it says so
+    /// ([`Self::landing_says_its_machine`]), then the Workspace by its
+    /// presented root, or the way to choose one where the Landing stands
+    /// nowhere. While the Landing waits on a Workspace chosen, they name it
+    /// alone, its Server yet to answer, and while it waits to be told where it
+    /// opens they name none.
     /// Otherwise they go on: `unavailable` where the Execution Directory cannot
     /// be worked in; the Worktree's Checkout State, where it has one; the
     /// subdirectory, while the Landing stands in one; and a pending Worktree
@@ -973,8 +988,17 @@ impl ClientModel {
             )
         };
         let mut readings = Vec::new();
-        if let Some(remote) = origin.remote_name() {
-            readings.push(LandingReading::Remote(remote));
+        if self.landing_says_its_machine() {
+            readings.push(LandingReading::Machine {
+                origin,
+                label: origin
+                    .remote_name()
+                    .map_or_else(|| THIS_MACHINE.to_owned(), |name| format!("On {name}")),
+            });
+        }
+        if self.landing_stands_nowhere() {
+            readings.push(LandingReading::ChooseWorkspace);
+            return readings;
         }
         if let Some(wait) = wait {
             if let LandingWait::Chosen(workspace) = wait {

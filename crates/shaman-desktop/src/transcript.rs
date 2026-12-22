@@ -217,7 +217,7 @@ impl Drawing {
 
 /// The pane: the open Session, what stands in its place while it is on its way or failed to open, or what to do while
 /// none is open. `version` names the styles the rows are drawn in, so a row drawn in other colours is drawn again.
-pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
+pub(crate) fn view(window: &Window, styles: &Styles, version: u64, layer: &mut Vec<El>) -> El {
     let kit = &styles.kit;
     let pane = col()
         .key("session")
@@ -231,7 +231,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, version: u64) -> El {
         // The first Prompt shows at once as the Provisional Session; before it, the Landing.
         return match window.model.provisional() {
             Some(claim) => crate::landing::provisional(window, claim, kit),
-            None => pane.child(crate::landing::view(window, kit)),
+            None => pane.child(crate::landing::view(window, kit, layer)),
         };
     }
     // On its way, and failed to open, the foot keeps the Subagent bar for a Subagent or the composer otherwise.

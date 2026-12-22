@@ -360,7 +360,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             && !window.model.subagent_picker().is_open()
             && !window.aside_focused
             && !window.sidebar.search.focused
-            && !window.sidebar.choosing_scope
+            && !window.choosing_scope_or_machine()
             && window.sidebar.menu.is_none()
             && window.sidebar.unreachable_menu.is_none()
         {

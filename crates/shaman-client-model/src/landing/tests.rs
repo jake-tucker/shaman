@@ -3,15 +3,18 @@
 //! claim's end and the Landing's move do to it.
 
 use shaman_protocol::{
-    CheckoutKind, CheckoutPreparationPlan, CheckoutRevision, PreparedCheckout, PromptDelivery,
-    Repository, RepositoryId, RepositoryLocation, SessionTimestamp, SourceControlAvailability,
-    SourceControlCapabilities,
+    CheckoutKind, CheckoutPreparationPlan, CheckoutRevision, PeerCapability, PreparedCheckout,
+    PromptDelivery, Remote, RemoteStatus, Repository, RepositoryId, RepositoryLocation,
+    SessionTimestamp, SourceControlAvailability, SourceControlCapabilities,
 };
 
 use super::*;
 use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
-    fixtures::{act, apply, intent, model, on_branch, root, studio, submit, write},
+    events::ManagedEvent,
+    fixtures::{
+        act, apply, intent, model, on_branch, own_lifecycle, paired, root, studio, submit, write,
+    },
     issues::StartFromIssue,
 };
 
@@ -248,17 +251,155 @@ fn the_readings_are_the_workspace_then_its_checkout_state_then_a_pending_intent(
 }
 
 #[test]
-fn a_remote_leads_and_a_workspace_resolving_is_named_alone() {
+fn the_machine_leads_and_a_workspace_resolving_is_named_alone() {
     let mut model = model();
     act(&mut model, ReaderAct::MoveLanding(studio()));
     let chosen = Workspace::directory(PathBuf::from("/studio/chosen"));
     let readings = model.landing_readings(Some(LandingWait::Chosen(&chosen)));
-    assert!(matches!(readings[0], LandingReading::Remote("studio")));
+    assert_eq!(readings[0], machine(&studio(), "On studio"));
     assert!(
         matches!(&readings[1], LandingReading::Workspace { workspace, .. } if workspace.path == chosen.path)
     );
     assert_eq!(readings[2], LandingReading::Resolving);
     assert_eq!(readings.len(), 3);
+}
+
+fn machine<'a>(origin: &'a Origin, label: &str) -> LandingReading<'a> {
+    LandingReading::Machine {
+        origin,
+        label: label.to_owned(),
+    }
+}
+
+fn hear(model: &mut ClientModel, statuses: &[(&str, RemoteStatus)]) {
+    let listed = statuses
+        .iter()
+        .map(|(name, status)| Remote {
+            status: *status,
+            ..paired(name, &format!("{name}-fp"))
+        })
+        .collect();
+    own_lifecycle(model, ManagedEvent::Remotes(listed));
+}
+
+#[test]
+fn the_machine_is_said_first_while_there_is_another_to_choose_whatever_the_landing_waits_on() {
+    let chosen = Workspace::directory(root().join("chosen"));
+    let mut bare = ResolvedWorkspace::directory(root().to_path_buf());
+    bare.execution_directory = None;
+    let mut gone = ResolvedWorkspace::directory(root().to_path_buf());
+    gone.execution_status = ExecutionDirectoryStatus::Unavailable {
+        reason: "gone".to_owned(),
+    };
+    for (stood, wait) in [
+        (in_a_repository(root(), root(), "main"), None),
+        (bare, None),
+        (gone, None),
+        (
+            ResolvedWorkspace::directory(root().to_path_buf()),
+            Some(LandingWait::Chosen(&chosen)),
+        ),
+        (
+            ResolvedWorkspace::directory(root().to_path_buf()),
+            Some(LandingWait::Opening),
+        ),
+    ] {
+        let mut model = model();
+        model.adopt_landing(stood);
+        let alone = model.landing_readings(wait).len();
+        assert!(
+            !matches!(
+                model.landing_readings(wait)[0],
+                LandingReading::Machine { .. }
+            ),
+            "with none paired there is nothing to say: {wait:?}"
+        );
+
+        // Out of reach is no less a choice; ended or too old to speak with is none.
+        for (status, said) in [
+            (RemoteStatus::Available, true),
+            (RemoteStatus::Unavailable, true),
+            (RemoteStatus::Revoked, false),
+            (RemoteStatus::Behind, false),
+            (RemoteStatus::Ahead, false),
+        ] {
+            hear(&mut model, &[("studio", status)]);
+            let readings = model.landing_readings(wait);
+            assert_eq!(
+                readings[0] == machine(&Origin::Local, "This machine"),
+                said,
+                "{status:?}: {readings:?}"
+            );
+            assert_eq!(readings.len(), alone + usize::from(said), "{status:?}");
+        }
+    }
+}
+
+#[test]
+fn a_landing_on_a_remote_says_so_though_none_is_left_to_choose() {
+    let mut model = model();
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    assert!(!model.remotes().offers_machines());
+    let readings = model.landing_readings(None);
+    assert_eq!(readings[0], machine(&studio(), "On studio"));
+    assert_eq!(readings[0].press(), Some(SemanticCommandId::ConnectOpen));
+}
+
+#[test]
+fn a_landing_that_stands_nowhere_says_its_machine_and_to_choose_a_workspace() {
+    let mut model = model();
+    let mut studio_alone = paired("studio", "studio-fp");
+    studio_alone.capabilities = Some(vec![PeerCapability::SessionsRead]);
+    own_lifecycle(&mut model, ManagedEvent::Remotes(vec![studio_alone]));
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    let readings = model.landing_readings(None);
+    assert_eq!(
+        readings,
+        [
+            machine(&studio(), "On studio"),
+            LandingReading::ChooseWorkspace
+        ]
+    );
+    assert_eq!(readings[1].press(), Some(SemanticCommandId::WorkspaceList));
+}
+
+#[test]
+fn a_choice_of_machine_keeps_the_words_and_drops_what_was_the_other_machines() {
+    let mut model = model();
+    hear(&mut model, &[("studio", RemoteStatus::Available)]);
+    model.adopt_landing(in_a_repository(root(), root(), "main"));
+    write(&mut model, "mend the gate");
+    model
+        .drafts_mut()
+        .draft_mut(crate::draft::DraftKey::Landing)
+        .insert_attachment(0..0, shaman_protocol::AttachmentId::new("picture"))
+        .expect("the start is a span");
+    model.landing_mut().set_new_worktree(Some(intent()));
+    model.set_landing_approval_posture(Some(shaman_protocol::ApprovalPosture::Claude {
+        permission_mode: shaman_protocol::ClaudePermissionMode::BypassPermissions,
+    }));
+
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+
+    let landing = crate::draft::DraftKey::Landing;
+    assert_eq!(model.drafts().text(&landing), "[Image 1] mend the gate");
+    assert!(model.drafts().bound_attachments(&landing).is_empty());
+    assert!(
+        model
+            .notices()
+            .active()
+            .iter()
+            .any(|notice| notice.text.contains("Image 1")),
+        "the reader is warned: {:?}",
+        model.notices().active()
+    );
+    assert!(model.landing().new_worktree().is_none());
+    assert_eq!(model.landing_approval_posture(), None);
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
+    assert!(
+        model.landing().new_worktree().is_none(),
+        "nor does the intent wait there for the reader's return"
+    );
 }
 
 #[test]

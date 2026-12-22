@@ -581,7 +581,7 @@ fn it_says_why_an_accepted_offer_has_not_formed_in_words_of_its_own() {
             )],
             Vec::new(),
         );
-        if prose(&application).contains("Local") && !prose(&application).contains(said) {
+        if prose(&application).contains("This machine") && !prose(&application).contains(said) {
             press(&mut application, KeyCode::Down);
         }
         let shown = prose(&application);

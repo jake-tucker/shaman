@@ -950,7 +950,7 @@ fn a_direct_way_is_tried_first_and_no_login_begins_where_one_carried_the_redempt
     );
     redeemed(&mut application, request);
     assert!(
-        prose(&application).contains("Paired remotes"),
+        prose(&application).contains("Begin on"),
         "{}",
         prose(&application)
     );

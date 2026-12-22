@@ -246,7 +246,7 @@ pub(crate) fn network_map_command(platform: Platform, ev: &KeyEvent) -> Option<S
 impl Window {
     /// Whether any desktop menu (Sidebar scope selector, Sidebar row menu, or Workspace Picker row menu) is open.
     pub(crate) fn has_open_menu(&self) -> bool {
-        self.sidebar.choosing_scope
+        self.choosing_scope_or_machine()
             || self.sidebar.menu.is_some()
             || self.sidebar.unreachable_menu.is_some()
             || self.pickers.workspace_menu.is_some()

@@ -20,13 +20,13 @@ use shaman_protocol::{
 
 use super::*;
 use crate::fixtures;
+use crate::machine_choice::{MACHINE_WSL_KEY, PAIR_HINT};
 use crate::onboarding::WSL_ESCAPE_KEY;
 use crate::os::Recorded;
 use crate::palette::{PALETTE_SEARCH_KEY, palette_row_key};
 use crate::platform::Platform;
 use crate::run::own::OwnRequest;
 use crate::run::{Ask, Desktop};
-use crate::sessions::head::{MACHINE_WSL_KEY, PAIR_HINT};
 use crate::sessions::{unreachable_reason_key, unreachable_retry_key};
 use crate::testing::{
     Opened, Opening, answered_with_onboarding, asked, element, find, hand, land, press, rect,

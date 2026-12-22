@@ -12218,6 +12218,9 @@ impl Application {
                 let Some(origin) = self.state.connect_overlay.selected_origin() else {
                     return Ok(ApplicationTransition::Continue);
                 };
+                if self.state.connect_overlay.refuse_to_begin_on_selected() {
+                    return Ok(ApplicationTransition::Continue);
+                }
                 self.state
                     .connect_overlay
                     .close(&mut self.state.model.discovery);

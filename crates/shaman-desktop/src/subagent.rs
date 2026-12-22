@@ -688,7 +688,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
                 ComposerMode::QueuedPrompts { .. }
             )
             && !window.sidebar.search.focused
-            && !window.sidebar.choosing_scope
+            && !window.choosing_scope_or_machine()
             && window.sidebar.menu.is_none()
             && window.sidebar.unreachable_menu.is_none()
         {
@@ -735,7 +735,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
                 ComposerMode::QueuedPrompts { .. }
             )
             && !window.sidebar.search.focused
-            && !window.sidebar.choosing_scope
+            && !window.choosing_scope_or_machine()
             && window.sidebar.menu.is_none()
             && window.sidebar.unreachable_menu.is_none()
         {

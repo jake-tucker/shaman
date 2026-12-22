@@ -1071,7 +1071,7 @@ fn the_landing_stays_on_a_remote_that_merely_stops_answering() {
 
     let landing = rendered_application_rows(&application).join("\n");
     assert!(
-        landing.contains("studio · ."),
+        landing.contains("On studio · ."),
         "a remote that becomes unreachable does not move the landing: {landing}"
     );
 }

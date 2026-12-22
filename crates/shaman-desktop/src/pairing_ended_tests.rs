@@ -10,7 +10,9 @@ use shaman_protocol::{
 };
 
 use crate::fixtures;
-use crate::testing::{Opened, Opening, asked, find, hand, land, press, running, server, text_of};
+use crate::testing::{
+    Opened, Opening, asked, element, find, hand, land, press, running, server, text_of,
+};
 use crate::whole_window::prose;
 use crate::window::Window;
 
@@ -340,7 +342,7 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         recall_up(&mut rt);
         assert_eq!(rt.state.composer.text, "Old landing prompt");
 
-        // The Pairing still stands on the Server (remains listed under Begin on so updating heals it)
+        // The Pairing still stands on the Server (remains listed under Begin on, where it says which side to update)
         // and does not re-open a background catalog stream in a loop.
         assert_eq!(
             rt.state.model.remotes().named("studio").map(|r| r.status),
@@ -357,7 +359,14 @@ fn incompatible_remote_behind_or_ahead_leaves_for_landing_names_side_to_update_a
         settle(&mut rt);
         assert!(
             find(&rt, "machine-remote-studio").is_some(),
-            "incompatible Remote stays selectable under Begin on so an update heals it"
+            "incompatible Remote stays listed under Begin on, to say which side to update"
+        );
+        press(&mut rt, "machine-remote-studio");
+        settle(&mut rt);
+        assert_eq!(rt.state.model.landing_origin(), &Origin::Local);
+        assert_eq!(
+            element(&rt, "machine-remote-studio").label.as_deref(),
+            Some(expected)
         );
     }
 }

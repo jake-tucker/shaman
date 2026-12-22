@@ -1036,7 +1036,10 @@ fn the_selector_offers_all_workspaces_then_each_machine_then_the_workspaces_and_
         "an Unreachable Remote carries its badge"
     );
     assert_eq!(hint.role, "menuitem");
-    assert_eq!(hint.label.as_deref(), Some(head::PAIR_HINT));
+    assert_eq!(
+        hint.label.as_deref(),
+        Some(crate::machine_choice::PAIR_HINT)
+    );
     assert!(
         rt.accessibility_tree()
             .nodes
@@ -1144,7 +1147,7 @@ fn looking_into_a_remote_leaves_what_the_sidebar_is_narrowed_to() {
         find(&rt, "scope-all-workspaces").is_none(),
         "the machines stand in place of the scopes"
     );
-    press(&mut rt, &head::machine_key(&studio));
+    press(&mut rt, &crate::machine_choice::machine_key(&studio));
     settle(&mut rt);
 
     assert_eq!(rt.state.model.landing_origin(), &studio);
@@ -1468,7 +1471,7 @@ fn a_remote_paired_or_renamed_via_managed_event_updates_the_sidebar_and_band_wit
     // Turn toward studio and open a studio Session.
     rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
-    press(&mut rt, &head::machine_key(&studio));
+    press(&mut rt, &crate::machine_choice::machine_key(&studio));
     settle(&mut rt);
     let remote_session = crate::fixtures::session();
     let remote_ref = SessionReference::new(studio.clone(), remote_session.id);
@@ -1571,13 +1574,18 @@ fn machine_choice_marks_each_remote_that_does_not_answer_whichever_server_the_la
     rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
     assert_eq!(
-        element(&rt, &head::machine_key(&studio)).label.as_deref(),
+        element(&rt, &crate::machine_choice::machine_key(&studio))
+            .label
+            .as_deref(),
         Some("studio, unreachable")
     );
-    // An unfollowed Remote with RemoteStatus::Behind stays selectable without a bare "behind" badge.
+    // An unfollowed Remote with RemoteStatus::Behind is listed like the rest, without a bare "behind" badge, and says
+    // why it can't be begun on once chosen.
     let older = Origin::Remote("older".to_owned());
     assert_eq!(
-        element(&rt, &head::machine_key(&older)).label.as_deref(),
+        element(&rt, &crate::machine_choice::machine_key(&older))
+            .label
+            .as_deref(),
         Some("older")
     );
     assert!(
@@ -1586,23 +1594,27 @@ fn machine_choice_marks_each_remote_that_does_not_answer_whichever_server_the_la
             .iter()
             .find(|(_, node)| node.author_id() == Some("machine-remote-older"))
             .is_some_and(|(_, node)| node.is_disabled()),
-        "a paired Remote stays selectable under Begin on"
+        "a paired Remote can be pressed under Begin on, whatever comes of it"
     );
 
     // Turn back to This machine: because the desktop app always holds every paired Remote's catalog for Notifications,
     // `studio` remains followed in `catalog_origins()` and keeps reflecting live recovery until it answers again.
-    press(&mut rt, &head::machine_key(&Origin::Local));
+    press(&mut rt, &crate::machine_choice::machine_key(&Origin::Local));
     settle(&mut rt);
     assert!(rt.state.catalog_origins().contains(&studio));
     rt.update(|window, tx| window.choose_where_to_begin(tx));
     settle(&mut rt);
     assert_eq!(
-        element(&rt, &head::machine_key(&studio)).label.as_deref(),
+        element(&rt, &crate::machine_choice::machine_key(&studio))
+            .label
+            .as_deref(),
         Some("studio, unreachable"),
         "a followed Remote keeps showing live recovery even when the landing moves back to this machine"
     );
     assert_eq!(
-        element(&rt, &head::machine_key(&laptop)).label.as_deref(),
+        element(&rt, &crate::machine_choice::machine_key(&laptop))
+            .label
+            .as_deref(),
         Some("laptop, unreachable")
     );
 }

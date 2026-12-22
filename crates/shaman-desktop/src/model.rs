@@ -770,7 +770,7 @@ impl Window {
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
                 && !self.sidebar.search.focused
-                && !self.sidebar.choosing_scope
+                && !self.choosing_scope_or_machine()
                 && self.sidebar.menu.is_none()
                 && self.sidebar.unreachable_menu.is_none()
             {

@@ -371,7 +371,7 @@ fn the_readings_are_the_workspace_then_the_worktrees_checkout_state_in_one_line(
     for key in [
         "reading-subdirectory",
         "reading-worktree-intent",
-        "reading-remote",
+        "reading-machine",
     ] {
         assert!(find(&rt, key).is_none(), "{key}");
     }
@@ -463,19 +463,19 @@ fn an_unavailable_directory_and_a_landing_with_nowhere_to_begin_say_so() {
 }
 
 #[test]
-fn toward_a_remote_the_band_says_on_studio_and_the_workspace_reading_is_preceded_by_the_remote() {
+fn toward_a_remote_the_band_says_on_studio_and_the_workspace_reading_is_preceded_by_the_machine() {
     let (mut rt, _) = on_the_landing();
     rt.update(|window, _| fixtures::landing_moved(window, Origin::Remote("studio".to_owned())));
     rt.frame(0.0);
     assert_eq!(text_of(&rt, "band-title"), crate::band::NEW_SESSION);
     assert_eq!(text_of(&rt, "band-origin"), "on studio");
-    assert_eq!(said(&rt, "reading-remote-text"), "studio");
-    assert!(rect(&rt, "reading-remote").right() <= rect(&rt, "reading-workspace").x);
+    assert_eq!(said(&rt, "reading-machine-text"), "On studio");
+    assert!(rect(&rt, "reading-machine").right() <= rect(&rt, "reading-workspace").x);
 
-    // This machine's Landing names no Remote.
+    // With no Remote to choose, this machine's Landing says no machine.
     let (rt, _) = on_the_landing();
     assert!(find(&rt, "band-origin").is_none());
-    assert!(find(&rt, "reading-remote").is_none());
+    assert!(find(&rt, "reading-machine").is_none());
 }
 
 #[test]
@@ -1160,7 +1160,7 @@ fn landing_remote_scene_shows_remote_checkout_state_and_worktree_intent() {
     let mut rt = crate::testing::Opening::new().open().rt;
     crate::testing::pose(&mut rt, "landing-remote");
     settled(&mut rt);
-    assert_eq!(text_of(&rt, "reading-remote-text"), "studio");
+    assert_eq!(text_of(&rt, "reading-machine-text"), "On studio");
     assert_eq!(text_of(&rt, "reading-checkout-text"), "main");
     assert_eq!(
         text_of(&rt, "reading-worktree-intent-text"),

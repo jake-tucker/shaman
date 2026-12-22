@@ -47,6 +47,7 @@ mod landing;
 mod lasting;
 mod launch;
 mod layout;
+mod machine_choice;
 mod markdown_copy;
 mod menu_bar;
 mod mermaid;

@@ -2716,15 +2716,11 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         id: SemanticCommandId::ConnectOpen,
         over_issues: OverIssues::Leaves,
-        title: "Choose a remote",
+        title: "Begin on machine",
         reach: SemanticReach::Client,
         description: "Begin new sessions on a paired remote or this machine",
         only: None,
-        listed: Some(
-            ListedCommand::in_group(CommandGroup::App)
-                .window_title("Begin on machine")
-                .opens_picker(),
-        ),
+        listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
         slash: Some(SlashCommand {
             name: "connect",
             aliases: &[],
@@ -2844,9 +2840,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     SemanticCommandDescriptor {
         id: SemanticCommandId::LandingMove,
         over_issues: OverIssues::Leaves,
-        title: "Begin on machine",
+        title: "Begin on selected machine",
         reach: SemanticReach::Client,
-        description: "Present the selected local or remote server",
+        description: "Begin new sessions on the selected machine",
         only: None,
         listed: None,
         slash: None,

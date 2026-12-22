@@ -1,6 +1,6 @@
 //! The Sidebar's head: the search box by Title, and under it the selector naming what the Sidebar answers for — all
 //! workspaces, one machine, or one Workspace — with the new-Session affordance beside it. `/connect` opens the same
-//! menu on the machines to begin on instead, which moves the Landing.
+//! menu on the machines to begin on instead ([`crate::machine_choice`]) where the Landing is not in view to open them.
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
@@ -15,53 +15,8 @@ use super::{SidebarItem, is_origin_unreachable, remote_icon, scope_label};
 use crate::chords::{command_label, list_step, tooltip_with_chord};
 use crate::composer::bare;
 use crate::icons;
+use crate::machine_choice::{with_access_entries, with_machines};
 use crate::window::Window;
-
-#[derive(Clone, Debug)]
-pub(crate) struct MachineChoiceReturn {
-    surface: KeySurface,
-    peeked: bool,
-}
-
-impl Window {
-    pub(crate) fn choose_where_to_begin(&mut self, tx: &mut Tx) {
-        let peeked = !self.panes.sidebar.is_open() && !self.panes.sidebar.is_peeking();
-        self.sidebar
-            .machine_choice
-            .get_or_insert(MachineChoiceReturn {
-                surface: self.model.key_surface(),
-                peeked,
-            });
-        if peeked {
-            self.panes.sidebar.peek();
-        }
-        self.sidebar.choosing_scope = true;
-        tx.focus_when_shown(machine_key(self.model.landing_origin()), true);
-    }
-
-    pub(crate) fn leave_machine_choice(&mut self) -> Option<KeySurface> {
-        self.sidebar.choosing_scope = false;
-        let previous = self.sidebar.machine_choice.take()?;
-        if previous.peeked {
-            self.panes.sidebar.end_peek();
-        }
-        Some(previous.surface)
-    }
-
-    fn dismiss_machine_choice(&mut self, tx: &mut Tx) {
-        if let Some(surface) = self.leave_machine_choice() {
-            self.restore_focus_to(surface, tx);
-        }
-    }
-
-    fn choose_machine(&mut self, origin: Origin, tx: &mut Tx) {
-        if self.model.landing_origin() == &origin && self.model.open().route().is_none() {
-            self.dismiss_machine_choice(tx);
-        } else {
-            self.move_landing(origin);
-        }
-    }
-}
 
 /// How many readable rows `PageUp` / `PageDown` steps in the Sidebar's list.
 const SIDEBAR_PAGE_STEP: isize = 10;
@@ -73,17 +28,8 @@ const SEARCH_LABEL: &str = "Search sessions by title";
 /// What the new-Session affordance is called.
 pub(crate) const NEW_SESSION: &str = "New session";
 
-/// What heads the machines `/connect` offers to begin on.
-pub(crate) const BEGIN_ON: &str = "Begin on";
-
 /// The badge marking an Unreachable Remote in the selector's menu.
 pub(crate) const UNREACHABLE_BADGE: &str = "unreachable";
-
-/// The pairing action at the end of the selector's menu.
-pub(crate) const PAIR_HINT: &str = "Pair with a machine…";
-
-/// Element key of the Windows-only WSL item in the selector's menu.
-pub(crate) const MACHINE_WSL_KEY: &str = "machine-wsl";
 
 /// The key of the selector's entry for `scope`.
 pub(crate) fn scope_key(scope: &ListingScope) -> String {
@@ -99,14 +45,6 @@ pub(crate) fn scope_key(scope: &ListingScope) -> String {
             origin: Origin::Remote(name),
             workspace,
         } => format!("scope-on-{name}-{}", workspace.id.0),
-    }
-}
-
-/// The key of the "Begin on" entry for `origin`.
-pub(crate) fn machine_key(origin: &Origin) -> String {
-    match origin {
-        Origin::Local => "machine-local".to_owned(),
-        Origin::Remote(name) => format!("machine-remote-{name}"),
     }
 }
 
@@ -280,6 +218,7 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         ListingScope::Origin(Origin::Local) | ListingScope::AllWorkspaces => shaman_icons::FOLDER,
     };
     let label = scope_label(window, chosen);
+    let open = window.sidebar.choosing_scope || window.choosing_machine_in_the_sidebar();
     let trigger = kit
         .interactive(
             row()
@@ -312,9 +251,9 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .label(format!("Sessions in {label}"))
         .focusable(true)
         .press_on_return()
-        .expanded(window.sidebar.choosing_scope)
+        .expanded(open)
         .on_press(|window: &mut Window, tx: &mut Tx| {
-            if window.sidebar.choosing_scope {
+            if window.sidebar.choosing_scope || window.choosing_machine_in_the_sidebar() {
                 window.dismiss_machine_choice(tx);
             } else {
                 window.sidebar.choosing_scope = true;
@@ -323,30 +262,12 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut menu = Menu::new("scope-menu")
         .label("Sidebar scope")
         .trigger(trigger)
-        .open(window.sidebar.choosing_scope)
+        .open(open)
         .min_width(220.0)
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
         .on_close_tx(Window::dismiss_machine_choice);
-    if window.sidebar.machine_choice.is_some() {
-        let landing_origin = window.model.landing_origin();
-        let remotes = window
-            .model
-            .remotes()
-            .listed()
-            .iter()
-            .filter(|remote| remote.status != RemoteStatus::Revoked)
-            .map(|remote| Origin::Remote(remote.name.clone()));
-        menu = menu.group_label(BEGIN_ON);
-        for origin in std::iter::once(Origin::Local).chain(remotes) {
-            menu = menu.item(
-                machine_item(window, &origin, kit)
-                    .key(machine_key(&origin))
-                    .checked(*landing_origin == origin)
-                    .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
-                        window.choose_machine(origin.clone(), tx)
-                    }),
-            );
-        }
+    if window.choosing_machine_in_the_sidebar() {
+        menu = with_machines(window, menu, kit);
     } else {
         for scope in listed.scopes() {
             let item = match &scope {
@@ -365,42 +286,5 @@ fn selector(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
             );
         }
     }
-    menu = menu.separator();
-    for machine in window.model.machines() {
-        let Some(offer) = machine.held_offer() else {
-            continue;
-        };
-        let id = offer.id;
-        let label = format!("Review offer from {}", machine.label());
-        menu = menu.item(
-            MenuItem::new(label.clone())
-                .key(format!("machine-offer-{id}"))
-                .a11y_label(label)
-                .on_select_tx(move |w: &mut Window, tx: &mut Tx| {
-                    w.manage_from_sidebar(tx);
-                    w.offer_action(id, SemanticCommandId::ConnectAcceptOffer, tx);
-                }),
-        );
-    }
-    menu = menu.item(
-        MenuItem::new("Manage remote access…")
-            .key("machine-manage")
-            .on_select_tx(Window::manage_from_sidebar),
-    );
-    if window.platform == crate::platform::Platform::Windows {
-        let wsl_label = window.model.wsl().entry_label();
-        menu = menu.item(MenuItem::new(wsl_label).key(MACHINE_WSL_KEY).on_select_tx(
-            |window: &mut Window, tx: &mut Tx| {
-                let _ = window.run_command(SemanticCommandId::WslOpen, tx);
-            },
-        ));
-    }
-    menu = menu.item(
-        MenuItem::new(PAIR_HINT)
-            .key("machine-pair-hint")
-            .on_select_tx(|window: &mut Window, tx: &mut Tx| {
-                window.run_command(SemanticCommandId::PairOpen, tx);
-            }),
-    );
-    menu.build(kit, layer).w_full()
+    with_access_entries(window, menu).build(kit, layer).w_full()
 }

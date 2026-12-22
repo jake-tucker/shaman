@@ -22,6 +22,7 @@ use shaman_client_model::completion::COMPLETION_ROWS;
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::remote_access::{Barred, RemoteAccess};
+use shaman_client_model::remotes::THIS_MACHINE;
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::subagent_picker::{SubagentPickerRowKind, queued_words};
@@ -33,9 +34,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
-        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, PeerGrant, RelayState, ServerIdentity,
-        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, SidebarRowDensity,
-        Way,
+        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, Origin, PeerGrant, RelayState,
+        ServerIdentity, SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp,
+        SidebarRowDensity, Way,
     },
     theme::Theme,
 };
@@ -1372,7 +1373,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         return;
     }
     let mut lines = vec![Line::styled(
-        "Paired remotes",
+        "Begin on",
         theme.text.primary.add_modifier(Modifier::BOLD),
     )];
     let content_width = area.width.saturating_sub(2);
@@ -1672,7 +1673,7 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
         let words = target.words();
         Some(state.model.removal_effects(
             &shaman_client_model::access::RemovalTarget::Remote(target),
-            "This machine",
+            THIS_MACHINE,
             &words,
         ))
     } else {
@@ -1695,12 +1696,23 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             + offer_detail.len()
             + remote_identity_detail.len(),
     );
-    let mut remote_rows = vec![Line::styled(
-        if overlay.selected() == 0 {
-            "› Local"
+    let current = |origin: &Origin| {
+        if state.model.landing_origin() == origin {
+            " [current]"
         } else {
-            "  Local"
-        },
+            ""
+        }
+    };
+    let mut remote_rows = vec![Line::styled(
+        format!(
+            "{}{THIS_MACHINE}{}",
+            if overlay.selected() == 0 {
+                "› "
+            } else {
+                "  "
+            },
+            current(&Origin::Local)
+        ),
         if overlay.selected() == 0 {
             theme.selection.focused
         } else {
@@ -1725,9 +1737,10 @@ fn render_connect_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
             .map_or_else(String::new, |summary| format!(" · {summary}"));
         Line::styled(
             format!(
-                "{prefix}{}  {}{access}{offered}",
+                "{prefix}{}  {}{access}{offered}{}",
                 remote.name,
-                overlay.status_label(&remote.name)
+                overlay.status_label(&remote.name),
+                current(&Origin::Remote(remote.name.clone()))
             ),
             if row_index == overlay.selected() {
                 theme.selection.focused
@@ -8524,6 +8537,10 @@ fn execution_context(state: &TuiState, show_icons: bool, width: usize) -> String
     fit_execution_readings(execution_readings(state, show_icons, width), width).0
 }
 
+/// The columns the Workspace keeps on the execution line whatever the machine
+/// before it is called: enough for the end of a path to be known by.
+const PROJECT_KEEPS: usize = 12;
+
 /// One reading on the execution line, and what a press on it invokes where
 /// the Landing makes it a way in: `None` for the parts that are not choices.
 struct ExecutionReading {
@@ -8548,12 +8565,14 @@ impl ExecutionReading {
 }
 
 /// The readings [`execution_context`] says, in order, with the Workspace's
-/// path already cut to leave the rest of the line `width`.
+/// path already cut to leave the rest of the line `width`. The machine before
+/// it is cut only once the path is down to [`PROJECT_KEEPS`] columns, which
+/// are its own whatever the machine is called.
 ///
 /// The Workspace is a way into the Workspace Picker, the Checkout State and a
 /// pending Worktree intent into the Worktree Selector, and the subdirectory
 /// into the Directory Browser, which roots itself at the Execution Directory
-/// that subdirectory names, and the Remote into `/connect`. The separators,
+/// that subdirectory names, and the machine into `/connect`. The separators,
 /// the unavailable markers an Execution Directory or a Checkout State that
 /// cannot be read wears, and the Spinner of a resolution still in flight are
 /// not choices.
@@ -8561,7 +8580,7 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
     use shaman_client_model::landing::{LandingReading, LandingWait};
     // Each reading after the Workspace is parted from the one before by a dot;
     // what each says and which are ways in is the model's.
-    let mut remote = None;
+    let mut machine = None;
     let mut workspace = None;
     let mut trailing = Vec::new();
     for reading in state
@@ -8574,12 +8593,11 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
             None => ExecutionReading::inert(text),
         };
         match reading {
-            LandingReading::Remote(name) => {
-                remote = Some(said(icon_label(
-                    show_icons,
-                    remote_glyph(state, name),
-                    name,
-                )));
+            LandingReading::Machine { origin, label } => {
+                let glyph = origin
+                    .remote_name()
+                    .map_or(shaman_icons::MONITOR, |name| remote_glyph(state, name));
+                machine = Some(said(icon_label(show_icons, glyph, &label)));
             }
             LandingReading::Workspace {
                 workspace: chosen,
@@ -8613,6 +8631,11 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
                 trailing.push(ExecutionReading::inert(" · "));
                 trailing.push(said("Choose a working copy to start a session".to_owned()));
             }
+            // It stands in the Workspace's place, and so is parted from
+            // nothing but the machine.
+            LandingReading::ChooseWorkspace => trailing.push(said(
+                shaman_client_model::landing::CHOOSE_WORKSPACE.to_owned(),
+            )),
         }
     }
     let trailing_width = trailing
@@ -8620,35 +8643,39 @@ fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<E
         .map(|reading| reading.text.width())
         .sum::<usize>();
     let mut readings = Vec::new();
-    let mut budget = width.saturating_sub(trailing_width);
-    // On a Remote that does not let this side ask what stands at a directory,
-    // the Landing stands nowhere until one of its Workspaces is chosen.
-    let nowhere = state.model.landing_stands_nowhere();
-    if nowhere {
-        workspace = None;
-        trailing = vec![ExecutionReading::pressable(
-            shaman_client_model::landing::CHOOSE_WORKSPACE,
-            SemanticCommandId::WorkspaceList,
-        )];
-    }
-    if let Some(remote) = remote {
-        let tag = state
-            .model
-            .access_in_view()
-            .tag()
-            .map_or_else(String::new, |tag| format!(" [{tag}]"));
-        budget = budget.saturating_sub(remote.text.width() + tag.width() + " · ".width());
-        readings.push(remote);
-        readings.push(ExecutionReading::inert(tag));
-        readings.push(ExecutionReading::inert(" · "));
-    }
-    if let Some((workspace, label, press)) = workspace {
+    let workspace = workspace.map(|(workspace, label, press)| {
         let icon = workspace
             .icon
             .as_deref()
             .and_then(shaman_icons::glyph)
             .unwrap_or(shaman_icons::FOLDER);
+        (icon, label, press)
+    });
+    let mut budget = width.saturating_sub(trailing_width);
+    let mut project_keeps = 1;
+    if let Some(mut machine) = machine {
+        let tag = state
+            .model
+            .access_in_view()
+            .tag()
+            .map_or_else(String::new, |tag| format!(" [{tag}]"));
+        let room = width.saturating_sub(tag.width() + " · ".width());
+        project_keeps = workspace
+            .as_ref()
+            .map_or(trailing_width, |(icon, label, _)| {
+                icon_label(show_icons, *icon, label).width()
+            })
+            .min(PROJECT_KEEPS)
+            .min(room / 2);
+        machine.text = truncate_to_width(&machine.text, room - project_keeps);
+        budget = budget.saturating_sub(machine.text.width() + tag.width() + " · ".width());
+        readings.push(machine);
+        readings.push(ExecutionReading::inert(tag));
+        readings.push(ExecutionReading::inert(" · "));
+    }
+    if let Some((icon, label, press)) = workspace {
         let path_budget = budget
+            .max(project_keeps)
             .saturating_sub(icon_label(show_icons, icon, "").width())
             .max(1);
         let path = truncate_from_left_to_width(&label, path_budget);

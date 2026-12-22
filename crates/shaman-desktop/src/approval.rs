@@ -530,7 +530,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
                 shaman_client_model::keys::ComposerMode::QueuedPrompts { .. }
             )
             && !window.sidebar.search.focused
-            && !window.sidebar.choosing_scope
+            && !window.choosing_scope_or_machine()
             && window.sidebar.menu.is_none()
             && window.sidebar.unreachable_menu.is_none()
             && matches!(window.server, ServerStanding::Attached)
@@ -555,7 +555,7 @@ impl Window {
             || self.model.focused_surface() != FocusedSurface::Main
             || self.aside_focused
             || self.sidebar.search.focused
-            || self.sidebar.choosing_scope
+            || self.choosing_scope_or_machine()
             || self.sidebar.menu.is_some()
             || self.sidebar.unreachable_menu.is_some()
             || matches!(

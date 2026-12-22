@@ -511,11 +511,11 @@ fn landing_remote_and_path_icons_are_measured_by_existing_truncation() {
     .unwrap();
 
     let wide = text(&app);
-    assert!(wide.contains("󰍹 studio ·  "), "{wide}");
+    assert!(wide.contains("󰍹 On studio ·  "), "{wide}");
 
     let narrow = rendered_application_rows_at(&app, 28, 20)
         .into_iter()
-        .find(|row| row.contains("󰍹 studio"))
+        .find(|row| row.contains("󰍹 On studio"))
         .expect("narrow landing location row");
     assert!(narrow.contains('…'), "{narrow}");
     assert_eq!(
@@ -1053,12 +1053,12 @@ fn a_reading_the_line_cuts_short_answers_over_what_is_left_of_it() {
     assert_eq!(press_at(&mut app, NARROW, (column, row)), workspace);
 }
 
-/// On a Remote the Remote's name stands before the Workspace. The Workspace
-/// after it still opens the Workspace Picker, and the name leads into
-/// `/connect`, which moves the Landing to another; the separator between them
-/// is not a choice.
+/// On a Remote the machine is said before the Workspace. The Workspace after
+/// it still opens the Workspace Picker, and the machine leads into `/connect`,
+/// which moves the Landing to another; the separator between them is not a
+/// choice.
 #[test]
-fn on_a_remote_the_remotes_name_opens_connect_and_the_workspace_after_it_the_workspace_picker() {
+fn on_a_remote_the_machine_opens_connect_and_the_workspace_after_it_the_workspace_picker() {
     let layout = Layout::new();
     let on_studio = || {
         let mut app = layout.app();
@@ -1073,7 +1073,7 @@ fn on_a_remote_the_remotes_name_opens_connect_and_the_workspace_after_it_the_wor
         app
     };
     let size = (160, 30);
-    let named = "studio · ";
+    let named = "On studio · ";
     let (column, row) = reading_cell(&on_studio(), size, named);
 
     let asked = command(&mut on_studio(), SemanticCommandId::WorkspaceList);
@@ -1083,16 +1083,83 @@ fn on_a_remote_the_remotes_name_opens_connect_and_the_workspace_after_it_the_wor
 
     let connect = command(&mut on_studio(), SemanticCommandId::ConnectOpen);
     assert_eq!(
-        press_reading(&mut on_studio(), size, "studio"),
+        press_reading(&mut on_studio(), size, "On studio"),
         connect,
-        "the remote's name leads into /connect"
+        "the machine leads into /connect"
     );
-    let separator = column + u16::try_from("studio".chars().count()).unwrap();
+    let separator = column + u16::try_from("On studio".chars().count()).unwrap();
     assert_eq!(
         press_at(&mut on_studio(), size, (separator, row)),
         ApplicationTransition::Continue,
-        "the separator after the remote's name takes no press"
+        "the separator after the machine takes no press"
     );
+}
+
+/// This machine is said before the Workspace while a Remote can be chosen
+/// instead, and leads into `/connect` too; with none paired, the Workspace
+/// stands first and nothing keeps the machine's place.
+#[test]
+fn this_machine_leads_the_line_and_opens_connect_only_while_a_remote_can_be_chosen() {
+    let layout = Layout::new();
+    let size = (160, 30);
+    let alone = layout.app();
+    let (rows, line) = reading_line(&alone, size);
+    let without = rows[line].trim().to_owned();
+    assert!(!without.contains("This machine"), "{without}");
+
+    let paired = || {
+        let mut app = layout.app();
+        crate::tui_rendering::connecting::hear_studio(&mut app);
+        app
+    };
+    let (rows, line) = reading_line(&paired(), size);
+    assert_eq!(rows[line].trim(), format!("This machine · {without}"));
+
+    let mut asked = paired();
+    let mut pressed = paired();
+    let connect = command(&mut asked, SemanticCommandId::ConnectOpen);
+    assert_eq!(press_reading(&mut pressed, size, "This machine"), connect);
+    for app in [&mut asked, &mut pressed] {
+        crate::tui_rendering::connecting::list_studio(app);
+    }
+    assert!(text(&pressed).contains("Begin on"), "{}", text(&pressed));
+    assert_eq!(text(&pressed), text(&asked));
+}
+
+/// Where the line is too narrow for both, the Workspace gives way before the
+/// machine does, and a machine named at length is cut before it can take the
+/// Workspace's last columns.
+#[test]
+fn a_narrow_line_cuts_the_workspace_before_the_machine_and_never_loses_it_to_a_long_name() {
+    let layout = Layout::new();
+    let mut context = layout.context.clone();
+    context.checkouts.clear();
+    context.checkout = None;
+    let deep = layout.main.join("a-directory-of-some-length/project");
+    context.workspace = shaman::protocol::Workspace::directory(deep.clone());
+    context.execution_directory = Some(shaman::protocol::ExecutionDirectory { path: deep });
+
+    let on = |name: &str, width: u16| {
+        let mut app = layout.app_in(context.clone());
+        crate::tui_rendering::connecting::turn_to(&mut app, name);
+        app.handle_event(ApplicationEvent::WorkspaceResolved {
+            origin: Origin::Remote(name.to_owned()),
+            surface: shaman::tui::WorkspaceResolutionSurface::Landing,
+            request_id: 2,
+            result: Ok(context.clone()),
+        })
+        .unwrap();
+        let (rows, line) = reading_line(&app, (width, 30));
+        rows[line].trim().to_owned()
+    };
+    let short = on("studio", 36);
+    assert!(short.starts_with("On studio · …"), "{short}");
+    assert!(short.ends_with("project"), "{short}");
+
+    let long = on("the-machine-under-the-stairs-by-the-door", 36);
+    assert!(long.starts_with("On the-machine-"), "{long}");
+    assert!(long.contains("… · …"), "both are cut: {long}");
+    assert!(long.ends_with("project"), "{long}");
 }
 
 /// The unavailable marker says the Execution Directory cannot be used; it is

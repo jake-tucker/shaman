@@ -131,6 +131,8 @@ pub(crate) struct Window {
     )>,
     /// What the window holds of its Sidebar beside what the model lists: its search, its shelf, its card and menu.
     pub(crate) sidebar: sessions::Sidebar,
+    /// The machines to begin on, standing open.
+    pub(crate) machine_choice: Option<crate::machine_choice::MachineChoice>,
     /// Whether the keys were last put on the line standing in the composer's place, to come back to it.
     pub(crate) keys_on_access_bar: bool,
     /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
@@ -405,6 +407,7 @@ impl Window {
             questionnaire_input: TextEdit::default(),
             questionnaire_input_for: None,
             sidebar: sessions::Sidebar::default(),
+            machine_choice: None,
             keys_on_access_bar: false,
             pickers: crate::pickers::Pickers::default(),
             dialogs: crate::dialogs::SessionDialogs::default(),
@@ -555,7 +558,7 @@ impl Window {
             self.leave_aside();
         }
         if surface == FocusedSurface::Sidebar
-            && (self.sidebar.choosing_scope
+            && (self.choosing_scope_or_machine()
                 || self.sidebar.menu.is_some()
                 || self.sidebar.unreachable_menu.is_some())
         {
@@ -662,7 +665,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     // presents on the same frame without firing synchronously inside `surface_left_from_view`.
     if window.model.focused_surface() == FocusedSurface::Sidebar
         && !window.sidebar.search.focused
-        && !window.sidebar.choosing_scope
+        && !window.choosing_scope_or_machine()
         && window.sidebar.menu.is_none()
         && window.sidebar.unreachable_menu.is_none()
         && tx.focus_within("sidebar-search")
@@ -690,7 +693,8 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let issues = window.poll_issues(tx);
     let work = window.poll_work(tx);
     let netmap = crate::network_map::poll(window, clock, tx);
-    let mut focus = sync_focus(window, tx);
+    let mut focus = window.poll_machine_choice(tx);
+    focus |= sync_focus(window, tx);
     focus |= crate::restricted::poll(window, tx);
     window.speak_announcements(tx);
     crate::menu_bar::sync(window);
@@ -749,7 +753,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
     if window.model.focused_surface() == FocusedSurface::Sidebar
         && !window.panes.sidebar.is_open()
         && !window.panes.sidebar.is_peeking()
-        && !window.sidebar.choosing_scope
+        && !window.choosing_scope_or_machine()
         && window.sidebar.menu.is_none()
         && window.sidebar.unreachable_menu.is_none()
     {
@@ -1055,7 +1059,7 @@ fn panes(
     } else if window.metrics.is_open() {
         crate::metrics::view::view_main(window, styles, layer)
     } else {
-        transcript::view(window, styles, version)
+        transcript::view(window, styles, version, layer)
     };
     let aside_body = if issues {
         crate::issues::inspector::view(window, styles, layer)

@@ -63,7 +63,6 @@ pub(crate) struct Sidebar {
     pub(crate) search: TextEdit,
     /// Whether the selector's menu stands open.
     pub(crate) choosing_scope: bool,
-    pub(crate) machine_choice: Option<head::MachineChoiceReturn>,
     /// Whether the shelf is expanded and how far the reader has browsed.
     pub(crate) shelf: SettledShelf,
     /// The Session row the pointer currently rests on, used for the hover Settle/Unsettle control and, at Compact
@@ -112,7 +111,6 @@ impl Default for Sidebar {
         Sidebar {
             search: TextEdit::new(""),
             choosing_scope: false,
-            machine_choice: None,
             shelf: SettledShelf::default(),
             resting_on: None,
             highlighted: None,

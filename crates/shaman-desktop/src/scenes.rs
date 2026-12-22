@@ -52,6 +52,23 @@ pub(crate) const SCENES: &[Scene] = &[
             .landing_mut()
             .set_new_worktree(Some(fixtures::worktree_intent()));
     }),
+    // The machines to begin on, open at the Landing's reading, one just refused saying why.
+    ("landing-machine-menu", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        fixtures::remotes(
+            w,
+            vec![
+                fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+                fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Unavailable),
+                fixtures::remote("attic", "cc", shaman_protocol::RemoteStatus::Behind),
+            ],
+        );
+        w.machine_choice = Some(crate::machine_choice::MachineChoice::refusing(
+            Origin::Remote("attic".to_owned()),
+        ));
+    }),
     // A bare Repository's Landing: "Choose a working copy to start a session" as a way in to the Worktree Selector.
     ("landing-bare", |w| {
         attached(w, Platform::current());

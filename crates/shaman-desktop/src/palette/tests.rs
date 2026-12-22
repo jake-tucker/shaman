@@ -880,14 +880,14 @@ fn machine_choice_returns_to_composer_on_escape_and_current_machine() {
         type_query(&mut rt, "Begin on machine");
         send_key(&mut rt, RuneKey::Enter, BARE);
         settled(&mut rt);
-        assert!(rt.state.sidebar.choosing_scope);
+        assert!(rt.state.choosing_machine_in_the_sidebar());
         if cancel {
             send_key(&mut rt, RuneKey::Escape, BARE);
         } else {
-            press(&mut rt, &crate::sessions::head::machine_key(&Origin::Local));
+            press(&mut rt, &crate::machine_choice::machine_key(&Origin::Local));
         }
         settled(&mut rt);
-        assert!(!rt.state.sidebar.choosing_scope);
+        assert!(!rt.state.choosing_machine_in_the_sidebar());
         assert!(!rt.state.panes.sidebar.is_peeking());
         assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
         assert!(rt.state.composer.focused);

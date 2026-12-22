@@ -9,10 +9,11 @@
 //! Landing names no Workspace beside its Spinner and begins no Session.
 //!
 //! **The Landing** stands the composer in the middle of the main view, [`WIDTH`] wide, the same box as at a Session's
-//! foot, with the readings the model gives in one line beneath it: the Remote where the Landing stands on one, the
-//! Workspace by its presented root, the Worktree's Checkout State as a Sidebar row draws it, the subdirectory while it
-//! stands in one, and a pending Worktree intent. It has no banner and reads no `appearance.landingPage`, which is the
-//! TUI's alone. Which reading opens which picker is the pickers' own issue; here none takes a press.
+//! foot, with the readings the model gives in one line beneath it: the machine the Landing stands on while there is
+//! another to choose, the Workspace by its presented root, the Worktree's Checkout State as a Sidebar row draws it, the
+//! subdirectory while it stands in one, and a pending Worktree intent. It has no banner and reads no
+//! `appearance.landingPage`, which is the TUI's alone. The command a press on a reading runs is the model's to say too,
+//! but for a bare Repository's; the machine's opens its list at the reading itself ([`crate::machine_choice`]).
 //!
 //! **The Provisional Session** stands in the main view from the first Prompt until the Server answers: the Prompt a
 //! bubble at the right of the column and the Working Indicator kept in view below it, with no elapsed
@@ -27,7 +28,9 @@
 use std::collections::HashMap;
 
 use rune::{Cursor, El, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, Spinner,
+};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, workspace_icon,
 };
@@ -47,7 +50,9 @@ use shaman_protocol::{
     SessionSnapshot, Workspace, WorkspacePaths,
 };
 
+use crate::machine_choice::{BEGIN_ON, with_access_entries, with_machines};
 use crate::run::Ask;
+use crate::sessions::remote_icon;
 use crate::window::Window;
 use crate::{composer, icons, transcript};
 
@@ -68,8 +73,8 @@ pub(crate) const CHOOSE_WORKING_COPY: &str = "Choose a working copy to start a s
 /// What an Execution Directory that cannot be worked in reads, after its Workspace.
 pub(crate) const UNAVAILABLE: &str = "unavailable";
 
-/// What stands between the Remote the Landing stands on and the Workspace.
-pub(crate) const REMOTE_SEPARATOR: &str = "›";
+/// What stands between the machine the Landing stands on and the Workspace.
+pub(crate) const MACHINE_SEPARATOR: &str = "›";
 
 /// What the place a Provisional Session claims says while the Worktree it begins in is still being made.
 pub(crate) const NEW_WORKTREE: &str = "new worktree";
@@ -286,17 +291,18 @@ impl Reading {
     }
 
     /// The model's `reading`, as the window draws it.
-    fn of(reading: LandingReading<'_>, paths: Option<&WorkspacePaths>) -> Reading {
+    fn of(window: &Window, reading: LandingReading<'_>, paths: Option<&WorkspacePaths>) -> Reading {
         let press = match &reading {
             // In the desktop app, a bare Repository's reading opens the Worktree Selector directly.
             LandingReading::ChooseWorkingCopy => Some(SemanticCommandId::WorktreeList),
-            // Remotes' connection dialog is a later issue; keep the Remote reading inert until it lands.
-            LandingReading::Remote(_) => None,
             other => other.press(),
         };
         match reading {
-            LandingReading::Remote(remote) => {
-                Reading::new("reading-remote", Some(shaman_icons::MONITOR), remote, press)
+            LandingReading::Machine { origin, label } => {
+                let glyph = origin
+                    .remote_name()
+                    .map_or(shaman_icons::MONITOR, |name| remote_icon(window, name));
+                Reading::new(MACHINE_KEY, Some(glyph), label, press)
             }
             LandingReading::Workspace { workspace, label } => Reading::new(
                 "reading-workspace",
@@ -332,29 +338,16 @@ impl Reading {
                 CHOOSE_WORKING_COPY,
                 press,
             ),
+            LandingReading::ChooseWorkspace => {
+                Reading::new("reading-choose-workspace", None, CHOOSE_WORKSPACE, press)
+            }
         }
     }
 }
 
 /// The readings beneath the Landing's composer, as the model reads them: naming a chosen Workspace beside a Spinner
 /// while its Server resolves it, and the Spinner alone while its Server has yet to say where the window opens.
-///
-/// Where the Landing's Remote does not let this side ask what stands at a directory, its Landing stands nowhere until a
-/// Workspace it lists is chosen, and says so.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
-    if window.model.landing_stands_nowhere()
-        && let Some(remote) = window.model.landing_origin().remote_name()
-    {
-        return vec![
-            Reading::of(LandingReading::Remote(remote), None),
-            Reading::new(
-                "reading-choose-workspace",
-                None,
-                CHOOSE_WORKSPACE,
-                Some(SemanticCommandId::WorkspaceList),
-            ),
-        ];
-    }
     let paths = window
         .model
         .checkouts_and_paths()
@@ -367,7 +360,7 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .model
         .landing_readings(window.landing_wait())
         .into_iter()
-        .map(|reading| Reading::of(reading, paths.as_ref()))
+        .map(|reading| Reading::of(window, reading, paths.as_ref()))
         .map(|mut reading| {
             // The subdirectory opens the Directory Browser, where that may be browsed.
             if reading.press == Some(SemanticCommandId::WorkspaceBrowse) && !browses {
@@ -378,12 +371,15 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .collect()
 }
 
+/// Element key of the machine's reading.
+pub(crate) const MACHINE_KEY: &str = "reading-machine";
+
 /// Element keys of the issue the next Session begins from, and of what lets go of it.
 pub(crate) const ISSUE_KEY: &str = "landing-issue";
 pub(crate) const DETACH_ISSUE_KEY: &str = "landing-issue-detach";
 
 /// The Landing: the composer in the middle of the main view, the readings in one line beneath it.
-pub(crate) fn view(window: &Window, kit: &Kit) -> El {
+pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     col()
         .key("landing")
         .w_full()
@@ -408,7 +404,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
                         .model
                         .why_no_composer()
                         .is_none()
-                        .then(|| readings_line(window, kit)),
+                        .then(|| readings_line(window, kit, layer)),
                 ),
         )
 }
@@ -542,7 +538,7 @@ fn pull_request_pill(window: &Window, kit: &Kit) -> Option<El> {
 }
 
 /// The readings, one line beneath the composer, each led by its glyph and parted from the next by a dot.
-fn readings_line(window: &Window, kit: &Kit) -> El {
+fn readings_line(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let c = &kit.c;
     let mut line = row()
         .key("landing-readings")
@@ -554,7 +550,7 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
     for (at, reading) in readings(window).into_iter().enumerate() {
         if at > 0 {
             let separator = if reading.key == "reading-workspace" {
-                REMOTE_SEPARATOR
+                MACHINE_SEPARATOR
             } else {
                 "·"
             };
@@ -602,18 +598,37 @@ fn readings_line(window: &Window, kit: &Kit) -> El {
         } else {
             c.text_muted
         };
-        line = line.child(
-            item.child(
-                text(reading.text)
-                    .key(format!("{}-text", reading.key))
-                    .font(kit.ty.small)
-                    .color(color)
-                    .truncate()
-                    .min_w(0.0),
-            ),
+        let item = item.child(
+            text(reading.text)
+                .key(format!("{}-text", reading.key))
+                .font(kit.ty.small)
+                .color(color)
+                .truncate()
+                .min_w(0.0),
         );
+        line = line.child(if reading.key == MACHINE_KEY {
+            machine_menu(window, item, kit, layer)
+        } else {
+            item
+        });
     }
     line
+}
+
+/// The machine's reading, the control its list opens at.
+fn machine_menu(window: &Window, reading: El, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let open = window.choosing_machine_at_the_landing();
+    let trigger = reading.focusable(true).press_on_return().expanded(open);
+    let menu = Menu::new("landing-machine-menu")
+        .label(BEGIN_ON)
+        .trigger(trigger)
+        .open(open)
+        .min_width(220.0)
+        .on_close_tx(Window::dismiss_machine_choice);
+    with_access_entries(window, with_machines(window, menu, kit))
+        .build(kit, layer)
+        .min_w(0.0)
+        .shrink()
 }
 
 /// The key the Provisional Session's Prompt is drawn under: the one a Prompt admitted and not yet delivered has, so the
