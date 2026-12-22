@@ -114,7 +114,9 @@ fn connect_says_what_each_remote_lets_this_side_do() {
     let row = |application: &Application, name: &str| {
         rendered_application_rows_at(application, 120, 30)
             .into_iter()
-            .find(|row| row.contains(&format!("{name}  ")))
+            .find(|row| {
+                row.contains(&format!("{name}  ")) || row.contains(&format!("{name} [current]"))
+            })
             .unwrap_or_else(|| panic!("{name} is listed"))
     };
     assert!(row(&application, "attic").contains("Available · Paused"));

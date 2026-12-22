@@ -936,6 +936,28 @@ fn a_remote_ended_or_too_old_is_refused_where_it_was_chosen() {
     }
 }
 
+/// That the Landing stands on a machine is said where the row has room for it,
+/// before what is cut as it runs out.
+#[test]
+fn the_machine_stood_on_is_marked_however_long_its_row() {
+    let mut application = application_looking_at_studio();
+    open_connect(&mut application);
+    application
+        .handle_event(ApplicationEvent::RemotesListed(vec![studio_remote()]))
+        .unwrap();
+    application
+        .handle_event(ApplicationEvent::RemoteProbed {
+            name: "studio".to_owned(),
+            result: Err("nothing answered there however long it was waited on ".repeat(4)),
+        })
+        .unwrap();
+    let picker = rendered_application_rows(&application).join("\n");
+    assert!(
+        picker.contains("studio [current]  Unavailable · nothing answered"),
+        "{picker}"
+    );
+}
+
 /// The list opens at the machine the Landing stands on and marks it, and
 /// choosing it out of a Session shows the Landing without moving it.
 #[test]
@@ -957,8 +979,7 @@ fn choosing_the_machine_begun_on_already_leaves_a_session_for_the_landing() {
             .find(|row| row.contains(named))
             .unwrap_or_else(|| panic!("{named}: {picker:#?}"))
     };
-    assert!(row("studio  ").contains("› studio"), "{picker:#?}");
-    assert!(row("studio  ").contains("[current]"), "{picker:#?}");
+    assert!(row("studio [current]").contains("› studio"), "{picker:#?}");
     assert!(!row("This machine").contains("[current]"), "{picker:#?}");
 
     press(&mut application, KeyCode::Enter);
