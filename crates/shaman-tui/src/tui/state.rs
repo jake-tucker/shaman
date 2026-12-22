@@ -5894,6 +5894,7 @@ impl Application {
         let theme_name = self.state.model.settings().appearance.theme.clone();
         self.state.remember_agent_selection_presentation();
         let mentioning = self.state.composer_completion.completing_model();
+        let metrics_out_of_reach = self.metrics_machine_out_of_reach();
         let transition = self.handle_event_inner(event)?;
         if mentioning != self.state.composer_completion.completing_model()
             && !self.state.model.remotes().listed().is_empty()
@@ -5925,6 +5926,7 @@ impl Application {
         }
         self.state.remember_agent_selection_presentation();
         self.follow_access();
+        self.reread_metrics_answering(metrics_out_of_reach);
         self.present_intervention();
         self.hold_attachment_previews();
         self.state.mark_logins_needed();
@@ -6169,6 +6171,30 @@ impl Application {
                     request_id,
                     request,
                 });
+        }
+    }
+
+    /// The machine the open Usage Metrics view reads, where it is out of
+    /// reach.
+    fn metrics_machine_out_of_reach(&self) -> Option<Origin> {
+        let view = &self.state.metrics_view;
+        (view.is_open() && self.state.model.connection().is_unreachable(view.machine()))
+            .then(|| view.machine().clone())
+    }
+
+    /// Reads the open Usage Metrics view's machine again where it was
+    /// `out_of_reach` before the event just taken and answers since it.
+    fn reread_metrics_answering(&mut self, out_of_reach: Option<Origin>) {
+        let Some(machine) = out_of_reach else {
+            return;
+        };
+        let view = &self.state.metrics_view;
+        if view.is_open()
+            && *view.machine() == machine
+            && !self.state.model.connection().is_unreachable(&machine)
+        {
+            let read = self.read_metrics_tab();
+            self.state.asked_again.push(read);
         }
     }
 

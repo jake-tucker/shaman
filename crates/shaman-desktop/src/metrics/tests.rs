@@ -571,7 +571,7 @@ fn a_chosen_machine_whose_pairing_ends_gives_way_to_this_one() {
 }
 
 #[test]
-fn a_chosen_machine_out_of_reach_says_so_and_is_asked_nothing() {
+fn a_chosen_machine_out_of_reach_says_so_and_is_read_once_it_answers() {
     let (mut rt, mut replies) = attached_running();
     paired_with(&mut rt, &["studio"]);
     hand(
@@ -597,6 +597,18 @@ fn a_chosen_machine_out_of_reach_says_so_and_is_asked_nothing() {
     assert_eq!(machines_read(&mut replies), []);
     let shown = format!("{:?}", within(&rt, "metrics-error"));
     assert!(shown.contains("studio is unreachable"), "{shown}");
+
+    // Read by nobody's asking once it answers, over the refusal held.
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio(),
+            event: ManagedEvent::RemoteRecovered,
+        },
+    );
+    rt.frame(0.0);
+    assert_eq!(machines_read(&mut replies), [studio(), studio()]);
+    assert!(find(&rt, "metrics-error").is_none());
 }
 
 /// The menu stands open as `studio`, above `attic` in it, is unpaired.

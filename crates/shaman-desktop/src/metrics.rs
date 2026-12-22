@@ -1042,6 +1042,32 @@ impl Window {
         }
     }
 
+    /// The machine the open view reads, where it is out of reach.
+    pub(crate) fn metrics_machine_out_of_reach(&self) -> Option<Origin> {
+        let machine = self.metrics.machine();
+        (self.metrics.is_open() && self.model.connection().is_unreachable(machine))
+            .then(|| machine.clone())
+    }
+
+    /// The reads the open view makes again where its machine was `out_of_reach` before the event just taken and answers
+    /// since it, whatever it holds or was refused.
+    pub(crate) fn metrics_reads_of_one_answering(
+        &mut self,
+        out_of_reach: Option<Origin>,
+    ) -> Vec<Ask> {
+        let Some(machine) = out_of_reach else {
+            return Vec::new();
+        };
+        if self.metrics.is_open()
+            && *self.metrics.machine() == machine
+            && !self.model.connection().is_unreachable(&machine)
+        {
+            self.ask_metrics_reads(true)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn ask_usage_only(&mut self) -> Vec<Ask> {
         if !self.may_read_metrics() {
             return Vec::new();

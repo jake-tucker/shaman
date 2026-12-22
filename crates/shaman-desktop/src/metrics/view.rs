@@ -11,7 +11,6 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, SegmentedControl,
     Spinner,
 };
-use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefusal};
 use shaman_client_model::remotes::machine_label;
 use shaman_protocol::{

@@ -1,7 +1,8 @@
 //! The Usage Metrics view: what the Sessions living on one machine's
 //! Server consumed over a span of time, read on request and drawn over the
 //! whole frame. The reader chooses the machine in the view itself. Nothing in
-//! it updates live; a refresh reads again.
+//! it updates live; a refresh reads again, as does a machine that was out of
+//! reach answering.
 //!
 //! It has two tabs sharing one range: Overview, which charts what was
 //! consumed, and Insights, whose panels say how the work went. Each reads

@@ -4108,6 +4108,50 @@ fn a_machine_clicked_is_the_one_drawn_there_whatever_was_unpaired_since() {
     assert_eq!(origin, Origin::Remote("attic".to_owned()));
 }
 
+/// Refused while it was out of reach, on either tab, and read by nobody's
+/// asking once it answers.
+#[test]
+fn a_chosen_machine_out_of_reach_is_read_again_as_it_answers() {
+    for insights in [false, true] {
+        let mut application = reader_beside_studio();
+        ask_studio(&mut application);
+        if insights {
+            press(&mut application, 'i');
+        }
+        studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
+        grace_elapses(&mut application, studio());
+        press(&mut application, 'r');
+        row(&screen(&application), "studio is unreachable");
+        assert!(application.take_asked_again().is_empty(), "nothing polls");
+
+        application
+            .handle_event(ApplicationEvent::OriginCatalog {
+                outlook: studio(),
+                event: shaman::managed_client::ManagedEvent::RemoteRecovered,
+            })
+            .expect("hear studio answer");
+
+        let reads: Vec<_> = application
+            .take_asked_again()
+            .into_iter()
+            .filter(|asked| match asked {
+                ApplicationTransition::ReadUsageMetrics { origin, .. } => {
+                    !insights && *origin == studio()
+                }
+                ApplicationTransition::ReadInsightsAndWorkspaces { origin, .. } => {
+                    insights && *origin == studio()
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert!(
+            !screen(&application).join("\n").contains("unreachable"),
+            "the refusal gives way to the read"
+        );
+    }
+}
+
 #[test]
 fn machines_too_many_for_the_title_bar_leave_the_chosen_one_which_a_click_steps_on() {
     let named = |name: &str| super::support::remote_granting(name, None);

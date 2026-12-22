@@ -266,7 +266,9 @@ impl Window {
         let Some((ticket, event)) = replier.take(handed, whereabouts) else {
             return;
         };
+        let metrics_out_of_reach = self.metrics_machine_out_of_reach();
         let mut asks = self.take(tx, event);
+        asks.extend(self.metrics_reads_of_one_answering(metrics_out_of_reach));
         if !self.approval_presentation_blocked()
             && !self.model.has_open_intervention()
             && self.model.pending_intervention_count() > 0
