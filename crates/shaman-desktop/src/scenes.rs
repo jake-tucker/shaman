@@ -255,8 +255,8 @@ pub(crate) const SCENES: &[Scene] = &[
             at: (140.0, 420.0),
         });
     }),
-    // The Sidebar turned toward a paired Remote: the selector reads "studio › All workspaces", the listing is
-    // studio's, and the open Session's band names studio.
+    // One of a paired Remote's Sessions open: the selector still reads "All workspaces", studio's Sessions are listed,
+    // and the open Session's band names studio.
     ("sidebar-remote", |w| {
         sidebar_remote(w);
     }),
@@ -2460,7 +2460,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("access-paused-landing", |w| {
         access::pose_paused_landing(w);
     }),
-    // The Outlook selector saying what each Remote lets this side do.
+    // The Sidebar's scope selector saying what each Remote lets this side do.
     ("access-scope-menu", |w| {
         access::pose_scope_menu(w);
     }),
@@ -3105,13 +3105,13 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.review_raw("shaman-v2-ABCD");
         w.present_invite();
     }),
-    // Windows Sidebar "Look into" menu with zero paired WSL remotes: active "Set up WSL…" directly above the pairing action.
-    ("wsl-look-into-setup", |w| {
-        pose_wsl_look_into(w, false);
+    // Windows Sidebar scope selector with zero paired WSL remotes: active "Set up WSL…" directly above the pairing action.
+    ("wsl-scope-menu-setup", |w| {
+        pose_wsl_scope_menu(w, false);
     }),
-    // Windows Sidebar "Look into" menu with a paired WSL remote: active "WSL distros…" directly above the pairing action.
-    ("wsl-look-into-distros", |w| {
-        pose_wsl_look_into(w, true);
+    // Windows Sidebar scope selector with a paired WSL remote: active "WSL distros…" directly above the pairing action.
+    ("wsl-scope-menu-distros", |w| {
+        pose_wsl_scope_menu(w, true);
     }),
     // Windows Onboarding Step 1 (Providers) with detected WSL2 distros showing the quiet escape hatch.
     ("wsl-onboarding-escape", |w| {
@@ -6666,7 +6666,7 @@ fn pose_wsl_settled(w: &mut Window, snapshot: shaman_protocol::wsl::WslSnapshot)
         });
 }
 
-fn pose_wsl_look_into(w: &mut Window, with_paired_wsl: bool) {
+fn pose_wsl_scope_menu(w: &mut Window, with_paired_wsl: bool) {
     working(w, Platform::Windows);
     let mut remotes = vec![fixtures::remote(
         "studio",

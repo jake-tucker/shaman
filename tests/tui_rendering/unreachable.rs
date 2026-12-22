@@ -1275,7 +1275,7 @@ fn a_fatal_error_that_lowers_the_modal_is_not_overruled_by_a_later_grace() {
 fn a_remote_whose_pairing_ends_stops_being_merely_unreachable() {
     let mut application = shaman::tui::Application::default();
     // The Outlook is Local throughout; studio is reached only as a background
-    // Origin, the way Everywhere keeps it.
+    // Origin, the way All workspaces keeps it.
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     application
         .handle_event(ApplicationEvent::OriginCatalog {

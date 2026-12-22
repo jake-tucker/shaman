@@ -117,9 +117,9 @@ impl Window {
         }
     }
 
-    /// Remote catalog streams the runtime must keep open for the window: every Remote the Sidebar's scope follows,
-    /// the current Outlook where it is a Remote, any Remote carrying Sessions in the followed Subagent tree, and every
-    /// paired non-Revoked Remote held for Notifications.
+    /// Remote catalog streams the runtime must keep open for the window: every Remote the Sidebar lists
+    /// whatever its scope, the current Outlook where it is a Remote, any Remote carrying Sessions in the followed
+    /// Subagent tree, and every paired non-Revoked Remote held for Notifications.
     pub(crate) fn catalog_origins(&self) -> HashSet<Origin> {
         let mut origins = self.model.sidebar().catalog_origins();
         if matches!(self.model.outlook(), Origin::Remote(_)) {
@@ -1389,9 +1389,9 @@ impl Window {
         self.reply(owed::owed(applied));
     }
 
-    /// Turns the Outlook deliberately toward `outlook`, as the Sidebar's "Look into" menu asks: leaves the open
-    /// Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working directory), and
-    /// reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
+    /// Turns the Outlook deliberately toward `outlook`, as choosing one of the machines `/connect` offers does: leaves
+    /// the open Session, stands the Landing where it last stood on `outlook` (or resolves `outlook`'s working
+    /// directory), and reconciles Remote catalog streams. What the Sidebar is narrowed to is left alone.
     pub(crate) fn turn_outlook(&mut self, outlook: Origin) {
         self.leave_look_into();
         if *self.model.outlook() == outlook {

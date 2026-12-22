@@ -2087,8 +2087,8 @@ impl TuiState {
         }
     }
 
-    /// Drops one Origin's rows from the listings, which both a Remote that stopped answering and one whose Pairing ended
-    /// leave behind.
+    /// Drops one Origin's rows from the listings, which both a Remote that
+    /// stopped answering and one whose Pairing ended leave behind.
     fn drop_origin_rows(&mut self, outlook: &Origin) {
         // A Remote this Client can no longer reach at all is past recovering:
         // leaving it in hand would go on refusing everything bound for it long

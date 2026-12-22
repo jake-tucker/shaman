@@ -249,8 +249,8 @@ fn the_smoke_pictures_the_private_invite_review_and_retry() {
 fn the_smoke_pictures_every_surface_of_wsl() {
     let scenes = scenes();
     for scene in [
-        "wsl-look-into-setup",
-        "wsl-look-into-distros",
+        "wsl-scope-menu-setup",
+        "wsl-scope-menu-distros",
         "wsl-onboarding-escape",
         "wsl-sheet-distros",
         "wsl-sheet-setup-progress",

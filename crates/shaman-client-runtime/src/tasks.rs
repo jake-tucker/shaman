@@ -65,8 +65,8 @@ pub(crate) struct SessionTasks {
     /// only their newest choice can land.
     session_attach: SessionAttach,
     /// One in-flight Session listing per surface and Origin: the picker and
-    /// Sidebar list at once, while Everywhere lets the Sidebar ask several
-    /// Servers concurrently. A fresh request supersedes only that exact
+    /// Sidebar list at once, and each may ask several Servers
+    /// concurrently. A fresh request supersedes only that exact
     /// surface-and-Origin conversation.
     listing_sessions: HashMap<
         (shaman_client_model::listing::SessionListSurface, Origin),

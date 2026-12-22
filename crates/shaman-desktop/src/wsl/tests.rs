@@ -164,7 +164,7 @@ fn non_windows_attach_never_sends_wsl_asks_while_windows_reads_cached_snapshot()
 }
 
 #[test]
-fn look_into_menu_places_active_wsl_item_directly_above_pair_hint_on_windows() {
+fn scope_menu_places_active_wsl_item_directly_above_pair_hint_on_windows() {
     let (mut rt, mut replies, _) = attached_on(Platform::Windows);
     let _ = asked(&mut replies);
     feed_wsl_snapshot(
@@ -208,7 +208,7 @@ fn look_into_menu_places_active_wsl_item_directly_above_pair_hint_on_windows() {
 }
 
 #[test]
-fn look_into_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_linux() {
+fn scope_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_linux() {
     let mut paired = distro_entry("Ubuntu", 2, true, WslDistroState::PairedRunning);
     paired.remote_name = Some("Ubuntu".to_owned());
     let snap = ready_snapshot(vec![paired]);
@@ -228,7 +228,7 @@ fn look_into_menu_switches_to_wsl_distros_when_paired_and_is_absent_on_mac_and_l
         press(&mut rt, "sidebar-scope");
         assert!(
             find(&rt, OUTLOOK_WSL_KEY).is_none(),
-            "{platform:?} must not render WSL item in Look-into menu"
+            "{platform:?} must not render WSL item in the scope selector"
         );
         assert!(
             find(&rt, "outlook-pair-hint").is_some(),
