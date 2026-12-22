@@ -30,7 +30,12 @@ impl StorageRepository {
                 .optional()
                 .map_err(|error| StorageError::Read(error.to_string()))?;
             Ok(record
-                .and_then(|record| serde_json::from_str(&record).ok())
+                .map(|record| {
+                    serde_json::from_str(&record).unwrap_or_else(|error| {
+                        tracing::warn!("what the landing remembers no longer decodes: {error}");
+                        LandingMemory::default()
+                    })
+                })
                 .unwrap_or_default())
         })
         .await
