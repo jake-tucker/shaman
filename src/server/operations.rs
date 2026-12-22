@@ -703,23 +703,18 @@ impl SessionOperations {
 
         let _owner_in_use = self.hydrate_prompt_owner(request.prompt.id).await?;
 
-        // Whether the Landing's own Selection is the user's still: the one
-        // begun under is not to take its place once something is withheld.
-        let mut mode_withheld = false;
         if let Some(selection) = request.agent_selection.take() {
             request.agent_selection = Some(
                 self.normalize_agent_selection(selection)
                     .map_err(PromptRefusal::AgentSelection)?,
             );
         } else if let Some(landing) = self.landing_selection() {
-            let selection = match peer.map(|peer| self.sessions.ceiling_of(peer)) {
+            request.agent_selection = Some(match peer.map(|peer| self.sessions.ceiling_of(peer)) {
                 Some(ceiling) if !ceiling.is_unrestricted() => {
-                    self.model_catalog.without_mode(landing.clone())
+                    self.model_catalog.without_mode(landing)
                 }
-                _ => landing.clone(),
-            };
-            mode_withheld = selection != landing;
-            request.agent_selection = Some(selection);
+                _ => landing,
+            });
         }
         if let Some(posture) = &request.approval_posture {
             let Some(provider) = self.beginning_provider(request.agent_selection.as_ref()) else {
@@ -908,9 +903,6 @@ impl SessionOperations {
             }
         }
 
-        if !mode_withheld && let Some(selection) = snapshot.session.agent_selection.clone() {
-            self.landing_agent_selection.confirm(selection);
-        }
         if let Some(guard) = mutation.take() {
             self.providers
                 .hold_checkout_guard(snapshot.session.id, snapshot.prompts[0].id, guard);

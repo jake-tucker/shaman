@@ -6176,9 +6176,6 @@ async fn update_agent_selection(
                     .schedule_prompt(session_id, prompt_id)
                     .expect("stored Sessions retain their Provider actor");
             }
-            state
-                .landing_agent_selection
-                .confirm(mutation.selection.clone());
             Json(mutation.selection).into_response()
         }
         Err(AgentSelectionMutationError::SessionNotFound) => session_error_response(

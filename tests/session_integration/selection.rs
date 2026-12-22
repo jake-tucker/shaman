@@ -137,7 +137,7 @@ async fn agent_selection_changes_do_not_rewrite_an_active_turn_identity() {
 }
 
 #[tokio::test]
-async fn session_creation_makes_the_landing_agent_selection_authoritative() {
+async fn neither_beginning_a_session_nor_changing_its_agent_saves_a_landing_selection() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, _provider) = ControlledProvider::new();
@@ -176,7 +176,39 @@ async fn session_creation_makes_the_landing_agent_selection_authoritative() {
         .json::<SessionSnapshot>()
         .await
         .expect("decode selected Session");
-    assert_eq!(created.session.agent_selection, Some(selection));
+    assert_eq!(created.session.agent_selection, Some(selection.clone()));
+
+    crate::support::loopback_client()
+        .post(format!(
+            "{}/v1/sessions/{}/agent-selection",
+            descriptor.base_url, created.session.id
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&UpdateAgentSelectionRequest {
+            operation_id: AgentSelectionOperationId::new(),
+            selection: AgentSelection {
+                model: ModelId::new("gpt-next"),
+                ..selection
+            },
+        })
+        .send()
+        .await
+        .expect("change the open Session's Agent")
+        .error_for_status()
+        .expect("the Session takes another Model");
+    let health = crate::support::loopback_client()
+        .get(format!("{}/health", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("read health")
+        .json::<Health>()
+        .await
+        .expect("decode health");
+    assert_eq!(
+        health.landing_agent_selection, None,
+        "each Session's Agent is that Session's alone"
+    );
 
     server.shutdown().await.expect("shut down server");
 }
