@@ -887,7 +887,7 @@ fn machine_choice_returns_to_composer_on_escape_and_current_machine() {
             press(&mut rt, &crate::machine_choice::machine_key(&Origin::Local));
         }
         settled(&mut rt);
-        assert!(!rt.state.choosing_machine_in_the_sidebar());
+        assert!(!rt.state.choosing_scope_or_machine());
         assert!(!rt.state.panes.sidebar.is_peeking());
         assert_eq!(rt.state.model.key_surface(), KeySurface::Composer);
         assert!(rt.state.composer.focused);
