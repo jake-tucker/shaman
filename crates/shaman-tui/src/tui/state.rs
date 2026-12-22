@@ -1224,9 +1224,6 @@ impl TuiState {
     ) {
         self.leave_route_surfaces();
         self.report_attachments_left_behind(left_behind);
-        // The Usage Metrics view stays open over the turn, reading anew what
-        // it showed of the Server turned from.
-        self.metrics_view.turn_toward(&outlook);
         self.pending_workspace_resolutions.clear();
         self.model.worktree_picker_mut().close();
         self.model
@@ -6142,14 +6139,16 @@ impl Application {
             self.state.close_composer_mode();
             self.state.sync_composer_completion();
         }
+        // Refused there where they may not be read.
+        if self.state.metrics_view.is_open()
+            && moved.remotes.contains(self.state.metrics_view.machine())
+        {
+            let read = self.read_metrics_tab();
+            self.state.asked_again.push(read);
+        }
         let outlook = self.state.model.outlook().clone();
         if !moved.remotes.contains(&outlook) {
             return;
-        }
-        // Refused there where they may not be read.
-        if self.state.metrics_view.is_open() {
-            let read = self.read_metrics_tab();
-            self.state.asked_again.push(read);
         }
         if let Some(why) = self.state.model.why_browsing_not_allowed(&outlook) {
             if self.state.browser_choice_lands() && self.state.model.directory_browser().is_open() {
@@ -8279,19 +8278,12 @@ impl Application {
     /// Refuses `command`, where the reader can see it, where the Server its
     /// work is bound for does not let this side do it, and answers whether it
     /// did. What changes a Session or a Workspace it names is refused as every
-    /// such act is ([`Self::refuse_act_on`]). The Usage Metrics view opens
-    /// whatever is allowed, and says so itself.
+    /// such act is ([`Self::refuse_act_on`]).
     fn refuse_if_not_allowed(
         &mut self,
         command: SemanticCommandId,
         subject: &SemanticSubject,
     ) -> bool {
-        if matches!(
-            command,
-            SemanticCommandId::MetricsShow | SemanticCommandId::MetricsRefresh
-        ) {
-            return false;
-        }
         match subject {
             SemanticSubject::Session(SessionReference { origin, .. })
             | SemanticSubject::Origin(origin)
@@ -10653,6 +10645,27 @@ impl Application {
         }
     }
 
+    /// Reads the machine at `place` among those the open Usage Metrics view
+    /// offers, where that changed the one it reads.
+    fn choose_metrics_machine(&mut self, place: usize) -> ApplicationTransition {
+        let view = &mut self.state.metrics_view;
+        if view.is_open() && view.choose_machine(place, self.state.model.remotes()) {
+            self.read_metrics_tab_lacking()
+        } else {
+            ApplicationTransition::Continue
+        }
+    }
+
+    /// Falls the Usage Metrics view back to this machine where it reads
+    /// `origin`, whose Pairing ended, reading this machine's figures where it
+    /// is open.
+    fn leave_metrics_machine(&mut self, origin: &Origin) {
+        if self.state.metrics_view.leave_machine(origin) && self.state.metrics_view.is_open() {
+            let read = self.read_metrics_tab();
+            self.state.asked_again.push(read);
+        }
+    }
+
     /// Shows `tab` in the open Usage Metrics view, reading it where it has
     /// no figures for the range: each tab keeps what it read, so switching
     /// back and forth reads nothing again.
@@ -10670,10 +10683,8 @@ impl Application {
     fn read_metrics_tab_lacking(&mut self) -> ApplicationTransition {
         let view = &self.state.metrics_view;
         let lacking = match view.tab() {
-            MetricsTab::Overview => view.overview_lacks_report(self.state.model.outlook()),
-            MetricsTab::Insights => view
-                .insights()
-                .lacks(self.state.model.outlook(), view.range()),
+            MetricsTab::Overview => view.overview_lacks_report(),
+            MetricsTab::Insights => view.insights().lacks(view.machine(), view.range()),
         };
         if lacking {
             self.read_metrics_tab()
@@ -10708,10 +10719,10 @@ impl Application {
         }
     }
 
-    /// Asks the Server the Outlook is turned toward for the Insights of the
-    /// Usage Metrics view's range, cut by the reader's calendar now.
+    /// Asks the Usage Metrics view's machine for the Insights of its range,
+    /// cut by the reader's calendar now.
     fn read_insights(&mut self) -> ApplicationTransition {
-        let origin = self.state.model.outlook().clone();
+        let origin = self.state.metrics_view.machine().clone();
         if self.refuse_if_unreachable(&origin) || self.refuse_metrics(&origin) {
             return ApplicationTransition::Continue;
         }
@@ -10741,10 +10752,7 @@ impl Application {
         let range = view.range();
         let Some(key) = view
             .is_open()
-            .then(|| {
-                view.insights()
-                    .workspace(self.state.model.outlook(), range, item)
-            })
+            .then(|| view.insights().workspace(view.machine(), range, item))
             .flatten()
         else {
             return ApplicationTransition::Continue;
@@ -10780,7 +10788,8 @@ impl Application {
         let view = &mut self.state.metrics_view;
         if view.is_open() {
             let range = view.range();
-            act(view.insights_mut(), self.state.model.outlook(), range);
+            let machine = view.machine().clone();
+            act(view.insights_mut(), &machine, range);
         }
         ApplicationTransition::Continue
     }
@@ -10844,9 +10853,9 @@ impl Application {
 
     /// Opens the `place`-th of the Sessions the open Usage Metrics view lists
     /// as costing the most, closing the view, as a Sidebar row opens one: it
-    /// lives on the Server the report naming it was read from, the one the
-    /// Outlook names, so the route moves now and the attach follows it. The
-    /// Session already open is only uncovered.
+    /// lives on the machine the report naming it was read from, which the
+    /// Outlook turns toward where it faces another. The Session already open
+    /// is only uncovered.
     fn open_metrics_session(&mut self, place: usize) -> ApplicationTransition {
         let view = &mut self.state.metrics_view;
         let Some(session) = view.is_open().then(|| view.top_session(place)).flatten() else {
@@ -10856,16 +10865,19 @@ impl Application {
         if self.state.settled_open_session() == Some(&session) {
             return ApplicationTransition::Continue;
         }
+        if session.origin != *self.state.model.outlook() {
+            return self.open_across_outlook(session);
+        }
         self.state.open_session_route(session.clone());
         ApplicationTransition::ViewAndAttachSession(session)
     }
 
-    /// Asks the Server the Outlook is turned toward for the Usage Metrics
-    /// view's buckets, cut by the reader's calendar now.
+    /// Asks the Usage Metrics view's machine for its buckets, cut by the
+    /// reader's calendar now.
     fn read_usage_metrics(&mut self) -> ApplicationTransition {
         // A range chosen while the Origin has stopped answering is still
         // chosen, and its read refused in the view.
-        let origin = self.state.model.outlook().clone();
+        let origin = self.state.metrics_view.machine().clone();
         if self.refuse_if_unreachable(&origin) || self.refuse_metrics(&origin) {
             return ApplicationTransition::Continue;
         }
@@ -11145,6 +11157,9 @@ impl Application {
         // Purge removed Remotes' TUI-only memories BEFORE re-keying renamed
         // Remotes, matching the model's remove-before-rename order so a
         // coalesced `remove(X) + rename(Y -> X)` never wipes live Y.
+        for (name, _) in changed.ended() {
+            self.leave_metrics_machine(&Origin::Remote(name));
+        }
         for name in &changed.removed {
             self.state
                 .purge_removed_tui_origin(&Origin::Remote(name.clone()));
@@ -11247,6 +11262,7 @@ impl Application {
             let Some(name) = outlook.remote_name().map(str::to_owned) else {
                 return Ok(ApplicationTransition::Continue);
             };
+            self.leave_metrics_machine(&outlook);
             if is_current {
                 self.state.connect_overlay.remote_failed(&name, *status);
             }
@@ -13878,6 +13894,16 @@ impl Application {
                 self.state.metrics_view.close();
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::MetricsMachineSelect { machine } => {
+                Ok(self.choose_metrics_machine(machine))
+            }
+            SemanticCommandId::MetricsMachineNext => {
+                let next = self
+                    .state
+                    .metrics_view
+                    .next_machine(self.state.model.remotes());
+                Ok(self.choose_metrics_machine(next))
+            }
             SemanticCommandId::MetricsRangeSelect(range) => Ok(self.choose_metrics_range(range)),
             SemanticCommandId::MetricsRangeNext => {
                 let range = self.state.metrics_view.range().next();
@@ -15720,17 +15746,6 @@ impl Application {
                 self.read_move_picker(origin)
             }
             _ => ApplicationTransition::Continue,
-        }
-    }
-
-    /// The read the open Usage Metrics view needs once the Outlook has
-    /// turned beneath it: its showing tab's, from the Server the Outlook now
-    /// names, where it holds none from there nor awaits one.
-    pub fn take_metrics_read_after_turn(&mut self) -> ApplicationTransition {
-        if self.state.metrics_view.is_open() {
-            self.read_metrics_tab_lacking()
-        } else {
-            ApplicationTransition::Continue
         }
     }
 

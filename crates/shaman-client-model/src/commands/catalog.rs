@@ -1367,10 +1367,10 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         id: SemanticCommandId::MetricsShow,
         over_issues: OverIssues::Leaves,
         title: "Show metrics",
-        // It reads the Server the Outlook is turned toward, so an Origin
-        // that has stopped answering refuses it.
-        reach: SemanticReach::Origin,
-        description: "Show the usage metrics of every session on the outlook's server",
+        // The view opens whatever its machine answers, and says there why
+        // that machine's figures cannot be read.
+        reach: SemanticReach::Client,
+        description: "Show the usage metrics of every session on a machine",
         only: None,
         listed: Some(ListedCommand::in_group(CommandGroup::View)),
         slash: Some(SlashCommand {
@@ -1795,7 +1795,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // It acts on the metrics view, which is never open beneath.
         over_issues: OverIssues::Stands,
         title: "Refresh metrics",
-        reach: SemanticReach::Origin,
+        reach: SemanticReach::Client,
         description: "Read the usage metrics view's figures again",
         only: None,
         listed: None,
@@ -1810,6 +1810,30 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Close metrics",
         reach: SemanticReach::Client,
         description: "Close the usage metrics view",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::MetricsMachineNext,
+        over_issues: OverIssues::Leaves,
+        title: "Next metrics machine",
+        reach: SemanticReach::Client,
+        description: "Show the next machine's usage in the usage metrics view",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
+        id: SemanticCommandId::MetricsMachineSelect { machine: 0 },
+        over_issues: OverIssues::Leaves,
+        title: "Choose metrics machine",
+        reach: SemanticReach::Client,
+        description: "Show one machine's usage in the usage metrics view",
         only: None,
         listed: None,
         slash: None,

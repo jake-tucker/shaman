@@ -186,10 +186,19 @@ fn a_command_its_remote_does_not_allow_says_why_and_the_rest_stand() {
         Some("Directory browsing is not allowed on studio")
     );
     assert_eq!(
-        unavailable(&model, Id::MetricsShow).as_deref(),
+        model
+            .why_metrics_not_allowed(&Origin::Remote("studio".to_owned()))
+            .as_deref(),
         Some("Usage metrics are not allowed on studio")
     );
-    for id in [Id::SessionList, Id::WorkspaceList, Id::SessionContext] {
+    for id in [
+        Id::SessionList,
+        Id::WorkspaceList,
+        Id::SessionContext,
+        // The view opens, and says itself what its machine does not allow.
+        Id::MetricsShow,
+        Id::MetricsRefresh,
+    ] {
         assert_eq!(unavailable(&model, id), None, "{id:?}");
     }
 

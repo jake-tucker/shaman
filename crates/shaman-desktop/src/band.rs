@@ -19,7 +19,7 @@ use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateL
 use shaman_client_model::client::{GitPill, LinksPill};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::header::{INITIALISING_TITLE, SessionHeader};
-use shaman_client_model::remotes::RemoteRenames;
+use shaman_client_model::remotes::{RemoteRenames, machine_label};
 use shaman_client_model::subagent_tree::TrailCrumb;
 use shaman_client_model::working::WorkingState;
 use shaman_protocol::Origin;
@@ -283,8 +283,8 @@ fn header(window: &Window, fit: Fit, kit: &Kit) -> El {
         .shrink();
     if window.metrics.is_open() {
         return line.child(title("Metrics".to_owned(), fit, kit)).child(
-            text(format!("· {}", crate::metrics::outlook_label(window)))
-                .key("band-outlook")
+            text(format!("· {}", machine_label(window.metrics.machine())))
+                .key("band-machine")
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
                 .truncate()

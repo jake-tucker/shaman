@@ -327,7 +327,6 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
     use SemanticCommandId as Id;
     match id {
         Id::WorkspaceBrowse => Some(PeerCapability::FilesystemRead),
-        Id::MetricsShow | Id::MetricsRefresh => Some(PeerCapability::UsageRead),
         Id::SessionNew
         | Id::SessionSidekick
         | Id::SessionSettle
@@ -449,7 +448,11 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::ContextPageUp
         | Id::ContextPageDown
         | Id::ContextClose
+        // The Usage Metrics view opens whatever is allowed, and says so itself.
+        | Id::MetricsShow
+        | Id::MetricsRefresh
         | Id::MetricsClose
+        | Id::MetricsMachineNext
         | Id::MetricsRangeNext
         | Id::MetricsRangePrevious
         | Id::MetricsMeasureNext
@@ -776,6 +779,7 @@ const fn needed_by(id: SemanticCommandId) -> Option<PeerCapability> {
         | Id::WorktreeSelect
         | Id::WorktreeClose
         | Id::PointerClick { .. }
+        | Id::MetricsMachineSelect { .. }
         | Id::MetricsRangeSelect(_)
         | Id::MetricsMeasureSelect(_)
         | Id::MetricsBreakdownSelect(_)

@@ -119,7 +119,7 @@ fn remote_unreachable_in_menu(window: &Window, origin: &Origin) -> bool {
 
 /// The menu item standing for the machine `origin`: a Remote by its Icon, with what it lets this side do and whether it
 /// is out of reach.
-fn machine_item(window: &Window, origin: &Origin, kit: &Kit) -> MenuItem {
+pub(crate) fn machine_item(window: &Window, origin: &Origin, kit: &Kit) -> MenuItem {
     let label = machine_label(origin).to_owned();
     let item = MenuItem::new(label.clone());
     let Some(remote) = origin.remote_name() else {

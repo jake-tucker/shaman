@@ -1,13 +1,12 @@
 //! The Insights tab of the Usage Metrics view: how the Sessions on the
-//! Outlook's Server worked over the range the Overview tab shares with it.
+//! machine it reads worked over the range the Overview tab shares with it.
 
 use super::{
-    HEIGHT, NEW_YORK, WIDTH, afternoon, answer, ask, expect_read, in_new_york, press, press_at,
-    reader_in, remove_studio, report, row, screen, wheel, zone,
+    HEIGHT, NEW_YORK, WIDTH, afternoon, answer, ask, ask_studio, expect_read, in_new_york, press,
+    press_at, reader_beside_studio, reader_in, remove_studio, report, row, screen, wheel,
 };
 use crate::tui_rendering::support::{
-    application_looking_at_studio, grace_elapses, invoke, key, rendered_application_buffer,
-    studio_stops_answering, text_position,
+    grace_elapses, invoke, key, rendered_application_buffer, studio_stops_answering, text_position,
 };
 use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use jiff::civil::date;
@@ -65,7 +64,7 @@ fn expect_insights_reads(transition: ApplicationTransition) -> InsightsReads {
             workspaces_request_id,
             workspaces,
         },
-        other => panic!("the tab reads the outlook's server's insights, not {other:?}"),
+        other => panic!("the tab reads its machine's insights, not {other:?}"),
     }
 }
 
@@ -620,10 +619,8 @@ fn a_refused_read_shows_its_reason_in_place_of_the_panels() {
 
 #[test]
 fn insights_asked_of_a_remote_that_stopped_answering_are_refused_in_the_tab() {
-    let mut application = application_looking_at_studio()
-        .with_session_clock(afternoon)
-        .with_time_zone(zone(NEW_YORK));
-    let (origin, request_id, query) = ask(&mut application);
+    let mut application = reader_beside_studio();
+    let (origin, request_id, query) = ask_studio(&mut application);
     answer(&mut application, request_id, Ok(report(&query)));
     let (insights_origin, request_id, _) =
         expect_insights_read(ctrl(&mut application, KeyCode::Right));
@@ -652,11 +649,9 @@ fn answer_reads(application: &mut Application, reads: &InsightsReads, insights: 
 }
 
 #[test]
-fn turning_the_outlook_beneath_insights_reads_both_tabs_from_the_server_it_now_names() {
-    let mut application = application_looking_at_studio()
-        .with_session_clock(afternoon)
-        .with_time_zone(zone(NEW_YORK));
-    let (_, request_id, query) = ask(&mut application);
+fn a_machine_whose_pairing_ends_beneath_insights_gives_both_tabs_way_to_this_one() {
+    let mut application = reader_beside_studio();
+    let (_, request_id, query) = ask_studio(&mut application);
     answer(&mut application, request_id, Ok(report(&query)));
     let reads = expect_insights_reads(ctrl(&mut application, KeyCode::Right));
     answer_reads(&mut application, &reads, worked());
@@ -675,7 +670,7 @@ fn turning_the_outlook_beneath_insights_reads_both_tabs_from_the_server_it_now_n
     assert_eq!(
         origin,
         Origin::Local,
-        "studio's Overview went with the outlook, so this machine's is read"
+        "studio's Overview went with the pairing, so this machine's is read"
     );
 }
 

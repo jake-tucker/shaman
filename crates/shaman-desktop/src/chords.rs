@@ -250,6 +250,7 @@ impl Window {
             || self.sidebar.menu.is_some()
             || self.sidebar.unreachable_menu.is_some()
             || self.pickers.workspace_menu.is_some()
+            || self.metrics.choosing_machine
             || self.issues_menu_open()
     }
 
@@ -572,6 +573,20 @@ impl Window {
                 } else {
                     false
                 }
+            }
+            SemanticCommandId::MetricsMachineSelect { machine } => {
+                let open = self.metrics.is_open();
+                if open {
+                    self.choose_metrics_machine(machine);
+                }
+                open
+            }
+            SemanticCommandId::MetricsMachineNext => {
+                let open = self.metrics.is_open();
+                if open {
+                    self.choose_next_metrics_machine();
+                }
+                open
             }
             SemanticCommandId::MetricsClose => {
                 if self.metrics.is_open() {

@@ -1,6 +1,6 @@
-//! The Usage Metrics view: what the Sessions living on the Server the
-//! Outlook is turned toward consumed over a span of time, read on request
-//! and drawn over the whole frame. Nothing in it updates live; a refresh
+//! The Usage Metrics view: what the Sessions living on one machine's
+//! Server consumed over a span of time, read on request and drawn over the
+//! whole frame. The reader chooses the machine in the view itself. Nothing in it updates live; a refresh
 //! reads again.
 //!
 //! It has two tabs sharing one range: Overview, which charts what was
@@ -16,10 +16,14 @@ mod view;
 
 use crate::tui::metrics::calendar::MetricsRangeView as _;
 use crate::tui::metrics::chart::MetricsMeasureView as _;
-use std::{cell::Cell, collections::HashSet};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+};
 
 use jiff::tz::TimeZone;
 use ratatui::layout::{Position, Rect};
+use shaman_client_model::{metrics::MetricsMachine, remotes::KnownRemotes};
 use uuid::Uuid;
 
 use crate::protocol::{
@@ -159,6 +163,8 @@ pub use shaman_client_model::metrics::MetricsReadRefusal;
 #[derive(Clone, Debug, Default)]
 pub(super) struct MetricsView {
     open: bool,
+    /// The machine both tabs read, whose figures alone the view holds.
+    machine: MetricsMachine,
     tab: MetricsTab,
     /// The range both tabs show.
     range: MetricsRange,
@@ -168,10 +174,10 @@ pub(super) struct MetricsView {
     /// the other breakdowns, which it does not change, and offered again
     /// with the Model breakdown.
     model_view: UsageMetricsModelView,
-    /// The read the view awaits, the Outlook it asked, and what it asked for.
+    /// The read the view awaits, the machine it asked, and what it asked for.
     asked: Option<(Uuid, Origin, Asked)>,
-    /// The last report read, with the Outlook it was read from and the
-    /// buckets it answers: shown only while the Outlook names that Server.
+    /// The last report read, with the machine it was read from and the
+    /// buckets it answers.
     shown: Option<(Origin, RangeBuckets, UsageMetricsReport)>,
     /// Why the last read gave no report.
     refusal: Option<MetricsReadRefusal>,
@@ -198,6 +204,9 @@ pub(super) struct MetricsView {
     earliest: EarliestWork,
     /// Where the last frame drew what a pointer can act on.
     targets: Cell<Targets>,
+    /// Where it drew each machine the selector offers a click on, by the
+    /// machine's place among those offered.
+    machine_targets: RefCell<Vec<(usize, Rect)>>,
     /// The Insights tab's reports and focus.
     insights: InsightsView,
 }
@@ -322,6 +331,8 @@ impl BarStrip {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MetricsTarget {
     Close,
+    /// A machine, by its place among those offered.
+    Machine(usize),
     Tab(MetricsTab),
     Range(MetricsRange),
     Measure(MetricsMeasure),
@@ -388,24 +399,43 @@ impl MetricsView {
         self.earliest = EarliestWork::Unknown;
     }
 
-    /// Lets go of every figure, and every read awaited, that is not of the
-    /// Server `outlook` names, on both tabs, as the Outlook turns toward it:
-    /// the tabs describe one Server, and figures of the one turned from must
-    /// not stand under the other's name. When All time begins is that
-    /// Server's to say again.
-    pub(super) fn turn_toward(&mut self, outlook: &Origin) {
-        let elsewhere = self
-            .shown
-            .as_ref()
-            .map(|(origin, _, _)| origin)
-            .into_iter()
-            .chain(self.asked.as_ref().map(|(_, origin, _)| origin))
-            .any(|origin| origin != outlook);
-        if elsewhere {
-            self.forget_figures();
-            self.earliest = EarliestWork::Unknown;
+    /// The machine whose Server the view reads.
+    pub(super) fn machine(&self) -> &Origin {
+        self.machine.origin()
+    }
+
+    /// The place among the machines offered of the one after the view's.
+    pub(super) fn next_machine(&self, remotes: &KnownRemotes) -> usize {
+        self.machine.next(remotes)
+    }
+
+    /// Reads the machine at `place` among those offered from now on,
+    /// answering whether that changed it, so that it must be read anew.
+    pub(super) fn choose_machine(&mut self, place: usize, remotes: &KnownRemotes) -> bool {
+        let moved = self.machine.choose(place, remotes);
+        if moved {
+            self.leave_machine_figures();
         }
-        self.insights.keep_only(outlook);
+        moved
+    }
+
+    /// Falls back to this machine where the view read `origin`, whose
+    /// Pairing ended, answering whether it did.
+    pub(super) fn leave_machine(&mut self, origin: &Origin) -> bool {
+        let left = self.machine.leave(origin);
+        if left {
+            self.leave_machine_figures();
+        }
+        left
+    }
+
+    /// Lets go of every figure, and every read awaited, of the machine just
+    /// left, on both tabs: they must not stand under another's name. When
+    /// All time begins is the machine's now read to say.
+    fn leave_machine_figures(&mut self) {
+        self.forget_figures();
+        self.earliest = EarliestWork::Unknown;
+        self.insights.keep_only(self.machine.origin());
     }
 
     /// Re-keys the view's held report, in-flight read, and Insights cache
@@ -414,6 +444,7 @@ impl MetricsView {
         if renames.is_empty() {
             return;
         }
+        self.machine.rename_origins(renames);
         if let Some((_, origin, _)) = &mut self.asked {
             renames.apply_origin(origin);
         }
@@ -441,19 +472,11 @@ impl MetricsView {
         changed
     }
 
-    /// Whether the Overview has no report from `outlook` to show nor one
-    /// on its way, so showing it must read: a read that was refused is read
-    /// again, as Insights reads a refused range again.
-    pub(super) fn overview_lacks_report(&self, outlook: &Origin) -> bool {
-        let shown = self
-            .shown
-            .as_ref()
-            .is_some_and(|(origin, _, _)| origin == outlook);
-        let asked = self
-            .asked
-            .as_ref()
-            .is_some_and(|(_, origin, _)| origin == outlook);
-        !shown && !asked
+    /// Whether the Overview has no report to show nor one on its way, so
+    /// showing it must read: a read that was refused is read again, as
+    /// Insights reads a refused range again.
+    pub(super) fn overview_lacks_report(&self) -> bool {
+        self.shown.is_none() && self.asked.is_none()
     }
 
     /// Lets go of the Overview's report, as a refresh of Insights does: it
@@ -686,9 +709,8 @@ impl MetricsView {
     }
 
     /// The `place`-th of the Sessions the view lists as costing the most,
-    /// on the Server the report naming it was read from — the one the
-    /// Outlook names, since the view lets go of any other's report as the
-    /// Outlook turns — where it lists that many.
+    /// on the machine the report naming it was read from, where it lists
+    /// that many.
     pub(super) fn top_session(&self, place: usize) -> Option<SessionReference> {
         let (origin, _, _) = self.shown.as_ref()?;
         let session_id = *self.top_session_ids().get(place)?;
@@ -927,14 +949,9 @@ impl MetricsView {
         self.asked.is_some()
     }
 
-    /// What the Overview shows of the Server `outlook` names: never a
-    /// report read from another.
-    pub(super) fn content(&self, outlook: &Origin) -> MetricsContent<'_> {
-        let shown = self
-            .shown
-            .as_ref()
-            .filter(|(origin, _, _)| origin == outlook);
-        match (shown, &self.refusal) {
+    /// What the Overview shows of the machine it reads.
+    pub(super) fn content(&self) -> MetricsContent<'_> {
+        match (&self.shown, &self.refusal) {
             (Some((_, buckets, report)), _) => MetricsContent::Report { buckets, report },
             (None, Some(refusal)) => MetricsContent::Refused(refusal),
             (None, None) => MetricsContent::Reading,
@@ -944,11 +961,16 @@ impl MetricsView {
     /// Forgets where the last frame drew anything, before the next draws.
     pub(super) fn forget_targets(&self) {
         self.targets.set(Targets::default());
+        self.machine_targets.borrow_mut().clear();
         self.insights.forget_targets();
     }
 
     pub(super) fn record_close_target(&self, area: Rect) {
         self.update_targets(|targets| targets.close = Some(area));
+    }
+
+    pub(super) fn record_machine_target(&self, place: usize, area: Rect) {
+        self.machine_targets.borrow_mut().push((place, area));
     }
 
     pub(super) fn record_tab_target(&self, tab: MetricsTab, area: Rect) {
@@ -999,6 +1021,14 @@ impl MetricsView {
         let on = |area: Option<Rect>| area.is_some_and(|area| area.contains(position));
         if on(targets.close) {
             return Some(MetricsTarget::Close);
+        }
+        if let Some((place, _)) = self
+            .machine_targets
+            .borrow()
+            .iter()
+            .find(|(_, area)| area.contains(position))
+        {
+            return Some(MetricsTarget::Machine(*place));
         }
         if let Some(tab) = MetricsTab::ALL
             .into_iter()

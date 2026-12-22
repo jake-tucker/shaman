@@ -269,10 +269,7 @@ impl Window {
         {
             self.close_pickers_and_focus_composer();
         }
-        // Metrics standing open over a Remote that comes to allow them are read then.
-        if self.metrics.is_open() && self.metrics.holds_nothing_of(&outlook) {
-            asks.extend(self.ask_metrics_reads(true));
-        }
+        asks.extend(self.owed_metrics_reads());
         if self.resolves_places_on(&outlook)
             && self.resolution.take_deferred_remote_outlook(&outlook)
         {

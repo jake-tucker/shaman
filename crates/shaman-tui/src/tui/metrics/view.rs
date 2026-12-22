@@ -1,5 +1,5 @@
-//! Draws the Usage Metrics view over the whole frame: a title bar with its
-//! close control and the tab bar under it, then the tab showing. Overview
+//! Draws the Usage Metrics view over the whole frame: a title bar with the
+//! machines it can read and its close control and the tab bar under it, then the tab showing. Overview
 //! draws the range bar and the measures beside it, then the range's
 //! headline figures, the chart, and its legend — with the Usage mix strip
 //! under it for Tokens — and the Sessions that cost the most beneath them,
@@ -20,12 +20,15 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
 };
+use shaman_client_model::{
+    metrics::MetricsMachine,
+    remotes::{KnownRemotes, machine_label},
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
     protocol::{
-        Origin, UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsReport,
-        UsageMetricsSession,
+        UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsReport, UsageMetricsSession,
     },
     theme::Theme,
 };
@@ -51,6 +54,8 @@ const LEGEND_BAR: u16 = 24;
 const LEGEND_LABEL: usize = 32;
 /// Columns between a row of tabs and what follows it on the controls row.
 const CONTROL_GAP: u16 = 4;
+/// Columns from the view's name to the machines after it in the title bar.
+const MACHINES_AFTER: u16 = 10;
 /// Columns between one tab's place in a row of them and the next's.
 const TAB_GAP: u16 = 1;
 /// What stands before the breakdowns on the controls row.
@@ -100,12 +105,12 @@ const TOO_SMALL: &str = "Make the terminal larger to see usage metrics";
 const UNCHARTED: &str =
     "This usage was recorded before Shaman timed turns, so none of it can be charted.";
 
-/// Draws `view` over the whole frame, the Outlook turned toward `outlook`,
-/// whose figures alone it shows.
+/// Draws `view` over the whole frame, offering the machines among `remotes`
+/// where any is paired.
 pub(in crate::tui) fn render(
     frame: &mut Frame<'_>,
     view: &MetricsView,
-    outlook: &Origin,
+    remotes: &KnownRemotes,
     theme: &Theme,
 ) {
     let area = frame.area();
@@ -130,6 +135,18 @@ pub(in crate::tui) fn render(
     view.record_close_target(Rect::new(close_x, area.y, close_width, 1));
     let refresh_x = close_x.saturating_sub(u16::try_from(REFRESH.width()).unwrap_or(0) + 3);
     buffer.set_string(refresh_x, area.y, REFRESH, subdued);
+    render_machines(
+        buffer,
+        Rect::new(
+            area.x + 1 + MACHINES_AFTER,
+            area.y,
+            refresh_x.saturating_sub(area.x + 1 + MACHINES_AFTER + CONTROL_GAP),
+            1,
+        ),
+        view,
+        remotes,
+        theme,
+    );
     for x in area.x + 1..area.right().saturating_sub(1) {
         buffer.set_string(x, area.y + 1, "─", theme.border.subdued);
     }
@@ -143,7 +160,7 @@ pub(in crate::tui) fn render(
         theme,
     );
     if view.tab() == MetricsTab::Insights {
-        render_insights(buffer, area, view, outlook, theme);
+        render_insights(buffer, area, view, theme);
         return;
     }
     let range = view.range();
@@ -200,7 +217,7 @@ pub(in crate::tui) fn render(
         // Figures that could not be read again stay, saying why above them.
         let note = truncate_to_width(&stale_note(refusal), room);
         buffer.set_string(area.x + INSET, status_y, note, theme.feedback.error);
-    } else if view.is_reading() && matches!(view.content(outlook), MetricsContent::Report { .. }) {
+    } else if view.is_reading() && matches!(view.content(), MetricsContent::Report { .. }) {
         buffer.set_string(area.x + INSET, status_y, "Refreshing…", subdued);
     }
 
@@ -214,7 +231,7 @@ pub(in crate::tui) fn render(
     // draws, the hidden series among them: All time's count every Turn,
     // untimed ones too, where the chart can place only the timed.
     let mut headed = None;
-    if let MetricsContent::Report { report, .. } = view.content(outlook) {
+    if let MetricsContent::Report { report, .. } = view.content() {
         let whole = if range == MetricsRange::AllTime {
             &report.across_buckets_and_untimed
         } else {
@@ -235,7 +252,7 @@ pub(in crate::tui) fn render(
             headed = Some(whole);
         }
     }
-    if matches!(view.content(outlook), MetricsContent::Report { .. }) {
+    if matches!(view.content(), MetricsContent::Report { .. }) {
         // No legend or Session rows drawn until they say otherwise, so a
         // frame with no room for any leaves none to focus.
         view.record_legend_targets([None; LEGEND_SERIES]);
@@ -247,7 +264,7 @@ pub(in crate::tui) fn render(
     // The wheel steps ranges over where the chart stands, drawn or not, so a
     // range with nothing to draw can still be stepped past.
     view.record_chart_target(body);
-    match view.content(outlook) {
+    match view.content() {
         MetricsContent::Reading => {
             buffer.set_string(body.x, body.y, "Reading usage metrics…", subdued);
         }
@@ -413,13 +430,8 @@ const UNTIMED_NOTE: &str = "Turns recorded before Shaman timed turns are not inc
 /// The Insights tab beneath the tab bar: the range bar alone, the row under
 /// it saying what became of a read — or of All time, what it leaves out —
 /// and the panels.
-fn render_insights(
-    buffer: &mut Buffer,
-    area: Rect,
-    view: &MetricsView,
-    outlook: &Origin,
-    theme: &Theme,
-) {
+fn render_insights(buffer: &mut Buffer, area: Rect, view: &MetricsView, theme: &Theme) {
+    let machine = view.machine();
     let range = view.range();
     let controls_y = area.y + 3;
     render_tabs(
@@ -432,12 +444,12 @@ fn render_insights(
     );
     let insights = view.insights();
     let room = usize::from(area.width.saturating_sub(INSET * 2));
-    if let Some(refusal) = insights.stale_because(outlook, range) {
+    if let Some(refusal) = insights.stale_because(machine, range) {
         let note = truncate_to_width(&stale_note(refusal), room);
         buffer.set_string(area.x + INSET, controls_y + 1, note, theme.feedback.error);
-    } else if insights.is_reading(outlook, range)
+    } else if insights.is_reading(machine, range)
         && matches!(
-            insights.content(outlook, range),
+            insights.content(machine, range),
             super::insights::InsightsContent::Report(_)
         )
     {
@@ -447,7 +459,7 @@ fn render_insights(
             "Refreshing…",
             theme.text.subdued,
         );
-    } else if insights.leaves_out_untimed(outlook, range) {
+    } else if insights.leaves_out_untimed(machine, range) {
         // Overview counts them in All time's headline; the panels, which
         // place every Turn in time, cannot.
         let note = truncate_to_width(UNTIMED_NOTE, room);
@@ -459,7 +471,7 @@ fn render_insights(
         area.width.saturating_sub(INSET * 2),
         area.height.saturating_sub(HEAD_ROWS + 1),
     );
-    super::insights::render(buffer, body, insights, outlook, range, theme);
+    super::insights::render(buffer, body, insights, machine, range, theme);
 }
 
 /// What the view draws in a frame smaller than it can be drawn in: a request
@@ -585,6 +597,46 @@ fn render_model_views(
         theme,
     );
     x
+}
+
+/// The machines the view can read, side by side in `area` of the title bar,
+/// the one it reads among them; or, where they do not fit, that one alone,
+/// which a click on takes the next, as its key does. Nothing at all where
+/// there is none to choose between.
+fn render_machines(
+    buffer: &mut Buffer,
+    area: Rect,
+    view: &MetricsView,
+    remotes: &KnownRemotes,
+    theme: &Theme,
+) {
+    let offered = MetricsMachine::offered(remotes);
+    if offered.is_empty() {
+        return;
+    }
+    let room = usize::from(area.width);
+    if tabs_width(offered.iter().map(machine_label)) <= room {
+        render_tabs(
+            buffer,
+            area.x,
+            area.y,
+            offered
+                .iter()
+                .map(|machine| (machine_label(machine), machine == view.machine())),
+            |place, at| view.record_machine_target(place, at),
+            theme,
+        );
+    } else {
+        let label = truncate_to_width(machine_label(view.machine()), room.saturating_sub(2));
+        render_tabs(
+            buffer,
+            area.x,
+            area.y,
+            [(label.as_str(), true)],
+            |_, at| view.record_machine_target(view.next_machine(remotes), at),
+            theme,
+        );
+    }
 }
 
 /// A control offering every one of `T`'s choices from `x` along row `y`,

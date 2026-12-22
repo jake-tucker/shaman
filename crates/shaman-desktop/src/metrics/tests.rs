@@ -5,19 +5,21 @@ use std::rc::Rc;
 
 use rune::{Key as RuneKey, KeyEvent, Mods, Runtime};
 use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::entrance::ClientEvent;
+use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefusal};
-use shaman_client_model::remotes::{RemoteRenamed, RemoteRenames};
 use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    Origin, SessionTimestamp, UsageMetricsAggregate, UsageMetricsBreakdown, UsageMetricsBucket,
-    UsageMetricsModelView, UsageMetricsReport,
+    Origin, PeerGrantPreset, SessionTimestamp, UsageMetricsAggregate, UsageMetricsBreakdown,
+    UsageMetricsBucket, UsageMetricsModelView, UsageMetricsReport,
 };
 use uuid::Uuid;
 
+use super::view::{MACHINE_KEY, machine_key};
 use super::{ChartStyle, METRICS_BUTTON_KEY, MetricsLens, ToolsSort};
 use crate::run::Ask;
 use crate::scenes::sample_metrics_reports;
-use crate::testing::{Opening, asked, find, hand, pose, press, running, text_of};
+use crate::testing::{Opening, asked, find, hand, pose, press, running, text_of, within};
 use crate::window::{SessionClock, Window};
 
 const BARE: Mods = Mods {
@@ -100,7 +102,7 @@ fn sidebar_button_opens_and_closes_metrics_and_restores_aside_state() {
     assert!(find(&rt, "metrics-inspector").is_some());
     assert!(find(&rt, "metrics-loading").is_some());
     assert_eq!(text_of(&rt, "band-title"), "Metrics");
-    assert_eq!(text_of(&rt, "band-outlook"), "· Local");
+    assert_eq!(text_of(&rt, "band-machine"), "· This machine");
 
     let asks = asked(&mut replies);
     let (usage_id, insights_pair) = extract_metrics_asks(&asks);
@@ -454,20 +456,161 @@ fn error_empty_and_stale_refresh_states_render_and_retry() {
     );
 }
 
-#[test]
-fn outlook_turn_drops_foreign_reports_and_rename_rekeys_origin() {
-    let mut rt = Opening::new().open().rt;
-    pose(&mut rt, "metrics");
+fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
+}
 
-    // Rename test: seed a remote report and rename studio -> buildbox.
+/// The Server lists `names` as the Remotes it is paired with, each allowing everything.
+fn paired_with(rt: &mut Runtime<Window>, names: &[&str]) {
+    let remotes = names
+        .iter()
+        .map(|name| crate::fixtures::granting(name, PeerGrantPreset::Full.grant()))
+        .collect();
+    tells(rt, ManagedEvent::Remotes(remotes));
+}
+
+fn tells(rt: &mut Runtime<Window>, event: ManagedEvent) {
+    hand(rt, RuntimeEvent::Lifecycle(event));
+    rt.frame(0.0);
+}
+
+/// Which machines were asked for their Usage and their Insights, in the order asked.
+fn machines_read(replies: &mut shaman_client_runtime::Replies<crate::run::Desktop>) -> Vec<Origin> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(
+                RuntimeRequest::ReadUsageMetrics { origin, .. }
+                | RuntimeRequest::ReadInsightsAndWorkspaces { origin, .. },
+            ) => Some(origin),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_machines_are_offered_only_beside_a_paired_remote_and_start_on_this_one() {
+    let (mut rt, mut replies) = attached_running();
+    press(&mut rt, METRICS_BUTTON_KEY);
+    assert!(find(&rt, MACHINE_KEY).is_none());
+
+    paired_with(&mut rt, &["studio"]);
+    assert_eq!(text_of(&rt, "metrics-machine-label"), "This machine");
+    // The Outlook does not choose for the view.
+    let _ = asked(&mut replies);
+    rt.update(|w, _| w.turn_outlook(studio()));
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, "metrics-machine-label"), "This machine");
+    assert_eq!(machines_read(&mut replies), []);
+
+    press(&mut rt, MACHINE_KEY);
+    paired_with(&mut rt, &[]);
+    assert!(find(&rt, MACHINE_KEY).is_none());
+    assert!(!rt.state.has_open_menu(), "its menu goes with it");
+}
+
+#[test]
+fn a_machine_is_chosen_from_its_menu_or_by_o_and_kept_until_another_is() {
+    let (mut rt, mut replies) = attached_running();
+    paired_with(&mut rt, &["studio"]);
+    press(&mut rt, METRICS_BUTTON_KEY);
+    assert_eq!(machines_read(&mut replies), [Origin::Local, Origin::Local]);
+
+    press(&mut rt, MACHINE_KEY);
+    press(&mut rt, &machine_key(&studio()));
+    assert_eq!(machines_read(&mut replies), [studio(), studio()]);
+    assert!(!rt.state.metrics.choosing_machine);
+    assert_eq!(text_of(&rt, "metrics-machine-label"), "studio");
+    assert_eq!(text_of(&rt, "band-machine"), "· studio");
+    assert!(find(&rt, "metrics-loading").is_some());
+
+    // Reopened, the view stands where it was left.
+    press(&mut rt, "metrics-done");
+    press(&mut rt, METRICS_BUTTON_KEY);
+    assert_eq!(machines_read(&mut replies), [studio(), studio()]);
+
+    rt.key(KeyEvent {
+        key: RuneKey::Text("O".to_owned()),
+        mods: Mods {
+            shift: true,
+            ..BARE
+        },
+    });
+    rt.frame(0.0);
+    assert_eq!(machines_read(&mut replies), [Origin::Local, Origin::Local]);
+}
+
+#[test]
+fn a_chosen_machine_whose_pairing_ends_gives_way_to_this_one() {
+    let (mut rt, mut replies) = attached_running();
+    paired_with(&mut rt, &["studio", "attic"]);
+    press(&mut rt, METRICS_BUTTON_KEY);
+    rt.update(|w, _| w.choose_metrics_machine(1));
+    let _ = asked(&mut replies);
+
+    paired_with(&mut rt, &["attic"]);
+    assert_eq!(text_of(&rt, "metrics-machine-label"), "This machine");
+    assert_eq!(machines_read(&mut replies), [Origin::Local, Origin::Local]);
+
+    // One that revokes it itself, on its own stream.
+    rt.update(|w, _| w.choose_metrics_machine(1));
+    let _ = asked(&mut replies);
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: Origin::Remote("attic".to_owned()),
+            event: ManagedEvent::RemoteFailed {
+                status: shaman_protocol::RemoteStatus::Revoked,
+                message: "attic removed this machine".to_owned(),
+            },
+        },
+    );
+    rt.frame(0.0);
+    assert_eq!(*rt.state.metrics.machine(), Origin::Local);
+    assert_eq!(machines_read(&mut replies), [Origin::Local, Origin::Local]);
+}
+
+#[test]
+fn a_chosen_machine_out_of_reach_says_so_and_is_asked_nothing() {
+    let (mut rt, mut replies) = attached_running();
+    paired_with(&mut rt, &["studio"]);
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio(),
+            event: ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_secs(5),
+                unreachable: None,
+            }),
+        },
+    );
+    rt.update(|w, _| {
+        let _ = w.apply(ClientEvent::GraceElapsed(studio()));
+    });
+    press(&mut rt, METRICS_BUTTON_KEY);
+    let _ = asked(&mut replies);
+
+    rt.update(|w, _| w.choose_metrics_machine(1));
+    rt.frame(0.0);
+
+    assert_eq!(machines_read(&mut replies), []);
+    let shown = format!("{:?}", within(&rt, "metrics-error"));
+    assert!(shown.contains("studio is unreachable"), "{shown}");
+}
+
+#[test]
+fn a_renamed_machine_keeps_the_figures_read_from_it() {
+    let (mut rt, _replies) = attached_running();
+    paired_with(&mut rt, &["studio"]);
+    press(&mut rt, METRICS_BUTTON_KEY);
     let zone = jiff::tz::TimeZone::UTC;
     let (buckets, usage, insights, workspaces) = sample_metrics_reports(&zone);
-    let studio = Origin::Remote("studio".to_owned());
-    let buildbox = Origin::Remote("buildbox".to_owned());
     rt.update(move |w, _| {
+        w.choose_metrics_machine(1);
         w.metrics.pose_reports(
             super::PosedMetricsReports {
-                origin: studio,
+                origin: studio(),
                 range: MetricsRange::ThirtyDays,
                 buckets,
                 usage,
@@ -476,29 +619,22 @@ fn outlook_turn_drops_foreign_reports_and_rename_rekeys_origin() {
             },
             &zone,
         );
-        let renames = RemoteRenames::from_renamed(&[RemoteRenamed {
-            from: "studio".to_owned(),
-            to: "buildbox".to_owned(),
-        }]);
-        w.metrics.rename_origins(&renames);
     });
-    assert!(matches!(
-        rt.state.metrics.usage_content(&buildbox),
-        super::UsageContent::Report { .. }
-    ));
 
-    // Turning toward Local drops the buildbox reports and any refusal from buildbox.
-    rt.update(|w, _| {
-        w.metrics.pose_refusal(
-            buildbox,
-            MetricsRange::ThirtyDays,
-            MetricsReadRefusal::Failed("remote down".to_owned()),
-        );
-        w.metrics.turn_toward(&Origin::Local);
-    });
+    tells(
+        &mut rt,
+        ManagedEvent::Remotes(vec![shaman_protocol::Remote {
+            name: "buildbox".to_owned(),
+            ..crate::fixtures::granting("studio", PeerGrantPreset::Full.grant())
+        }]),
+    );
+
+    assert_eq!(text_of(&rt, "metrics-machine-label"), "buildbox");
     assert!(matches!(
-        rt.state.metrics.usage_content(&Origin::Local),
-        super::UsageContent::Reading
+        rt.state
+            .metrics
+            .usage_content(&Origin::Remote("buildbox".to_owned())),
+        super::UsageContent::Report { .. }
     ));
 }
 

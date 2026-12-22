@@ -176,25 +176,18 @@ fn an_approval_in_a_read_only_session_is_a_row_to_read_and_calls_nobody() {
 #[test]
 fn a_command_not_allowed_is_refused_with_why() {
     let mut rt = posed("access-read-only-landing");
-    for (command, why) in [
-        (
-            shaman_client_model::commands::SemanticCommandId::MetricsShow,
-            "Usage metrics are not allowed on studio",
-        ),
-        (
+    rt.update(|window, tx| {
+        window.run_command(
             shaman_client_model::commands::SemanticCommandId::WorkspaceBrowse,
-            "Directory browsing is not allowed on studio",
-        ),
-    ] {
-        rt.update(move |window, tx| {
-            window.run_command(command, tx);
-        });
-        settled(&mut rt);
-        assert_eq!(text_of(&rt, "composer-line"), why);
-    }
-    assert!(!rt.state.metrics.is_open());
+            tx,
+        );
+    });
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        "Directory browsing is not allowed on studio"
+    );
     assert!(!rt.state.model.directory_browser().is_open());
-    assert!(disabled(&mut rt, crate::metrics::METRICS_BUTTON_KEY));
     // What the line in the composer's place says already is not said twice.
     rt.update(|window, tx| {
         window.run_command(
@@ -470,8 +463,8 @@ fn metrics_open_as_they_are_disallowed_say_so_and_are_read_once_they_are_allowed
     let (Opened { mut rt, .. }, mut replies) = asking("landing");
     grants(&mut rt, PeerGrantPreset::Operate.grant());
     rt.update(|window, _| {
-        window.turn_outlook(Origin::Remote("studio".to_owned()));
         window.open_metrics();
+        window.choose_metrics_machine(1);
     });
     settled(&mut rt);
     let reads = |replies: &mut Replies| {

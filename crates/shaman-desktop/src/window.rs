@@ -1053,7 +1053,7 @@ fn panes(
             reduced_motion,
         )
     } else if window.metrics.is_open() {
-        crate::metrics::view::view_main(window, styles)
+        crate::metrics::view::view_main(window, styles, layer)
     } else {
         transcript::view(window, styles, version)
     };

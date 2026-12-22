@@ -7,7 +7,7 @@
 //! inspect any clicked chart bucket or heatmap hour.
 //!
 //! Nothing updates live; opening, changing range/breakdown, or pressing Refresh reads fresh
-//! reports from the Outlook's Server via `RuntimeRequest::{ReadUsageMetrics,
+//! reports from the machine chosen in the view itself via `RuntimeRequest::{ReadUsageMetrics,
 //! ReadInsightsAndWorkspaces}`.
 
 pub(crate) mod calendar;
@@ -20,10 +20,13 @@ pub(crate) mod view;
 use std::collections::{HashMap, HashSet};
 
 use jiff::tz::TimeZone;
-use rune::{El, Icon, Key as RuneKey, KeyEvent, Tx};
+use rune::{El, Icon, Key as RuneKey, KeyEvent, Mods, Tx};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit};
-use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefusal};
-use shaman_client_model::remotes::RemoteRenames;
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::metrics::{
+    MetricsMachine, MetricsMeasure, MetricsRange, MetricsReadRefusal,
+};
+use shaman_client_model::remotes::{KnownRemotes, RemoteRenames};
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
     InsightsQuery, InsightsReport, Origin, SessionReference, SessionTimestamp,
@@ -93,7 +96,7 @@ pub(crate) enum ToolsSort {
     Failures,
 }
 
-/// What the Spending / Usage report slot currently holds for the active Outlook.
+/// What the Spending / Usage report slot currently holds for the view's machine.
 pub(crate) enum UsageContent<'a> {
     Reading,
     Refused(&'a MetricsReadRefusal),
@@ -103,14 +106,14 @@ pub(crate) enum UsageContent<'a> {
     },
 }
 
-/// What the Insights report slot currently holds for the active Outlook and range.
+/// What the Insights report slot currently holds for the view's machine and range.
 pub(crate) enum InsightsContent<'a> {
     Reading,
     Refused(&'a MetricsReadRefusal),
     Report(&'a KeptInsights),
 }
 
-/// What the Workspaces-by-cost slot currently holds for the active Outlook and range.
+/// What the Workspaces-by-cost slot currently holds for the view's machine and range.
 pub(crate) enum WorkspacesContent<'a> {
     Reading,
     Refused(&'a MetricsReadRefusal),
@@ -263,20 +266,6 @@ impl<T, C> RangeReads<T, C> {
         self.refused = None;
     }
 
-    fn keep_only(&mut self, outlook: &Origin) {
-        self.kept.retain(|_, (origin, _)| origin == outlook);
-        if self.asked.as_ref().is_some_and(|a| a.origin != *outlook) {
-            self.asked = None;
-        }
-        if self
-            .refused
-            .as_ref()
-            .is_some_and(|(origin, _, _)| origin != outlook)
-        {
-            self.refused = None;
-        }
-    }
-
     fn rename_origins(&mut self, renames: &RemoteRenames) {
         for (origin, _) in self.kept.values_mut() {
             renames.apply_origin(origin);
@@ -294,6 +283,10 @@ impl<T, C> RangeReads<T, C> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MetricsView {
     pub(crate) open: bool,
+    /// The machine whose figures alone the view holds.
+    machine: MetricsMachine,
+    /// Whether the menu of machines stands open.
+    pub(crate) choosing_machine: bool,
     pub(crate) lens: MetricsLens,
     pub(crate) range: MetricsRange,
     pub(crate) measure: MetricsMeasure,
@@ -341,21 +334,21 @@ impl MetricsView {
         TimeZone::system()
     }
 
-    /// Whether nothing of `outlook`'s usage is held, refused or on its way.
-    pub(crate) fn holds_nothing_of(&self, outlook: &Origin) -> bool {
-        !self.is_reading_usage(outlook)
-            && matches!(self.usage_content(outlook), UsageContent::Reading)
+    /// Whether nothing of its machine's usage is held, refused or on its way.
+    fn holds_nothing(&self) -> bool {
+        !self.is_reading_usage(self.machine())
+            && matches!(self.usage_content(self.machine()), UsageContent::Reading)
     }
 
-    /// Current Usage report standing for `outlook`.
-    pub(crate) fn usage_content(&self, outlook: &Origin) -> UsageContent<'_> {
+    /// Current Usage report standing for `machine`.
+    pub(crate) fn usage_content(&self, machine: &Origin) -> UsageContent<'_> {
         if let Some((origin, buckets, report)) = &self.shown_usage
-            && origin == outlook
+            && origin == machine
         {
             return UsageContent::Report { buckets, report };
         }
         if let Some((origin, refusal)) = &self.usage_refusal
-            && origin == outlook
+            && origin == machine
         {
             return UsageContent::Refused(refusal);
         }
@@ -363,68 +356,68 @@ impl MetricsView {
     }
 
     /// Refusal of a refresh while an older Usage report is still displayed.
-    pub(crate) fn stale_usage_refusal(&self, outlook: &Origin) -> Option<&MetricsReadRefusal> {
-        matches!(self.usage_content(outlook), UsageContent::Report { .. })
+    pub(crate) fn stale_usage_refusal(&self, machine: &Origin) -> Option<&MetricsReadRefusal> {
+        matches!(self.usage_content(machine), UsageContent::Report { .. })
             .then(|| {
                 self.usage_refusal
                     .as_ref()
-                    .filter(|(origin, _)| origin == outlook)
+                    .filter(|(origin, _)| origin == machine)
                     .map(|(_, refusal)| refusal)
             })
             .flatten()
     }
 
-    pub(crate) fn is_reading_usage(&self, outlook: &Origin) -> bool {
+    pub(crate) fn is_reading_usage(&self, machine: &Origin) -> bool {
         self.asked_usage
             .as_ref()
-            .is_some_and(|(_, origin, _)| origin == outlook)
+            .is_some_and(|(_, origin, _)| origin == machine)
     }
 
-    /// Current Insights standing for `outlook` and the active range.
-    pub(crate) fn insights_content(&self, outlook: &Origin) -> InsightsContent<'_> {
-        if let Some(kept) = self.insights.kept(outlook, self.range) {
+    /// Current Insights standing for `machine` and the active range.
+    pub(crate) fn insights_content(&self, machine: &Origin) -> InsightsContent<'_> {
+        if let Some(kept) = self.insights.kept(machine, self.range) {
             return InsightsContent::Report(kept);
         }
-        if let Some(refusal) = self.insights.refusal(outlook, self.range) {
+        if let Some(refusal) = self.insights.refusal(machine, self.range) {
             return InsightsContent::Refused(refusal);
         }
         InsightsContent::Reading
     }
 
-    pub(crate) fn stale_insights_refusal(&self, outlook: &Origin) -> Option<&MetricsReadRefusal> {
+    pub(crate) fn stale_insights_refusal(&self, machine: &Origin) -> Option<&MetricsReadRefusal> {
         self.insights
-            .kept(outlook, self.range)
-            .and_then(|_| self.insights.refusal(outlook, self.range))
+            .kept(machine, self.range)
+            .and_then(|_| self.insights.refusal(machine, self.range))
     }
 
-    pub(crate) fn is_reading_insights(&self, outlook: &Origin) -> bool {
-        self.insights.is_reading(outlook, self.range)
+    pub(crate) fn is_reading_insights(&self, machine: &Origin) -> bool {
+        self.insights.is_reading(machine, self.range)
     }
 
-    /// Current Workspaces-by-cost standing for `outlook` and the active range.
-    pub(crate) fn workspaces_content(&self, outlook: &Origin) -> WorkspacesContent<'_> {
-        if let Some(kept) = self.workspaces.kept(outlook, self.range) {
+    /// Current Workspaces-by-cost standing for `machine` and the active range.
+    pub(crate) fn workspaces_content(&self, machine: &Origin) -> WorkspacesContent<'_> {
+        if let Some(kept) = self.workspaces.kept(machine, self.range) {
             return WorkspacesContent::Rows(&kept.rows);
         }
-        if let Some(refusal) = self.workspaces.refusal(outlook, self.range) {
+        if let Some(refusal) = self.workspaces.refusal(machine, self.range) {
             return WorkspacesContent::Refused(refusal);
         }
         WorkspacesContent::Reading
     }
 
     /// Whether `AllTime` holds turns stored before Shaman timed turns (shown as a note).
-    pub(crate) fn has_untimed_turns(&self, outlook: &Origin) -> bool {
+    pub(crate) fn has_untimed_turns(&self, machine: &Origin) -> bool {
         if self.range != MetricsRange::AllTime {
             return false;
         }
         let from_usage = self
             .shown_usage
             .as_ref()
-            .filter(|(o, _, _)| o == outlook)
+            .filter(|(o, _, _)| o == machine)
             .is_some_and(|(_, _, r)| report::holds_anything(&r.untimed.total));
         let from_ws = self
             .workspaces
-            .kept(outlook, self.range)
+            .kept(machine, self.range)
             .is_some_and(|w| w.holds_untimed);
         from_usage || from_ws
     }
@@ -524,27 +517,54 @@ impl MetricsView {
         self.workspaces.stop_awaiting();
     }
 
-    pub(crate) fn turn_toward(&mut self, outlook: &Origin) {
-        let usage_elsewhere = self
-            .shown_usage
-            .as_ref()
-            .map(|(o, _, _)| o)
-            .into_iter()
-            .chain(self.asked_usage.as_ref().map(|(_, o, _)| o))
-            .chain(self.usage_refusal.as_ref().map(|(o, _)| o))
-            .any(|o| o != outlook);
-        if usage_elsewhere {
-            self.forget_usage();
-            self.earliest = EarliestWork::Unknown;
+    /// The machine whose Server the view reads.
+    pub(crate) fn machine(&self) -> &Origin {
+        self.machine.origin()
+    }
+
+    /// Reads the machine at `place` among those offered from now on, answering whether that changed it, so that it
+    /// must be read anew.
+    fn choose_machine(&mut self, place: usize, remotes: &KnownRemotes) -> bool {
+        let moved = self.machine.choose(place, remotes);
+        if moved {
+            self.leave_machine_figures();
         }
-        self.insights.keep_only(outlook);
-        self.workspaces.keep_only(outlook);
+        moved
+    }
+
+    /// Falls back to this machine where the view read `origin`, whose Pairing ended, and closes the menu offering it.
+    pub(crate) fn leave_machine(&mut self, origin: &Origin) {
+        self.choosing_machine = false;
+        if self.machine.leave(origin) {
+            self.leave_machine_figures();
+        }
+    }
+
+    /// Lets go of every figure, and every read awaited, of the machine just left, which must not stand under another's
+    /// name. When All time begins is the machine's now read to say.
+    fn leave_machine_figures(&mut self) {
+        self.forget_usage();
+        self.clear_selections();
+        self.clear_in_flight();
+        self.earliest = EarliestWork::Unknown;
+        self.insights.forget_all();
+        self.workspaces.forget_all();
+    }
+
+    /// Says why the view's machine could not be read, beside any figures of its already shown.
+    fn refuse(&mut self, refusal: MetricsReadRefusal) {
+        self.clear_in_flight();
+        let machine = self.machine().clone();
+        self.insights.refused = Some((machine.clone(), self.range, refusal.clone()));
+        self.workspaces.refused = Some((machine.clone(), self.range, refusal.clone()));
+        self.usage_refusal = Some((machine, refusal));
     }
 
     pub(crate) fn rename_origins(&mut self, renames: &RemoteRenames) {
         if renames.is_empty() {
             return;
         }
+        self.machine.rename_origins(renames);
         if let Some((_, origin, _)) = &mut self.asked_usage {
             renames.apply_origin(origin);
         }
@@ -651,10 +671,6 @@ impl MetricsView {
 /// Sidebar footer icon button opening or closing the Metrics view.
 pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
     let active = window.metrics.is_open();
-    let not_allowed = window
-        .model
-        .why_metrics_not_allowed(window.model.outlook())
-        .filter(|_| !active);
     IconButton::new(&METRICS_ICON)
         .variant(if active {
             IconButtonVariant::Ghost
@@ -663,7 +679,6 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
         })
         .control_size(ControlSize::Small)
         .label("Show metrics")
-        .disabled(not_allowed.is_some())
         .on_press(|w: &mut Window, tx: &mut Tx| {
             if w.metrics.is_open() {
                 w.close_metrics(tx);
@@ -673,27 +688,16 @@ pub(crate) fn sidebar_button(window: &Window, kit: &Kit) -> El {
         })
         .build(kit)
         .key(METRICS_BUTTON_KEY)
-        .help(not_allowed.unwrap_or_else(|| {
-            if active {
-                "Close metrics"
-            } else {
-                "Show usage metrics"
-            }
-            .to_owned()
-        }))
+        .help(if active {
+            "Close metrics"
+        } else {
+            "Show usage metrics"
+        })
         .preserve_focus_on_press(true)
 }
 
-/// Formats the active Outlook label for display (`"Local"` or remote name).
-pub(crate) fn outlook_label(window: &Window) -> String {
-    match window.model.outlook().remote_name() {
-        Some(remote) => remote.to_owned(),
-        None => "Local".to_owned(),
-    }
-}
-
 impl Window {
-    /// Opens the Metrics view for the active Outlook, reveals the Aside inspector pane, and asks
+    /// Opens the Metrics view on the machine it was left on, reveals the Aside inspector pane, and asks
     /// the Server for both the Usage Metrics report and the Insights + Workspaces reports.
     pub(crate) fn open_metrics(&mut self) {
         self.close_issues_quietly();
@@ -721,6 +725,7 @@ impl Window {
             return;
         }
         self.metrics.open = false;
+        self.metrics.choosing_machine = false;
         self.metrics.clear_in_flight();
         self.panes.return_aside();
     }
@@ -748,6 +753,24 @@ impl Window {
         if !asks.is_empty() {
             self.reply(asks);
         }
+    }
+
+    /// Reads the machine at `place` among those the view offers, where that changed the one it reads.
+    pub(crate) fn choose_metrics_machine(&mut self, place: usize) {
+        self.metrics.choosing_machine = false;
+        if !self.metrics.choose_machine(place, self.model.remotes()) {
+            return;
+        }
+        let asks = self.ask_metrics_reads(true);
+        if !asks.is_empty() {
+            self.reply(asks);
+        }
+    }
+
+    /// Reads the machine after the view's, the last turning back to the first.
+    pub(crate) fn choose_next_metrics_machine(&mut self) {
+        let next = self.metrics.machine.next(self.model.remotes());
+        self.choose_metrics_machine(next);
     }
 
     /// Changes the active time range across both main lenses and the Inspector, reading fresh data.
@@ -861,7 +884,7 @@ impl Window {
         session_id: shaman_protocol::SessionId,
         tx: &mut Tx,
     ) {
-        let origin = self.model.outlook().clone();
+        let origin = self.metrics.machine().clone();
         self.close_metrics(tx);
         self.open_session(SessionReference::new(origin, session_id));
     }
@@ -931,13 +954,23 @@ impl Window {
     }
 
     /// Handles keyboard input while Metrics is open (`Esc` clears active selection or closes;
-    /// `r` refreshes when no input field is focused).
+    /// `r` refreshes and `O` reads the next machine when no input field is focused).
     pub(crate) fn handle_metrics_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !self.metrics.open || self.window_covered() {
             return false;
         }
         if self.sidebar.search.focused {
             return false;
+        }
+        let unshifted = Mods {
+            shift: false,
+            ..ev.mods
+        };
+        if bare(unshifted) && matches!(&ev.key, RuneKey::Text(t) if t == "O") {
+            if !tx.key_repeat() {
+                self.run_command(SemanticCommandId::MetricsMachineNext, tx);
+            }
+            return true;
         }
         if !bare(ev.mods) {
             return false;
@@ -967,7 +1000,7 @@ impl Window {
     }
 
     pub(crate) fn ask_metrics_reads(&mut self, force_insights: bool) -> Vec<Ask> {
-        let origin = self.model.outlook().clone();
+        let origin = self.metrics.machine().clone();
         if !self.may_read_metrics() {
             return Vec::new();
         }
@@ -986,18 +1019,35 @@ impl Window {
         asks
     }
 
-    /// Whether the Outlook's Server lets this side read its metrics.
-    fn may_read_metrics(&self) -> bool {
-        self.model
-            .why_metrics_not_allowed(self.model.outlook())
-            .is_none()
+    /// Whether the view's machine can be read now: one that does not let this side read its metrics says so itself as
+    /// it is drawn, and one out of reach is refused here.
+    fn may_read_metrics(&mut self) -> bool {
+        let machine = self.metrics.machine();
+        if self.model.why_metrics_not_allowed(machine).is_some() {
+            return false;
+        }
+        let Some(refusal) = self.model.connection().unreachable_refusal(machine) else {
+            return true;
+        };
+        self.metrics.refuse(MetricsReadRefusal::Failed(refusal));
+        false
+    }
+
+    /// The reads the open view needs where it holds nothing of its machine and awaits none: as the machine it read
+    /// gave way to this one, or came to allow them.
+    pub(crate) fn owed_metrics_reads(&mut self) -> Vec<Ask> {
+        if self.metrics.is_open() && self.metrics.holds_nothing() {
+            self.ask_metrics_reads(true)
+        } else {
+            Vec::new()
+        }
     }
 
     fn ask_usage_only(&mut self) -> Vec<Ask> {
         if !self.may_read_metrics() {
             return Vec::new();
         }
-        let origin = self.model.outlook().clone();
+        let origin = self.metrics.machine().clone();
         let now = self.session_clock.now();
         let zone = self.metrics.time_zone();
         self.metrics
@@ -1010,7 +1060,7 @@ impl Window {
         if !self.may_read_metrics() {
             return Vec::new();
         }
-        let origin = self.model.outlook().clone();
+        let origin = self.metrics.machine().clone();
         let now = self.session_clock.now();
         let zone = self.metrics.time_zone();
         self.metrics

@@ -8,15 +8,20 @@
 
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, SegmentedControl,
     Spinner,
 };
-use shaman_client_model::metrics::{MetricsMeasure, MetricsRange, MetricsReadRefusal};
+use shaman_client_model::commands::SemanticCommandId;
+use shaman_client_model::metrics::{
+    MetricsMachine, MetricsMeasure, MetricsRange, MetricsReadRefusal,
+};
+use shaman_client_model::remotes::machine_label;
 use shaman_protocol::{
-    Cost, DelegationInsights, InsightsReport, UsageMetricsAggregate, UsageMetricsBreakdown,
+    Cost, DelegationInsights, InsightsReport, Origin, UsageMetricsAggregate, UsageMetricsBreakdown,
     UsageMetricsModelView, UsageMetricsReport,
 };
 
+use crate::sessions::head::machine_item;
 use crate::theme::Styles;
 use crate::window::Window;
 
@@ -36,8 +41,14 @@ use super::report::{
 };
 use super::{
     ChartStyle, InsightsContent, KeptInsights, MetricsLens, ToolsSort, UsageContent,
-    WorkspacesContent, outlook_label,
+    WorkspacesContent,
 };
+
+/// The control opening the machines the view can read.
+pub(crate) const MACHINE_KEY: &str = "metrics-machine";
+
+/// The widest that control stands, a longer name cut short.
+const MACHINE_WIDTH: f32 = 180.0;
 
 /// Ordered breakdown choices offered on the Spending lens.
 const BREAKDOWNS: [UsageMetricsBreakdown; 3] = [
@@ -106,12 +117,81 @@ static REFRESH_ICON: rune::Icon = rune::Icon {
     body: r#"<path d="M13 8a5 5 0 1 1-1.35-3.42M13 3.25v2.6h-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// The machines the view can read, opening a menu of them; nothing where there is none to choose between.
+fn machines(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let c = &kit.c;
+    let state = &window.metrics;
+    let offered = MetricsMachine::offered(window.model.remotes());
+    if offered.is_empty() {
+        return None;
+    }
+    let label = machine_label(state.machine());
+    let trigger = kit
+        .interactive(
+            row()
+                .key(MACHINE_KEY)
+                .h(26.0)
+                .max_w(MACHINE_WIDTH)
+                .px(8.0)
+                .gap(4.0)
+                .min_w(0.0)
+                .center_y()
+                .radius(kit.radius.md)
+                .border(1.0, c.border_base)
+                .child(
+                    text(label.to_owned())
+                        .key("metrics-machine-label")
+                        .font(kit.ty.small)
+                        .color(c.text_base)
+                        .truncate()
+                        .min_w(0.0),
+                )
+                .child(rune::icon(kit.glyph.chevron_down, 12.0).color(c.icon_muted)),
+        )
+        .role("button")
+        .label(format!("Metrics of {label}"))
+        .focusable(true)
+        .press_on_return()
+        .expanded(state.choosing_machine)
+        .on_press(|window: &mut Window| {
+            window.metrics.choosing_machine = !window.metrics.choosing_machine;
+        });
+    let mut menu = Menu::new("metrics-machine-menu")
+        .label("Show metrics of")
+        .trigger(trigger)
+        .open(state.choosing_machine)
+        .min_width(180.0)
+        .on_close_tx(|window: &mut Window, _| window.metrics.choosing_machine = false);
+    for (place, machine) in offered.iter().enumerate() {
+        menu = menu.item(
+            machine_item(window, machine, kit)
+                .key(machine_key(machine))
+                .checked(machine == state.machine())
+                .on_select_tx(move |window: &mut Window, tx: &mut Tx| {
+                    window.run_command(
+                        SemanticCommandId::MetricsMachineSelect { machine: place },
+                        tx,
+                    );
+                }),
+        );
+    }
+    Some(menu.build(kit, layer))
+}
+
+/// The key of the menu item choosing `machine`.
+pub(crate) fn machine_key(machine: &Origin) -> String {
+    match machine.remote_name() {
+        Some(remote) => format!("metrics-machine-remote-{remote}"),
+        None => "metrics-machine-local".to_owned(),
+    }
+}
+
 /// Renders the Metrics main pane (`Spending` / `Cadence` / `Reliability`).
-pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
+pub(crate) fn view_main(window: &Window, styles: &Styles, layer: &mut Vec<El>) -> El {
     let kit = &styles.kit;
     let c = &kit.c;
     let state = &window.metrics;
-    let outlook = window.model.outlook();
+    let machine = state.machine();
 
     let lens_labels: Vec<&str> = MetricsLens::ALL.iter().map(|l| l.label()).collect();
     let lens_tabs = SegmentedControl::new(&lens_labels, Some(state.lens.index()))
@@ -156,6 +236,7 @@ pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
             row()
                 .gap(6.0)
                 .center_y()
+                .children(machines(window, kit, layer))
                 .child(range_seg)
                 .child(
                     IconButton::new(&REFRESH_ICON)
@@ -179,16 +260,16 @@ pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
         );
 
     let mut content = col().w_full().px(20.0).pt(16.0).pb(28.0).gap(16.0);
-    if let Some(why) = window.model.why_metrics_not_allowed(outlook) {
+    if let Some(why) = window.model.why_metrics_not_allowed(machine) {
         content = content.child(not_allowed_card(&why, kit));
     } else {
         // Status notice strip (stale error on refresh, refreshing spinner, or All time untimed note).
         content = content
             .children(status_banner(window, kit))
             .child(match state.lens {
-                MetricsLens::Spending => spending_lens(window, outlook, styles),
-                MetricsLens::Cadence => cadence_lens(window, outlook, styles),
-                MetricsLens::Reliability => reliability_lens(window, outlook, styles),
+                MetricsLens::Spending => spending_lens(window, machine, styles),
+                MetricsLens::Cadence => cadence_lens(window, machine, styles),
+                MetricsLens::Reliability => reliability_lens(window, machine, styles),
             });
     }
 
@@ -215,11 +296,11 @@ pub(crate) fn view_main(window: &Window, styles: &Styles) -> El {
 fn status_banner(window: &Window, kit: &Kit) -> Option<El> {
     let c = &kit.c;
     let state = &window.metrics;
-    let outlook = window.model.outlook();
+    let machine = state.machine();
 
     let stale_err = match state.lens {
-        MetricsLens::Spending => state.stale_usage_refusal(outlook),
-        MetricsLens::Cadence | MetricsLens::Reliability => state.stale_insights_refusal(outlook),
+        MetricsLens::Spending => state.stale_usage_refusal(machine),
+        MetricsLens::Cadence | MetricsLens::Reliability => state.stale_insights_refusal(machine),
     };
     if let Some(refusal) = stale_err {
         return Some(
@@ -254,12 +335,12 @@ fn status_banner(window: &Window, kit: &Kit) -> Option<El> {
 
     let refreshing = match state.lens {
         MetricsLens::Spending => {
-            state.is_reading_usage(outlook)
-                && matches!(state.usage_content(outlook), UsageContent::Report { .. })
+            state.is_reading_usage(machine)
+                && matches!(state.usage_content(machine), UsageContent::Report { .. })
         }
         MetricsLens::Cadence | MetricsLens::Reliability => {
-            state.is_reading_insights(outlook)
-                && matches!(state.insights_content(outlook), InsightsContent::Report(_))
+            state.is_reading_insights(machine)
+                && matches!(state.insights_content(machine), InsightsContent::Report(_))
         }
     };
     if refreshing {
@@ -274,7 +355,7 @@ fn status_banner(window: &Window, kit: &Kit) -> Option<El> {
         );
     }
 
-    if state.has_untimed_turns(outlook) {
+    if state.has_untimed_turns(machine) {
         let note = match state.lens {
             MetricsLens::Spending => {
                 "Turns recorded before Shaman timed turns are included in totals only."
@@ -299,7 +380,7 @@ fn status_banner(window: &Window, kit: &Kit) -> Option<El> {
     None
 }
 
-fn spending_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Styles) -> El {
+fn spending_lens(window: &Window, machine: &Origin, styles: &Styles) -> El {
     let kit = &styles.kit;
     let state = &window.metrics;
 
@@ -354,7 +435,7 @@ fn spending_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &St
             }),
         ));
 
-    let body = match state.usage_content(outlook) {
+    let body = match state.usage_content(machine) {
         UsageContent::Reading => loading_card("Reading usage metrics…", kit),
         UsageContent::Refused(refusal) => refused_card(
             match refusal {
@@ -645,12 +726,12 @@ fn spending_report_view(
     stack
 }
 
-fn cadence_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Styles) -> El {
+fn cadence_lens(window: &Window, machine: &Origin, styles: &Styles) -> El {
     let kit = &styles.kit;
     let c = &kit.c;
     let state = &window.metrics;
 
-    let insights_cards = match state.insights_content(outlook) {
+    let insights_cards = match state.insights_content(machine) {
         InsightsContent::Reading => loading_card("Reading insights…", kit),
         InsightsContent::Refused(refusal) => refused_card(
             match refusal {
@@ -663,7 +744,7 @@ fn cadence_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Sty
         InsightsContent::Report(kept) => cadence_insights_cards(window, kept, styles),
     };
 
-    let ws_card = match state.workspaces_content(outlook) {
+    let ws_card = match state.workspaces_content(machine) {
         WorkspacesContent::Reading => loading_card("Reading workspaces…", kit),
         WorkspacesContent::Refused(refusal) => refused_card(
             match refusal {
@@ -921,9 +1002,9 @@ fn workspaces_card(rows: &[WorkspaceRow], range: MetricsRange, styles: &Styles) 
     card
 }
 
-fn reliability_lens(window: &Window, outlook: &shaman_protocol::Origin, styles: &Styles) -> El {
+fn reliability_lens(window: &Window, machine: &Origin, styles: &Styles) -> El {
     let kit = &styles.kit;
-    match window.metrics.insights_content(outlook) {
+    match window.metrics.insights_content(machine) {
         InsightsContent::Reading => loading_card("Reading insights…", kit),
         InsightsContent::Refused(refusal) => refused_card(
             match refusal {
@@ -1233,19 +1314,19 @@ pub(crate) fn view_inspector(window: &Window, styles: &Styles) -> El {
     let kit = &styles.kit;
     let c = &kit.c;
     let state = &window.metrics;
-    let outlook = window.model.outlook();
+    let machine = state.machine();
 
     let mut content = col().w_full().padding(14.0).pb(24.0).gap(16.0);
     // The main pane says why there is nothing to inspect.
-    if window.model.why_metrics_not_allowed(outlook).is_some() {
+    if window.model.why_metrics_not_allowed(machine).is_some() {
         return content.key("metrics-inspector");
     }
 
-    let usage_report = match state.usage_content(outlook) {
+    let usage_report = match state.usage_content(machine) {
         UsageContent::Report { buckets, report } => Some((buckets, report)),
         _ => None,
     };
-    let insights_report = match state.insights_content(outlook) {
+    let insights_report = match state.insights_content(machine) {
         InsightsContent::Report(kept) => Some(kept),
         _ => None,
     };
@@ -1335,14 +1416,14 @@ pub(crate) fn view_inspector(window: &Window, styles: &Styles) -> El {
                 .child(
                     text(format!(
                         "{} · {}",
-                        outlook_label(window),
+                        machine_label(window.metrics.machine()),
                         range_short_label(state.range)
                     ))
                     .font(kit.ty.small)
                     .color(c.text_faint),
                 ),
         );
-        match state.usage_content(outlook) {
+        match state.usage_content(machine) {
             UsageContent::Reading => {
                 content = content.child(
                     row()
@@ -1619,7 +1700,7 @@ fn period_summary_inspector(
                 .child(
                     text(format!(
                         "{} · {}",
-                        outlook_label(window),
+                        machine_label(window.metrics.machine()),
                         range_short_label(range)
                     ))
                     .font(kit.ty.small)
@@ -1861,7 +1942,7 @@ fn share_donut_section(
 
     let Some(ring) = ring else {
         let placeholder = if show_role {
-            if state.is_reading_insights(window.model.outlook()) {
+            if state.is_reading_insights(state.machine()) {
                 "Reading role breakdown…"
             } else {
                 "No priced cost by role for this range."

@@ -795,6 +795,7 @@ impl Window {
             self.finish_leaving_remote_to_local(tx, &left_remote, &mut asks);
         } else if let Some(origin) = remote_failed_origin {
             self.cleanup_desktop_remote_origin(&origin);
+            asks.extend(self.owed_metrics_reads());
         }
         if let Some(origin) = catalog_was_unreachable
             && !self.model.connection().is_unreachable(&origin)
@@ -1090,6 +1091,7 @@ impl Window {
         }
         self.resolution.remove_deferred_remote(origin);
         self.skill_catalog.clear_origin(origin);
+        self.metrics.leave_machine(origin);
         self.abandon_uploads_for_origin(origin);
         if self
             .composing
@@ -1145,9 +1147,7 @@ impl Window {
         self.hand_draft_over(crate::composer::Caret::End);
         asks.push(owed::turning(self.catalog_origins()));
         asks.push(self.resolve_outlook_landing(Origin::Local));
-        if self.metrics.is_open() {
-            asks.extend(self.ask_metrics_reads(true));
-        }
+        asks.extend(self.owed_metrics_reads());
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
         self.synced_surface = None;
         if !self.reconnect_overlay_open()
@@ -1279,7 +1279,6 @@ impl Window {
         self.model.landing_mut().take_new_worktree();
         self.close_pickers_for_outlook_turn();
         self.resolution.reset_for_outlook_turn();
-        self.metrics.turn_toward(&outlook);
         self.skill_catalog.clear();
         self.composer_completion.reset();
         self.model.landing_mut().turn_to(&outlook, fallback);
@@ -1425,9 +1424,6 @@ impl Window {
             asks.push(self.resolve_outlook_landing(outlook));
         } else {
             self.resolution.defer_remote_outlook(outlook);
-        }
-        if self.metrics.is_open() {
-            asks.extend(self.ask_metrics_reads(true));
         }
         self.sync_diffs();
         self.reply(asks);

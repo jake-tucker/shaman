@@ -654,10 +654,20 @@ fn assert_says_where_figures_fit(application: &Application, wanted: &str) {
 }
 
 #[test]
-fn usage_metrics_say_they_are_not_allowed_opened_there_or_open_already() {
+fn usage_metrics_say_they_are_not_allowed_on_the_machine_chosen_or_read_already() {
     let mut application = looking_at(Some(without(PeerCapability::UsageRead)));
-    assert_eq!(
+    assert!(matches!(
         invoke(&mut application, SemanticCommandId::MetricsShow),
+        ApplicationTransition::ReadUsageMetrics {
+            origin: Origin::Local,
+            ..
+        }
+    ));
+    assert_eq!(
+        invoke(
+            &mut application,
+            SemanticCommandId::MetricsMachineSelect { machine: 1 }
+        ),
         ApplicationTransition::Continue,
         "nothing is asked of the remote"
     );

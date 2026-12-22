@@ -147,7 +147,7 @@ pub enum SemanticCommandId {
     ContextPageDown,
     ContextClose,
     /// Opens the Usage Metrics view over the whole frame and reads the
-    /// Usage Metrics of the Server the Outlook is turned toward.
+    /// Usage Metrics of the machine it stands on.
     MetricsShow,
     /// Opens the Issues browser over the columns and the main view, or
     /// leaves it for what it covered.
@@ -214,6 +214,14 @@ pub enum SemanticCommandId {
     MetricsRefresh,
     /// Closes the Usage Metrics view, back to whatever it covered.
     MetricsClose,
+    /// Shows the usage of the machine after the Usage Metrics view's, the
+    /// last turning back to the first.
+    MetricsMachineNext,
+    /// Shows the usage of one machine in the Usage Metrics view, by its
+    /// place among those its selector offers, counted from the first.
+    MetricsMachineSelect {
+        machine: usize,
+    },
     /// Shows one range in the Usage Metrics view, reading it anew.
     MetricsRangeSelect(MetricsRange),
     /// Shows the range after the Usage Metrics view's in its range bar.
@@ -1088,6 +1096,8 @@ impl SemanticCommandId {
             Self::PullRequestCheckout => "pull_request.checkout",
             Self::MetricsRefresh => "metrics.refresh",
             Self::MetricsClose => "metrics.close",
+            Self::MetricsMachineNext => "metrics.machine.next",
+            Self::MetricsMachineSelect { .. } => "metrics.machine.select",
             Self::MetricsRangeSelect(range) => match range {
                 MetricsRange::Today => "metrics.range.today",
                 MetricsRange::SevenDays => "metrics.range.seven-days",
@@ -1860,6 +1870,9 @@ pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
                     ) | (
                         SemanticCommandId::PointerClick { .. },
                         SemanticCommandId::PointerClick { .. }
+                    ) | (
+                        SemanticCommandId::MetricsMachineSelect { .. },
+                        SemanticCommandId::MetricsMachineSelect { .. }
                     ) | (
                         SemanticCommandId::MetricsBucketSelect { .. },
                         SemanticCommandId::MetricsBucketSelect { .. }

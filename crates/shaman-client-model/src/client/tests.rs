@@ -2006,13 +2006,13 @@ fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on
         None,
         "TUI-only /connect is skipped by Desktop unreachable refusal"
     );
-    // MetricsShow reaches Origin and is offered to Desktop, so an unreachable Remote refuses it.
+    // The Usage Metrics view reads a machine of its own choosing, so the Outlook's silence refuses nothing of it.
     assert_eq!(
         model.refuse_command_if_unreachable(
             SemanticCommandId::MetricsShow,
             shaman_protocol::ClientKind::Desktop,
         ),
-        Some("studio is unreachable; this waits until it answers".to_owned()),
+        None,
     );
     let refusal = model
         .refuse_command_if_unreachable(

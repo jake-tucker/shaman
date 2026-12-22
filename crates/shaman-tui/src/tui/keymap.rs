@@ -372,7 +372,8 @@ pub(super) struct MetricsKeys {
 /// it covers the whole frame. On either tab, Ctrl+←/→, `g` for Overview and
 /// `i` for Insights — which work where the system takes Ctrl+←/→, as macOS
 /// does for Spaces — or a click in the tab bar switch tab, `r` reads the tab
-/// showing again, `1`–`5` or a click in
+/// showing again, `O` or a click on a machine in the title bar choose the
+/// machine both tabs read, `1`–`5` or a click in
 /// the range bar choose the range both tabs share, `[`/`]` step to the
 /// range before or after, a click on its ✕ closes it, and Ctrl+C leaves
 /// Shaman, as it does from a composer with nothing in it — the view holds
@@ -397,6 +398,9 @@ pub(super) fn command_for_metrics_view_event(
                     SemanticCommandId::MetricsTabSelect(MetricsTab::Insights)
                 }
                 (KeyCode::Char('r'), KeyModifiers::NONE) => SemanticCommandId::MetricsRefresh,
+                (KeyCode::Char('O'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                    SemanticCommandId::MetricsMachineNext
+                }
                 (KeyCode::Char('['), KeyModifiers::NONE) => SemanticCommandId::MetricsRangePrevious,
                 (KeyCode::Char(']'), KeyModifiers::NONE) => SemanticCommandId::MetricsRangeNext,
                 (KeyCode::Char(digit @ '1'..='5'), KeyModifiers::NONE) => {
@@ -416,6 +420,9 @@ pub(super) fn command_for_metrics_view_event(
             let click = mouse.kind == MouseEventKind::Up(MouseButton::Left);
             match target {
                 MetricsTarget::Close if click => SemanticCommandId::MetricsClose,
+                MetricsTarget::Machine(machine) if click => {
+                    SemanticCommandId::MetricsMachineSelect { machine }
+                }
                 MetricsTarget::Tab(tab) if click => SemanticCommandId::MetricsTabSelect(tab),
                 MetricsTarget::Range(range) if click => {
                     SemanticCommandId::MetricsRangeSelect(range)

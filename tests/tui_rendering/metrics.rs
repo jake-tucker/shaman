@@ -1,5 +1,5 @@
-//! `/metrics`: the Usage Metrics of every Session on the Server the Outlook is
-//! turned toward, drawn over the whole frame.
+//! `/metrics`: the Usage Metrics of every Session on the machine chosen in the
+//! view, drawn over the whole frame.
 
 use crate::tui_rendering::support::{
     application_looking_at_studio, click_mouse, connected_application, deliver_settings,
@@ -59,6 +59,28 @@ fn afternoon() -> SessionTimestamp {
     in_new_york(date(2026, 10, 28).at(14, 30, 0, 0))
 }
 
+/// A reader whose machine is paired with `studio`, the Outlook on their own.
+pub(super) fn reader_beside_studio() -> Application {
+    let mut application = reader_in(NEW_YORK, afternoon());
+    super::support::deliver_remotes(
+        &mut application,
+        vec![super::support::remote_granting("studio", None)],
+    );
+    application
+}
+
+/// Opens the view and steps it on to `studio`, answering what that asked.
+pub(super) fn ask_studio(application: &mut Application) -> (Origin, Uuid, UsageMetricsQuery) {
+    ask(application);
+    let read = expect_read(press(application, 'O'));
+    assert_eq!(read.0, studio());
+    read
+}
+
+pub(super) fn studio() -> Origin {
+    Origin::Remote("studio".to_owned())
+}
+
 /// Types `/metrics` and presses Enter, answering what the press asked of
 /// which Server.
 fn ask(application: &mut Application) -> (Origin, Uuid, UsageMetricsQuery) {
@@ -73,7 +95,7 @@ fn expect_read(transition: ApplicationTransition) -> (Origin, Uuid, UsageMetrics
             request_id,
             query,
         } => (origin, request_id, query),
-        other => panic!("the view reads the outlook's server, not {other:?}"),
+        other => panic!("the view reads its machine's figures, not {other:?}"),
     }
 }
 
@@ -812,13 +834,9 @@ fn r_reads_again_and_only_the_newest_answer_lands() {
 }
 
 #[test]
-fn a_remote_outlook_reads_the_remote_and_its_silence_is_explained() {
-    let mut application = application_looking_at_studio()
-        .with_session_clock(afternoon)
-        .with_time_zone(zone(NEW_YORK));
-
-    let (origin, _, _) = ask(&mut application);
-    assert_eq!(origin, Origin::Remote("studio".to_owned()));
+fn a_remote_chosen_is_read_and_its_silence_is_explained_in_the_view() {
+    let mut application = reader_beside_studio();
+    ask_studio(&mut application);
 
     studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
     grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
@@ -840,11 +858,21 @@ fn a_remote_outlook_reads_the_remote_and_its_silence_is_explained() {
     assert_eq!(
         key(&mut application, KeyCode::Enter),
         ApplicationTransition::Continue,
-        "an unreachable origin refuses the view"
+        "nothing is asked of a machine that does not answer"
     );
     let rows = screen(&application);
-    assert!(!rows[0].starts_with(" metrics"));
+    assert!(
+        rows[0].starts_with(" Metrics"),
+        "the view opens all the same"
+    );
     row(&rows, "studio is unreachable");
+
+    let (origin, _, _) = expect_read(press(&mut application, 'O'));
+    assert_eq!(origin, Origin::Local);
+    assert!(
+        !screen(&application).join("\n").contains("unreachable"),
+        "this machine answers"
+    );
 }
 
 /// Selects the last few characters of the composer's draft from the keys.
@@ -1406,10 +1434,8 @@ fn today_is_labelled_by_the_hour_and_a_year_by_the_month() {
 
 #[test]
 fn a_range_chosen_while_the_remote_is_unreachable_is_refused_in_the_view() {
-    let mut application = application_looking_at_studio()
-        .with_session_clock(afternoon)
-        .with_time_zone(zone(NEW_YORK));
-    ask(&mut application);
+    let mut application = reader_beside_studio();
+    ask_studio(&mut application);
     studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
     grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
 
@@ -2205,10 +2231,8 @@ fn each_series_keeps_its_colour_whatever_the_measure() {
 #[test]
 fn an_answer_awaited_before_a_choice_the_origin_could_not_read_never_lands() {
     for choose in ['b', '2'] {
-        let mut application = application_looking_at_studio()
-            .with_session_clock(afternoon)
-            .with_time_zone(zone(NEW_YORK));
-        let (_, request_id, query) = ask(&mut application);
+        let mut application = reader_beside_studio();
+        let (_, request_id, query) = ask_studio(&mut application);
         studio_stops_answering(&mut application, 1, std::time::Duration::from_secs(5));
         grace_elapses(&mut application, Origin::Remote("studio".to_owned()));
         assert_eq!(
@@ -3866,20 +3890,22 @@ fn a_click_on_a_session_row_opens_it_from_the_server_the_view_reads() {
     );
     assert!(!screen(&application)[0].starts_with(" metrics"));
 
-    // A remote Outlook's Sessions open on that Remote.
-    let (mut remote, top) = thirty_days_of_top_sessions(
-        application_looking_at_studio()
-            .with_session_clock(afternoon)
-            .with_time_zone(zone(NEW_YORK)),
-    );
+    // Another machine's open there, the Outlook turning toward it.
+    let mut remote = reader_beside_studio();
+    let (_, request_id, query) = ask_studio(&mut remote);
+    let report = with_top_sessions(&query);
+    let session_id = report.top_sessions[1].session_id;
+    answer(&mut remote, request_id, Ok(report));
     let buffer = rendered_application_buffer(&remote, WIDTH, HEIGHT);
-    let (x, y) = text_position(&buffer, "Fix Windows path fixtures");
-    assert_eq!(
-        press_at(&mut remote, (x, y)),
-        ApplicationTransition::ViewAndAttachSession(SessionReference::new(
-            Origin::Remote("studio".to_owned()),
-            top[1].session_id
-        ))
+    let position = text_position(&buffer, "Fix Windows path fixtures");
+    let opened = press_at(&mut remote, position);
+    assert!(
+        matches!(
+            &opened,
+            ApplicationTransition::TurnOutlookAndViewAndAttach { session, .. }
+                if *session == SessionReference::new(studio(), session_id)
+        ),
+        "{opened:?}"
     );
 }
 
@@ -3935,40 +3961,38 @@ fn where_too_short_to_list_every_session_the_list_and_its_focus_stop_at_the_last
     );
 }
 
-/// Removes the Remote `studio`, which turns an Outlook turned toward it
-/// home beneath the view, answering the read the view then needs.
+/// Ends the Pairing with `studio`, answering the read the view beneath
+/// which it ended then asks for itself.
 pub(super) fn remove_studio(application: &mut Application) -> ApplicationTransition {
-    super::support::deliver_remotes(
-        application,
-        vec![super::support::remote_granting("studio", None)],
-    );
-    let turned = super::support::deliver_remotes(application, vec![]);
-    assert!(
+    super::support::deliver_remotes(application, vec![]);
+    let mut asked = application.take_asked_again();
+    asked.retain(|asked| {
         matches!(
-            turned,
-            ApplicationTransition::TurnOutlook {
-                outlook: Origin::Local,
-                ..
-            }
-        ),
-        "{turned:?}"
-    );
-    application.take_metrics_read_after_turn()
+            asked,
+            ApplicationTransition::ReadUsageMetrics { .. }
+                | ApplicationTransition::ReadInsightsAndWorkspaces { .. }
+        )
+    });
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    asked.remove(0)
 }
 
 #[test]
-fn turning_the_outlook_beneath_the_overview_reads_the_server_it_now_names() {
-    let (mut application, _) = thirty_days_of_top_sessions(
-        application_looking_at_studio()
-            .with_session_clock(afternoon)
-            .with_time_zone(zone(NEW_YORK)),
-    );
+fn a_chosen_machine_whose_pairing_ends_gives_way_to_this_one() {
+    let mut application = reader_beside_studio();
+    let (_, request_id, query) = ask_studio(&mut application);
+    answer(&mut application, request_id, Ok(with_top_sessions(&query)));
+    row(&screen(&application), "Fix Windows path fixtures");
 
     let (origin, request_id, query) = expect_read(remove_studio(&mut application));
 
     assert_eq!(origin, Origin::Local);
     let rows = screen(&application);
     assert!(rows[0].starts_with(" Metrics"), "the view stays open");
+    assert!(
+        !rows[0].contains("This machine"),
+        "nothing is left to choose"
+    );
     row(&rows, "Reading usage metrics…");
     assert!(
         !rows.join("\n").contains("Fix Windows path fixtures"),
@@ -3976,6 +4000,130 @@ fn turning_the_outlook_beneath_the_overview_reads_the_server_it_now_names() {
     );
     answer(&mut application, request_id, Ok(with_top_sessions(&query)));
     row(&screen(&application), "Fix Windows path fixtures");
+}
+
+#[test]
+fn a_chosen_machine_that_revokes_the_pairing_gives_way_to_this_one() {
+    let mut application = reader_beside_studio();
+    ask_studio(&mut application);
+
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio(),
+            event: shaman::managed_client::ManagedEvent::RemoteFailed {
+                status: shaman::protocol::RemoteStatus::Revoked,
+                message: "studio removed this machine".to_owned(),
+            },
+        })
+        .expect("take the pairing's end");
+
+    let asked = application.take_asked_again();
+    assert!(
+        asked.iter().any(|asked| matches!(
+            asked,
+            ApplicationTransition::ReadUsageMetrics {
+                origin: Origin::Local,
+                ..
+            }
+        )),
+        "{asked:?}"
+    );
+    let title = screen(&application)[0].clone();
+    assert!(title.contains("▐This machine▌"), "{title}");
+}
+
+#[test]
+fn the_machines_are_offered_only_beside_a_paired_remote_and_start_on_this_one() {
+    let mut alone = reader_in(NEW_YORK, afternoon());
+    ask(&mut alone);
+    assert!(!screen(&alone)[0].contains("This machine"));
+    assert_eq!(press(&mut alone, 'O'), ApplicationTransition::Continue);
+
+    // The Outlook does not choose for the view.
+    let mut looking = application_looking_at_studio()
+        .with_session_clock(afternoon)
+        .with_time_zone(zone(NEW_YORK));
+    let (origin, _, _) = ask(&mut looking);
+    assert_eq!(origin, Origin::Local);
+    let title = screen(&looking)[0].clone();
+    assert!(
+        title.contains("▐This machine▌") && title.contains("studio"),
+        "{title}"
+    );
+}
+
+#[test]
+fn a_machine_is_chosen_by_a_click_or_by_o_and_kept_until_another_is() {
+    let mut application = reader_beside_studio();
+    let (_, request_id, query) = ask(&mut application);
+    answer(&mut application, request_id, Ok(with_top_sessions(&query)));
+
+    let buffer = rendered_application_buffer(&application, WIDTH, HEIGHT);
+    let at = text_position(&buffer, "studio");
+    let (origin, _, _) = expect_read(press_at(&mut application, at));
+    assert_eq!(origin, studio());
+    let rows = screen(&application);
+    assert!(rows[0].contains("▐studio▌"), "{}", rows[0]);
+    row(&rows, "Reading usage metrics…");
+    // Clicked again, it reads nothing: it stands there.
+    assert_eq!(
+        press_at(&mut application, at),
+        ApplicationTransition::Continue
+    );
+
+    // Reopened, the view stands where it was left.
+    key(&mut application, KeyCode::Esc);
+    let (origin, _, _) = ask(&mut application);
+    assert_eq!(origin, studio());
+
+    let (origin, _, _) = expect_read(press(&mut application, 'O'));
+    assert_eq!(origin, Origin::Local, "the last turns back to the first");
+}
+
+#[test]
+fn machines_too_many_for_the_title_bar_leave_the_chosen_one_which_a_click_steps_on() {
+    let named = |name: &str| super::support::remote_granting(name, None);
+    let mut application = reader_in(NEW_YORK, afternoon());
+    super::support::deliver_remotes(
+        &mut application,
+        vec![
+            named("studio"),
+            named("a-machine-with-quite-a-long-name"),
+            named("another-machine-with-a-long-name"),
+        ],
+    );
+    ask(&mut application);
+
+    let rows = rendered_application_rows_at(&application, NARROW, SHORTEST);
+    assert!(rows[0].contains("▐This machine▌"), "{}", rows[0]);
+    assert!(!rows[0].contains("studio"), "{}", rows[0]);
+    row(&rows, "r refresh");
+
+    let buffer = rendered_application_buffer(&application, NARROW, SHORTEST);
+    let at = text_position(&buffer, "This machine");
+    let (origin, _, _) = expect_read(press_at(&mut application, at));
+    assert_eq!(origin, studio());
+}
+
+#[test]
+fn a_renamed_machine_keeps_the_figures_read_from_it() {
+    let mut application = reader_beside_studio();
+    let (_, request_id, query) = ask_studio(&mut application);
+    answer(&mut application, request_id, Ok(with_top_sessions(&query)));
+
+    super::support::deliver_remotes(
+        &mut application,
+        vec![shaman::protocol::Remote {
+            name: "loft".to_owned(),
+            ..super::support::remote_granting("studio", None)
+        }],
+    );
+
+    let rows = screen(&application);
+    assert!(rows[0].contains("▐loft▌"), "{}", rows[0]);
+    row(&rows, "Fix Windows path fixtures");
+    let (origin, _, _) = expect_read(press(&mut application, 'r'));
+    assert_eq!(origin, Origin::Remote("loft".to_owned()));
 }
 
 /// The narrowest frame the view draws itself in.

@@ -412,20 +412,20 @@ struct KeptWorkspaces {
 }
 
 /// One of the reads the tab makes of each range it shows: the read awaited,
-/// what the last answer for each range kept, with the Outlook it came from,
+/// what the last answer for each range kept, with the machine it came from,
 /// and why the last read was refused. `C` is what the read awaited needs
 /// to keep its answer by: the zone its range was cut in, for the insights.
 #[derive(Clone, Debug)]
 struct RangeReads<T, C = ()> {
     asked: Option<AskedRead<C>>,
     /// The last answer kept for each range, so switching between tabs or
-    /// ranges reads nothing again. Only what was read from the Outlook the
-    /// view is turned toward is shown.
+    /// ranges reads nothing again. Only what was read from the machine the
+    /// view stands on is shown.
     kept: HashMap<MetricsRange, (Origin, T)>,
     refused: Option<(Origin, MetricsRange, MetricsReadRefusal)>,
 }
 
-/// A read awaited: its request, the Outlook it asked, the range it asked
+/// A read awaited: its request, the machine it asked, the range it asked
 /// for, and what its answer is kept by.
 #[derive(Clone, Debug)]
 struct AskedRead<C> {
@@ -527,20 +527,20 @@ impl<T, C> RangeReads<T, C> {
     }
 
     /// Lets go of everything kept, awaited, or refused that is not of
-    /// `outlook`'s Server.
-    fn keep_only(&mut self, outlook: &Origin) {
-        self.kept.retain(|_, (origin, _)| origin == outlook);
+    /// `machine`.
+    fn keep_only(&mut self, machine: &Origin) {
+        self.kept.retain(|_, (origin, _)| origin == machine);
         if self
             .asked
             .as_ref()
-            .is_some_and(|asked| asked.origin != *outlook)
+            .is_some_and(|asked| asked.origin != *machine)
         {
             self.asked = None;
         }
         if self
             .refused
             .as_ref()
-            .is_some_and(|(origin, _, _)| origin != outlook)
+            .is_some_and(|(origin, _, _)| origin != machine)
         {
             self.refused = None;
         }
@@ -761,11 +761,11 @@ impl InsightsView {
         self.workspaces.kept.clear();
     }
 
-    /// Lets go of everything read from, or asked of, any Server but the one
-    /// `outlook` names, as the Outlook turns toward it.
-    pub(in crate::tui) fn keep_only(&mut self, outlook: &Origin) {
-        self.reports.keep_only(outlook);
-        self.workspaces.keep_only(outlook);
+    /// Lets go of everything read from, or asked of, any machine but
+    /// `machine`, as the view moves to it.
+    pub(in crate::tui) fn keep_only(&mut self, machine: &Origin) {
+        self.reports.keep_only(machine);
+        self.workspaces.keep_only(machine);
     }
 
     pub(in crate::tui) fn rename_origins(
@@ -1268,7 +1268,7 @@ mod tests {
     /// A report read from one Server is never shown for another, which
     /// lacks one of its own until it is read.
     #[test]
-    fn a_report_shows_only_for_the_outlook_it_was_read_from() {
+    fn a_report_shows_only_for_the_machine_it_was_read_from() {
         let mut view = InsightsView::default();
         let range = MetricsRange::ThirtyDays;
         let request_id = view

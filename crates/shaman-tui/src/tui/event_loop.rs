@@ -945,10 +945,6 @@ impl RunLoop {
                         request: self.application.current_workspace_request(),
                     }));
                 }
-                // The Usage Metrics view, open over the turn, reads anew
-                // from the Server the Outlook now names.
-                let read = self.application.take_metrics_read_after_turn();
-                self.asks_for(read, asks);
             }
             Transition::TurnOutlookAndResolveWorkspace {
                 outlook,

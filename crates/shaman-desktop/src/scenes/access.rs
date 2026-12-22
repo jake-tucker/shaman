@@ -542,6 +542,7 @@ pub(super) fn pose_no_browsing(window: &mut Window) {
 pub(super) fn pose_no_metrics(window: &mut Window) {
     toward_studio(window, PeerGrantPreset::Observe.grant());
     window.open_metrics();
+    window.choose_metrics_machine(1);
 }
 
 /// A remote Subagent whose Approval Posture its Server lowered to this side's limit.
