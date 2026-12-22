@@ -101,7 +101,8 @@ fn a_session_that_may_only_be_read_stands_with_a_line_in_its_composers_place() {
     }
     // What would change the Session is not offered in the band, nor in its row's menu.
     assert_ne!(element(&rt, "band-title").role, "button");
-    assert!(disabled(&mut rt, "new-session"));
+    // Leaving it to begin another is, as `/new` is: only the landing, once there, says its machine allows none.
+    assert!(!disabled(&mut rt, "new-session"));
     let session = rt.state.model.open().reference().cloned().unwrap();
     rt.update(move |window, _| {
         window.open_row_menu(session, rune::PointerPress { x: 40.0, y: 150.0 });

@@ -9,16 +9,18 @@ use shaman_client_model::{
 };
 use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AgentSelection, ExecutionDirectory, ModelId, Origin, ProviderId, RemoteStatus,
-    SessionReference, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, SkillDescriptor,
-    SkillId,
+    AgentSelection, ExecutionDirectory, ModelId, Origin, PeerGrantPreset, ProviderId, Remote,
+    RemoteStatus, SessionReference, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus,
+    SkillDescriptor, SkillId,
 };
 
 use crate::{
     composer::Caret,
     fixtures,
     run::{Ask, Desktop},
-    testing::{Opened, asked, hand, land, opened, running, server, text_of},
+    testing::{
+        Opened, a11y_node, a11y_states, asked, hand, land, opened, running, server, text_of,
+    },
     window::Window,
 };
 
@@ -374,4 +376,38 @@ fn a_workspace_still_being_read_survives_a_session_opened_and_not_beginning_anew
     settle(&mut rt);
     assert!(lets_go(&mut replies), "beginning anew there lets go of it");
     assert!(rt.state.resolution.resolving_workspace().is_none());
+}
+
+#[test]
+fn a_new_session_is_offered_from_the_sidebar_exactly_where_the_command_is() {
+    for landing in [Origin::Local, studio()] {
+        let (mut rt, _replies, _) = apart(&landing);
+        land(
+            &mut rt,
+            server(ManagedEvent::Remotes(vec![Remote {
+                fingerprint: "aa".to_owned(),
+                ..fixtures::granting("studio", PeerGrantPreset::Observe.grant())
+            }])),
+        );
+        let mut offered = Vec::new();
+        for beginning in [false, true] {
+            if beginning {
+                rt.update(|window, _| window.new_session());
+            }
+            settle(&mut rt);
+            let by_command = rt
+                .state
+                .model
+                .command_availability(
+                    SemanticCommandId::SessionNew,
+                    &rt.state.availability_context(),
+                )
+                .is_available();
+            let tree = rt.accessibility_json();
+            let button = a11y_node(&tree, "new-session").expect("the sidebar offers it");
+            assert_eq!(!a11y_states(button).contains(&"disabled"), by_command);
+            offered.push(by_command);
+        }
+        assert_eq!(offered, [true, landing == Origin::Local], "{landing:?}");
+    }
 }

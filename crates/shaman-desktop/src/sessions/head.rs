@@ -4,6 +4,7 @@
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, Menu, MenuItem, TextInput};
+use shaman_client_model::client::CommandAvailability;
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::listing::ListingScope;
@@ -166,15 +167,14 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .on_key(sidebar_search_key)
         .build(kit)
         .key("sidebar-search");
+    let availability = window.model.command_availability(
+        SemanticCommandId::SessionNew,
+        &window.availability_context(),
+    );
     let mut new = IconButton::new(&rune_kit::glyphs::PLUS)
         .variant(IconButtonVariant::GhostMuted)
         .label(NEW_SESSION)
-        .disabled(
-            !window
-                .model
-                .access_on(window.model.landing_origin())
-                .operates(),
-        )
+        .disabled(!availability.is_available())
         .on_press(|window: &mut Window, tx: &mut Tx| {
             window.new_session();
             window.focus_main_foot(tx);
@@ -182,11 +182,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit)
         .key("new-session")
         .preserve_focus_on_press(true);
-    let not_allowed = window
-        .model
-        .access_on(window.model.landing_origin())
-        .why_not_operated();
-    if let Some(why) = not_allowed {
+    if let CommandAvailability::Unavailable(why) = availability {
         new = new.help(why);
     } else if let Some(chord) = command_label(window.platform, SemanticCommandId::SessionNew) {
         new = new
