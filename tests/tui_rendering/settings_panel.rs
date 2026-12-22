@@ -4211,9 +4211,7 @@ fn the_sidebar_scope_row_offers_this_machine_only_while_a_remote_is_paired() {
 
         let details = pane(&application);
         assert_eq!(
-            details
-                .iter()
-                .any(|row| row.to_lowercase() == "○ this machine"),
+            details.contains(&"○ this_machine".to_owned()),
             cycle.contains(&SidebarScope::ThisMachine),
             "the pane lists what the row steps through: {details:#?}"
         );
