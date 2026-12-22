@@ -6,8 +6,8 @@ use shaman_protocol::{
     AgentSelection, ApprovalPosture, ClaudePermissionMode, LandingChoice, LandingMemory,
     ModelAvailability, ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId,
     ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionSelection,
-    ModelOptionValue, NewSessionAgent, Origin, PromptDelivery, ProviderCatalogStatus, ProviderId,
-    ProviderModelCatalog, ResolvedWorkspace,
+    ModelOptionValue, NewSessionAgent, Origin, PeerGrantPreset, PostureCeiling, PromptDelivery,
+    ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ResolvedWorkspace,
 };
 
 use super::{AgentInView, ClientModel};
@@ -475,4 +475,41 @@ fn a_catalog_that_cannot_be_read_is_said_rather_than_waited_on() {
         model.composer_line(),
         Some("Could not load the models here: timed out; choose another to start a session")
     );
+}
+
+#[test]
+fn an_agent_mode_past_a_remotes_ceiling_is_left_out_there_alone() {
+    let planning = AgentSelection {
+        options: vec![ModelOptionSelection {
+            id: ModelOptionId::new("plan"),
+            value: ModelOptionValue::Toggle { enabled: true },
+        }],
+        ..selection("gemini", "pro")
+    };
+    let pro = ModelDescriptor {
+        options: vec![ModelOptionDescriptor {
+            id: ModelOptionId::new("plan"),
+            label: "Plan".to_owned(),
+            description: None,
+            role: ModelOptionRole::Mode,
+            kind: ModelOptionKind::Toggle { default: false },
+        }],
+        ..model_of("gemini", "pro")
+    };
+    let mut model = model();
+    choose(&mut model, planning.clone());
+    let mut remote = paired("studio", "studio-fp");
+    remote.capabilities = Some(PeerGrantPreset::Operate.capabilities().to_vec());
+    remote.posture_ceiling = Some(PostureCeiling::Routine);
+    own_lifecycle(&mut model, ManagedEvent::Remotes(vec![remote]));
+    for origin in [Origin::Local, studio()] {
+        let fresh = ProviderCatalogStatus::Fresh;
+        let offered = vec![listing("gemini", fresh, vec![pro.clone()])];
+        hear_catalog(&mut model, &origin, offered);
+    }
+
+    act(&mut model, ReaderAct::MoveLanding(studio()));
+    assert_eq!(created(&mut model), Some(selection("gemini", "pro")));
+    act(&mut model, ReaderAct::MoveLanding(Origin::Local));
+    assert_eq!(created(&mut model), Some(planning));
 }

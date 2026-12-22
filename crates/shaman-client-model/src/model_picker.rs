@@ -1735,7 +1735,7 @@ impl ModelPicker {
                         .collect(),
                     ..selection.clone()
                 };
-                ModelOffer::Offered(held)
+                ModelOffer::Offered(self.access.on(origin).without_refused_modes(held, model))
             })
     }
 
