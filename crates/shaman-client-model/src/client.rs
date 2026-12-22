@@ -151,7 +151,7 @@ pub struct ClientModel {
     drafts: Drafts,
     /// What the reader asked of Sessions and has not yet heard the end of,
     /// with the Provisional Session and the composer line.
-    submissions: Submissions,
+    pub(crate) submissions: Submissions,
     /// The Agent Selection the reader chose for the open Session, until its
     /// Server confirms it, and what each Server gives a Session naming none.
     selections: AgentSelections,

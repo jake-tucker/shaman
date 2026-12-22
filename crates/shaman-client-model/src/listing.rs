@@ -204,8 +204,8 @@ struct OriginListing {
     /// working.
     working_overrides: HashMap<SessionId, bool>,
     loading: bool,
-    /// Whether its Server has answered for what this holds, by a listing or a
-    /// refusal of one.
+    /// Whether its Server has answered with a listing since it was asked
+    /// afresh, which one that failed since leaves standing.
     answered: bool,
     /// Why this Origin's last listing failed, until one starts or lands.
     error: Option<String>,
@@ -545,7 +545,6 @@ impl SessionListing {
             return false;
         };
         origin.loading = false;
-        origin.answered = true;
         origin.error = Some(error);
         origin.pending_request = None;
         true
@@ -1058,6 +1057,11 @@ impl SessionListing {
         self.origins
             .get(origin)
             .is_some_and(|listing| listing.answered && listing.pending_request.is_none())
+    }
+
+    /// Why `origin`'s last listing failed, where it did.
+    pub(crate) fn failure(&self, origin: &Origin) -> Option<&str> {
+        self.origins.get(origin)?.error.as_deref()
     }
 
     /// Whether `origin`'s Server is being asked for its Sessions.

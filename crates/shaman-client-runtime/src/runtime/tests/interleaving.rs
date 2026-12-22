@@ -604,7 +604,7 @@ impl Schedule {
                         execution_directory: Some(std::env::temp_dir()),
                         execution_status: ExecutionDirectoryStatus::Available,
                         new_worktree: None,
-                        resolving: None,
+                        held: None,
                     },
                 }));
                 if let ClientTransition::CreateSession { request, .. } = &applied.transition {

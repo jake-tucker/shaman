@@ -41,7 +41,7 @@ use crate::{
     issues::plain::one_line_within,
     pull_request_work::PullRequestLook,
     remotes::THIS_MACHINE,
-    submission::{LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
+    submission::{HeldSaid, LandingPlace, PreparationAttempt, Prepared, ProvisionalSession},
 };
 
 pub(crate) mod finding;
@@ -447,14 +447,13 @@ impl Landing {
     }
 
     /// Where the Landing stands, as the model is handed it for a Prompt
-    /// submitted from it, `resolving` the Workspace it waits on its Server to
-    /// resolve by the name a reader knows it by.
-    pub fn place(&self, resolving: Option<String>) -> LandingPlace {
+    /// submitted from it, where it waits for what `held` says.
+    pub fn place(&self, held: Option<String>) -> LandingPlace {
         LandingPlace {
             execution_directory: self.execution_directory.clone(),
             execution_status: self.execution_status.clone(),
             new_worktree: self.new_worktree.clone(),
-            resolving,
+            held,
         }
     }
 
@@ -842,20 +841,42 @@ impl ClientModel {
     }
 
     /// Where the Landing stands, as the model is handed it for a Prompt
-    /// submitted from it, naming a Workspace chosen that its Server has yet to
-    /// resolve as a reader knows it.
+    /// submitted from it.
     pub fn landing_place(&self) -> LandingPlace {
-        let resolving = self
-            .resolving_workspace()
-            .map(|workspace| {
-                self.checkouts_and_paths()
-                    .workspace_name(self.landing_origin(), &workspace.path)
-            })
-            .or_else(|| {
-                self.landing_is_being_found()
-                    .then(|| UNKNOWN_WORKSPACE.to_owned())
-            });
-        self.landing.place(resolving)
+        self.landing.place(self.why_the_landing_waits())
+    }
+
+    /// What a Prompt submitted from the Landing would wait for, as its reader
+    /// is told it: a Workspace its Server has yet to resolve, by the name they
+    /// know it by, or one still being found.
+    fn why_the_landing_waits(&self) -> Option<String> {
+        if let Some(workspace) = self.resolving_workspace() {
+            return Some(still_resolving(
+                &self
+                    .checkouts_and_paths()
+                    .workspace_name(self.landing_origin(), &workspace.path),
+            ));
+        }
+        self.landing_is_being_found().then(|| {
+            self.why_it_cannot_be_found()
+                .unwrap_or_else(|| still_resolving(UNKNOWN_WORKSPACE))
+        })
+    }
+
+    /// Keeps what the composer line says of the Landing's waiting true: gone
+    /// once it no longer waits, and what it waits for next where a Prompt does.
+    pub(crate) fn follow_what_the_landing_waits_for(&mut self) {
+        let Some(told) = self.submissions.held_said() else {
+            return;
+        };
+        let waits = self.why_the_landing_waits();
+        if waits.as_deref() == self.submissions.composer_line() {
+            return;
+        }
+        match waits {
+            Some(waits) if told == HeldSaid::Submitting => self.submissions.say_held(told, waits),
+            _ => self.clear_composer_line(),
+        }
     }
 
     /// Whether the Landing goes on standing in a Worktree created for the
@@ -882,9 +903,7 @@ impl ClientModel {
     ///
     /// What a reader who tried to begin sooner was told holds no longer.
     pub fn adopt_landing(&mut self, context: ResolvedWorkspace) -> Option<ProvisionalSession> {
-        if self.composer_line().is_some_and(|said| {
-            said == CHOOSE_WORKSPACE || said == still_resolving(UNKNOWN_WORKSPACE)
-        }) {
+        if self.composer_line() == Some(CHOOSE_WORKSPACE) {
             self.clear_composer_line();
         }
         let released = if self.landing.leaves_intent(&context) {
@@ -904,6 +923,7 @@ impl ClientModel {
             None
         };
         self.stand_landing_in(context);
+        self.follow_what_the_landing_waits_for();
         self.intend_worktree_for_issue();
         released
     }

@@ -98,9 +98,8 @@ pub struct LandingPlace {
     pub execution_status: ExecutionDirectoryStatus,
     /// The Worktree the Landing intends a Session to begin in, where it does.
     pub new_worktree: Option<PrepareCheckoutRequest>,
-    /// The Workspace the Landing waits on its Server to resolve, by the name
-    /// a reader knows it by.
-    pub resolving: Option<String>,
+    /// What a Prompt submitted from here waits for, as its reader is told it.
+    pub held: Option<String>,
 }
 
 /// The Session view a client draws from the moment the Landing's first Prompt
@@ -577,6 +576,17 @@ pub(crate) struct Submissions {
     /// The Unreachable Remote `composer_line` refuses an act for, where it does,
     /// so it clears automatically and silently when that Remote answers.
     unreachable_said_of: Option<Origin>,
+    /// Whether `composer_line` says what the Landing waits for, and to whom.
+    held_said: Option<HeldSaid>,
+}
+
+/// Who the composer line tells what the Landing waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeldSaid {
+    /// A reader whose Prompt waits: they are told what it waits for next.
+    Submitting,
+    /// One who asked nothing, told of a failure alone.
+    Watching,
 }
 
 impl Submissions {
@@ -585,12 +595,20 @@ impl Submissions {
     }
 
     pub(crate) fn say(&mut self, text: impl Into<String>) {
-        self.composer_line = Some(text.into());
-        self.unreachable_said_of = None;
+        self.set_line(Some(text.into()));
+    }
+
+    pub(crate) fn say_held(&mut self, said: HeldSaid, text: impl Into<String>) {
+        self.say(text);
+        self.held_said = Some(said);
+    }
+
+    pub(crate) fn held_said(&self) -> Option<HeldSaid> {
+        self.held_said
     }
 
     pub(crate) fn say_unreachable(&mut self, origin: &Origin, text: impl Into<String>) {
-        self.composer_line = Some(text.into());
+        self.say(text);
         self.unreachable_said_of = Some(origin.clone());
     }
 
@@ -604,11 +622,11 @@ impl Submissions {
     pub(crate) fn set_line(&mut self, text: Option<String>) {
         self.composer_line = text;
         self.unreachable_said_of = None;
+        self.held_said = None;
     }
 
     pub(crate) fn clear_line(&mut self) {
-        self.composer_line = None;
-        self.unreachable_said_of = None;
+        self.set_line(None);
     }
 
     pub(crate) fn provisional(&self) -> Option<&ProvisionalSession> {

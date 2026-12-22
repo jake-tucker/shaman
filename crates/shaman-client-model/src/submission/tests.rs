@@ -351,15 +351,17 @@ fn a_landing_that_names_nowhere_to_work_refuses_the_prompt_and_keeps_the_draft()
 fn a_landing_still_resolving_or_unavailable_holds_the_draft_and_says_why() {
     let mut model = model();
     write(&mut model, "Begin");
+    let _ = model.choose_landing_workspace(
+        Workspace::directory(root().join("shaman")),
+        crate::landing::LandedBy::Choice,
+    );
+    let chosen = model.landing_place();
 
     act(
         &mut model,
         ReaderAct::Submit {
             delivery: PromptDelivery::Steer,
-            landing: LandingPlace {
-                resolving: Some("shaman".to_owned()),
-                ..landing()
-            },
+            landing: chosen,
         },
     );
     assert_eq!(

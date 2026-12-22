@@ -515,7 +515,7 @@ fn a_workspace_resolving_for_the_landing_holds_back_no_session() {
         ReaderAct::Submit {
             delivery: PromptDelivery::Steer,
             landing: LandingPlace {
-                resolving: Some("atlas".to_owned()),
+                held: Some("atlas".to_owned()),
                 ..crate::fixtures::landing()
             },
         },

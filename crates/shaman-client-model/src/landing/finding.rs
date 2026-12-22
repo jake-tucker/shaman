@@ -15,7 +15,7 @@
 //!
 //! A Workspace its Server refuses is passed over for the next. Nothing is
 //! decided before what it depends on is heard, nor while that Server is out of
-//! reach, and the first place the Landing is stood in, found or chosen, ends
+//! reach, nor by an answer it failed to give, which is said, and the first place the Landing is stood in, found or chosen, ends
 //! it: whatever is answered after that moves nothing.
 //!
 //! The rule is here. A Client asks for the next step after each thing it hears
@@ -35,7 +35,7 @@ use shaman_protocol::{
 };
 
 use crate::{
-    client::ClientModel, repository_address::RepositoryAddress,
+    client::ClientModel, repository_address::RepositoryAddress, submission::HeldSaid,
     workspaces::WorkspaceResolutionSurface,
 };
 
@@ -49,6 +49,11 @@ pub(crate) struct Finding {
     passed_over: HashSet<WorkspaceId>,
     /// Whether nothing was found, which only the reader's choice ends.
     nowhere: bool,
+    /// Whether it asked for the Sessions there, which it does once: where
+    /// they can't be read, a listing asked for since is what settles it.
+    asked_for_sessions: bool,
+    /// Whether the reader was told that they can't be.
+    said_unread: bool,
 }
 
 /// How the Landing came to its machine.
@@ -107,6 +112,8 @@ impl Finding {
             trying: None,
             passed_over: HashSet::new(),
             nowhere: false,
+            asked_for_sessions: false,
+            said_unread: false,
         }
     }
 
@@ -189,7 +196,10 @@ impl ClientModel {
         }
         let begin = |model: &mut Self| model.resolutions.begin(WorkspaceResolutionSurface::Landing);
         let (trying, step) = match self.find_landing_place() {
-            Found::NotYet => return None,
+            Found::NotYet => {
+                self.say_it_cannot_be_found();
+                return None;
+            }
             Found::Nothing => {
                 self.landing.finding.as_mut()?.nowhere = true;
                 return None;
@@ -288,6 +298,34 @@ impl ClientModel {
         })
     }
 
+    /// Why nowhere can be found on the Landing's machine yet, where that is a
+    /// failure to read its Sessions. The reader may choose a Workspace still.
+    pub(super) fn why_it_cannot_be_found(&self) -> Option<String> {
+        if !self.landing.finding.as_ref()?.asked_for_sessions {
+            return None;
+        }
+        self.sidebar()
+            .why_sessions_unread(self.landing_origin())
+            .map(|error| format!("{error}; choose a workspace to start a session"))
+    }
+
+    /// Tells a reader on the Landing so, once for each failure.
+    fn say_it_cannot_be_found(&mut self) {
+        let why = self.why_it_cannot_be_found();
+        let in_view = self.open().route().is_none();
+        let Some(finding) = &mut self.landing.finding else {
+            return;
+        };
+        match why {
+            None => finding.said_unread = false,
+            Some(why) if in_view && !finding.said_unread => {
+                finding.said_unread = true;
+                self.submissions.say_held(HeldSaid::Watching, why);
+            }
+            Some(_) => {}
+        }
+    }
+
     fn find_landing_place(&mut self) -> Found {
         let Some(finding) = &self.landing.finding else {
             return Found::NotYet;
@@ -360,7 +398,13 @@ impl ClientModel {
         }
         let Some(worked_in) = self.sidebar().workspaces_worked_in(origin) else {
             let origin = origin.clone();
-            self.sidebar_mut().want_sessions_of(origin);
+            let asked =
+                self.landing.finding.as_mut().is_some_and(|finding| {
+                    std::mem::replace(&mut finding.asked_for_sessions, true)
+                });
+            if !asked {
+                self.sidebar_mut().want_sessions_of(origin);
+            }
             return Found::NotYet;
         };
         let paths = self.checkouts_and_paths().paths_for(origin);

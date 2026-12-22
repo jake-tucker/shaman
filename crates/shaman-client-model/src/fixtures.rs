@@ -82,7 +82,7 @@ pub(crate) fn landing() -> crate::submission::LandingPlace {
         execution_directory: Some(root().to_path_buf()),
         execution_status: shaman_protocol::ExecutionDirectoryStatus::Available,
         new_worktree: None,
-        resolving: None,
+        held: None,
     }
 }
 

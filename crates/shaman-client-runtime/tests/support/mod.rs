@@ -863,7 +863,7 @@ impl Held {
                 execution_directory: Some(workspace.to_owned()),
                 execution_status: shaman::protocol::ExecutionDirectoryStatus::Available,
                 new_worktree: None,
-                resolving: None,
+                held: None,
             },
         })))
     }

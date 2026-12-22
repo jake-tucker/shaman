@@ -808,6 +808,7 @@ impl ClientModel {
         let mut applied = self.apply_event(event)?;
         // An Agent chosen is what a Worktree wanted for an issue waits on.
         self.intend_worktree_for_issue();
+        self.follow_what_the_landing_waits_for();
         self.note_remotes_no_longer_followed();
         let newly_created = is_created && !applied.detached;
         applied.announcements = self.observe_announcements(newly_created);

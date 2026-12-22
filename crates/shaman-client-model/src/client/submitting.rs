@@ -18,7 +18,7 @@ use crate::{
     landing::CHOOSE_WORKSPACE,
     session::SessionEventTaken,
     submission::{
-        ClaimState, CreationAttempt, CreationTaken, LandingPlace, PreparationAttempt,
+        ClaimState, CreationAttempt, CreationTaken, HeldSaid, LandingPlace, PreparationAttempt,
         PreparationFailure, Prepared, ProvisionalSession, QueuedPrompt, SubmissionTarget,
         initial_prompt,
     },
@@ -194,9 +194,9 @@ impl ClientModel {
         // an open Session waits on nothing of the Landing's.
         let key = self.draft_in_view();
         if key == DraftKey::Landing
-            && let Some(name) = &landing.resolving
+            && let Some(waits) = &landing.held
         {
-            self.say(still_resolving(name));
+            self.submissions.say_held(HeldSaid::Submitting, waits);
             return nothing;
         }
         // A Session begun from an issue needs no words of the reader's own.

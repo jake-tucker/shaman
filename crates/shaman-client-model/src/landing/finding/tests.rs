@@ -364,13 +364,13 @@ fn a_machine_out_of_reach_settles_once_it_answers_whatever_it_said_before() {
 fn nothing_is_begun_until_it_is_found_and_a_choice_meanwhile_wins() {
     let mut model = standing_in(cloned("widget", WIDGET));
     choose_machine(&mut model, studio());
-    assert!(model.landing_place().resolving.is_some());
+    assert!(model.landing_place().held.is_some());
     let there = cloned("there", WIDGET);
     list(&mut model, &studio(), vec![there.clone()]);
     asks(&mut model);
 
     stand(&mut model, directory("chosen"));
-    assert!(model.landing_place().resolving.is_none());
+    assert!(model.landing_place().held.is_none());
     assert!(answer(&mut model, Ok(resolved(there))).is_none());
     assert_eq!(model.landing().workspace().path, root().join("chosen"));
     assert!(model.next_landing_step().is_none());
@@ -551,7 +551,7 @@ fn a_client_with_no_directory_of_its_own_opens_where_work_was_last() {
         Some(Some("no".to_owned()))
     );
     assert_eq!(model.landing().execution_directory(), Some(root()));
-    assert!(model.landing_place().resolving.is_none());
+    assert!(model.landing_place().held.is_none());
 }
 
 #[test]
@@ -695,6 +695,38 @@ fn a_client_launched_in_a_directory_stands_there_while_its_server_reads_it() {
     );
     assert_eq!(asks(&mut model), root());
     assert_eq!(model.landing().execution_directory(), Some(root() as &Path));
+}
+
+#[test]
+fn sessions_that_cannot_be_read_settle_nothing_until_a_later_listing_answers() {
+    let mut model = standing_in(directory("home"));
+    choose_machine(&mut model, studio());
+    list(&mut model, &studio(), Vec::new());
+    waits(&mut model);
+    let asked = |model: &mut ClientModel| {
+        model
+            .sidebar_mut()
+            .take_listing_requests()
+            .into_iter()
+            .find(|asked| *asked.origin() == studio())
+    };
+    model.sidebar_mut().catch_up_origin(studio());
+    let request = asked(&mut model).expect("its Sessions may be read");
+    model
+        .sidebar_mut()
+        .fail_listing(&request, "Could not load sessions".to_owned());
+    waits(&mut model);
+    let why = "Could not load sessions; choose a workspace to start a session";
+    assert_eq!(model.composer_line(), Some(why));
+    waits(&mut model);
+    assert!(asked(&mut model).is_none(), "it is not asked for in a loop");
+
+    list_sessions(&mut model, &studio(), vec!["/work/widget"]);
+    assert_eq!(asks(&mut model), PathBuf::from("/work/widget"));
+    let there = resolved(Workspace::directory(PathBuf::from("/work/widget")));
+    let there = answer(&mut model, Ok(there)).expect("it stands there");
+    model.adopt_landing(there.expect("it stands there"));
+    assert_eq!(model.composer_line(), None);
 }
 
 #[test]

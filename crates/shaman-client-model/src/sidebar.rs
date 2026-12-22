@@ -202,6 +202,11 @@ impl SidebarListing {
             .then(|| self.listing.listed_workspaces(origin))
     }
 
+    /// Why the Sessions of `origin` could not be read, where they could not.
+    pub(crate) fn why_sessions_unread(&self, origin: &Origin) -> Option<&str> {
+        self.listing.failure(origin)
+    }
+
     /// Asks for the Sessions of `origin` where nothing has yet, as a Sidebar
     /// never shown has not.
     pub(crate) fn want_sessions_of(&mut self, origin: Origin) {
