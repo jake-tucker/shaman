@@ -1271,6 +1271,8 @@ fn on_its_landing(server: &TestServer) -> (Served, tempfile::TempDir) {
         "the Landing's place is resolved",
         stands_where_it_was_launched,
     );
+    // Its Server may answer that before its Settings have come, which the window draws nothing without.
+    served.until("the Landing is drawn", |rt| find(rt, "composer"));
     (served, holder)
 }
 
