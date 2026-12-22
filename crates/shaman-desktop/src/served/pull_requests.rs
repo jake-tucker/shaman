@@ -362,6 +362,9 @@ fn what_is_changed_is_opened_as_a_pull_request_and_watched_and_another_checked_o
         .to_owned();
     assert!(directory.starts_with(&widget.root) || directory.exists());
     assert_eq!(widget.says(&directory, &["rev-parse", "HEAD"]), head);
+    served.until("the composer has the keys", |rt| {
+        find(rt, "composer")?.focused.then_some(())
+    });
     served.rt.key(KeyEvent {
         key: Key::Enter,
         mods: Mods::default(),
