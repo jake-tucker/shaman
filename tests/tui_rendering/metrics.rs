@@ -4000,7 +4000,9 @@ fn a_chosen_machine_whose_pairing_ends_gives_way_to_this_one() {
 #[test]
 fn a_chosen_machine_that_revokes_the_pairing_gives_way_to_this_one() {
     let mut application = reader_beside_studio();
-    ask_studio(&mut application);
+    let (_, request_id, query) = ask_studio(&mut application);
+    answer(&mut application, request_id, Ok(with_top_sessions(&query)));
+    row(&screen(&application), "Fix Windows path fixtures");
 
     application
         .handle_event(ApplicationEvent::OriginCatalog {
@@ -4012,21 +4014,27 @@ fn a_chosen_machine_that_revokes_the_pairing_gives_way_to_this_one() {
         })
         .expect("take the pairing's end");
 
-    let asked = application.take_asked_again();
+    // This machine is the one read, and the only one.
+    let mut asked = application.take_asked_again();
+    asked.retain(|asked| matches!(asked, ApplicationTransition::ReadUsageMetrics { .. }));
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let (origin, request_id, query) = expect_read(asked.remove(0));
+    assert_eq!(origin, Origin::Local);
+    let rows = screen(&application);
+    assert!(rows[0].starts_with(" Metrics"), "the view stays open");
     assert!(
-        asked.iter().any(|asked| matches!(
-            asked,
-            ApplicationTransition::ReadUsageMetrics {
-                origin: Origin::Local,
-                ..
-            }
-        )),
-        "{asked:?}"
+        !rows.join("\n").contains("Fix Windows path fixtures"),
+        "studio's figures are never shown as this machine's: {rows:#?}"
     );
     // With no Remote left to choose instead, no machine is offered.
-    let title = screen(&application)[0].clone();
-    assert!(!title.contains("studio"), "{title}");
-    assert!(!title.contains("This machine"), "{title}");
+    assert!(!rows[0].contains("studio"), "{}", rows[0]);
+    assert!(!rows[0].contains("This machine"), "{}", rows[0]);
+
+    // What it answers is shown, and reading again asks it again.
+    answer(&mut application, request_id, Ok(with_top_sessions(&query)));
+    row(&screen(&application), "Fix Windows path fixtures");
+    let (origin, _, _) = expect_read(press(&mut application, 'r'));
+    assert_eq!(origin, Origin::Local);
 }
 
 #[test]
