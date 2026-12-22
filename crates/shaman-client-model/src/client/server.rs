@@ -464,7 +464,7 @@ impl ClientModel {
                 }
             }
             ManagedEvent::LandingMemory(memory) => {
-                news.landing_opened_elsewhere = self.hear_landing_memory(memory.as_ref().clone());
+                self.hear_landing_memory(memory.as_ref().clone(), &mut news);
             }
             ManagedEvent::Onboarded(onboarded) => {
                 if lifecycle_origin == &Origin::Local

@@ -12,7 +12,7 @@ use shaman_protocol::{
 
 use super::*;
 use crate::{
-    entrance::ReaderAct,
+    entrance::{Applied, ClientTransition, ReaderAct},
     events::ManagedEvent,
     fixtures::{act, catalog, model, own_lifecycle, paired, recovering, root, studio},
     sidebar::tests::summary,
@@ -498,6 +498,16 @@ fn opening(
     machine: LandingMachine,
     workspaces: &[(LandingMachine, &Workspace)],
 ) -> (ClientModel, bool) {
+    let (model, told) = told_opening(remotes, machine, workspaces);
+    (model, told.landing_opened_elsewhere)
+}
+
+/// [`opening`], with all that being told came to.
+fn told_opening(
+    remotes: Vec<Remote>,
+    machine: LandingMachine,
+    workspaces: &[(LandingMachine, &Workspace)],
+) -> (ClientModel, Applied) {
     let mut model = model();
     model.open_where_it_was_left();
     hear_remotes(&mut model, vec![paired("studio", &key("studio"))]);
@@ -515,7 +525,7 @@ fn opening(
     memory.follow_remotes(&remotes);
     hear_remotes(&mut model, remotes);
     let told = own_lifecycle(&mut model, ManagedEvent::LandingMemory(Box::new(memory)));
-    (model, told.landing_opened_elsewhere)
+    (model, told)
 }
 
 fn on_studio() -> LandingMachine {
@@ -617,38 +627,52 @@ fn a_client_opens_on_a_remote_out_of_reach_and_stands_there_as_it_answers() {
 }
 
 #[test]
-fn a_remote_last_chosen_that_may_not_be_begun_on_is_named_and_stays_remembered() {
+fn a_remote_last_chosen_that_may_not_be_begun_on_is_named_and_let_go_of_where_its_pairing_ended() {
     let standing = |status| Remote {
         status,
         ..paired("studio", &key("studio"))
     };
-    for (remotes, said) in [
-        (Vec::new(), "studio was removed from this machine."),
+    for (remotes, said, ended) in [
+        (Vec::new(), "studio was removed from this machine.", true),
         // The name alone is another machine.
         (
             vec![paired("studio", "another")],
             "studio was removed from this machine.",
+            true,
         ),
         (
             vec![standing(RemoteStatus::Revoked)],
             "studio removed this machine. Pair again with a fresh invite using `/pair`.",
+            true,
         ),
         (
             vec![standing(RemoteStatus::Behind)],
             "studio runs an older Shaman. Update it there to reach it.",
+            false,
         ),
         (
             vec![standing(RemoteStatus::Ahead)],
             "Update Shaman on this machine to reach studio.",
+            false,
         ),
     ] {
         let notes = directory("notes");
-        let (mut model, moved) = opening(
+        let (mut model, told) = told_opening(
             remotes,
             on_studio(),
             &[(LandingMachine::ThisMachine, &notes)],
         );
-        assert!(!moved);
+        assert!(!told.landing_opened_elsewhere);
+        let here = LandingChoice::Machine(LandingMachine::ThisMachine);
+        assert_eq!(
+            told.transition,
+            if ended {
+                ClientTransition::RememberLandingChoice(here)
+            } else {
+                ClientTransition::Continue
+            },
+            "{said}"
+        );
         assert_eq!(model.composer_line(), Some(said));
         assert_eq!(*model.landing_origin(), Origin::Local);
         finds(&mut model, &notes);

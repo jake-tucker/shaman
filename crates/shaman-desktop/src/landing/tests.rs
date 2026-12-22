@@ -277,19 +277,35 @@ fn the_window_opens_on_the_remote_last_chosen_though_it_is_out_of_reach() {
     assert_eq!(rt.state.composer.text, "Chart the atlas");
 }
 
-/// A machine that may not be begun on leaves the window opening here, saying why; nothing is chosen by that.
+/// A machine that may not be begun on leaves the window opening here, saying why. One whose pairing ended is let go of,
+/// so the next launch says nothing; one too old is not.
 #[test]
 fn the_window_opens_here_saying_why_where_the_remote_last_chosen_is_gone_or_too_old() {
+    use shaman_client_model::entrance::ClientTransition;
+    use shaman_protocol::{LandingChoice, LandingMachine};
     let root = repository_root();
-    for (remotes, why) in [
-        (vec![], "studio was removed from this machine."),
+    for (remotes, why, remembers) in [
+        (
+            vec![],
+            "studio was removed from this machine.",
+            vec![LandingChoice::Machine(LandingMachine::ThisMachine)],
+        ),
         (
             vec![studio_that_is(shaman_protocol::RemoteStatus::Behind)],
             "studio runs an older Shaman. Update it there to reach it.",
+            vec![],
         ),
     ] {
         let (mut rt, mut replies, asks) = opening_on_studio(remotes, &root);
         assert_eq!(*rt.state.model.landing_origin(), Origin::Local);
+        let told: Vec<_> = asks
+            .iter()
+            .filter_map(|ask| match ask {
+                Ask::Model(ClientTransition::RememberLandingChoice(choice)) => Some(choice.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, remembers);
         assert!(asks.iter().any(|ask| matches!(
             ask,
             Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })

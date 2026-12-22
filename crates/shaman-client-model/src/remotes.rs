@@ -277,6 +277,11 @@ impl RemoteLeftReason {
         }
     }
 
+    /// Whether the Pairing is over, rather than one side too old for it.
+    pub const fn ends_the_pairing(self) -> bool {
+        matches!(self, Self::RemovedFromThisMachine | Self::RemovedByRemote)
+    }
+
     /// The one sentence a reader is told it in, as the desktop app's notice
     /// strip and a refused choice of machine say it, naming which end removed
     /// the Pairing or which side to update (never saying "version" or "floor",
