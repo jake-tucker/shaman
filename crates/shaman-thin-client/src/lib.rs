@@ -3254,6 +3254,35 @@ mod tests {
     }
 
     #[test]
+    fn what_was_found_for_one_stand_of_a_landing_is_no_part_of_the_next() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        hold(&core, &["desk", "lab"]);
+        let landings = &core.inner.landings;
+        let window = landings.window();
+        let stood = |remote| {
+            assert!(landings.choose_remote(&window, remote, None));
+            window.stand()
+        };
+        let at_the_lab = stood("lab-key");
+        let at_the_desk = stood("desk-key");
+
+        assert!(!window.found(at_the_lab, Some(workspace("notes"))));
+        assert!(!window.found(at_the_lab, None));
+        assert_eq!(stands(&core, &window).as_deref(), Some("desk"));
+        assert!(
+            landings.standing(&window).unwrap().finding,
+            "it still looks for one of the desk's"
+        );
+
+        assert!(window.found(at_the_desk, Some(workspace("shaman"))));
+        assert!(!window.found(at_the_desk, Some(workspace("dotfiles"))));
+        landings.show();
+        assert_eq!(stands(&core, &window).as_deref(), Some("desk · shaman"));
+    }
+
+    #[test]
     fn a_landing_moved_between_two_workspaces_of_one_name_is_told_of() {
         let directory = tempfile::tempdir().unwrap();
         let hw = TestPhoneHardware::new();

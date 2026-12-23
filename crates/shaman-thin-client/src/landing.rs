@@ -348,9 +348,15 @@ impl WindowLanding {
             .send_if_modified(|place| place.asking.take().is_some());
     }
 
+    /// Which stand it is on now, as [`Self::found`] is told it.
+    #[cfg(test)]
+    pub fn stand(&self) -> u64 {
+        self.place.borrow().stands
+    }
+
     /// Stands it in `workspace`, found for its stand `stands`, or in none
     /// where nothing was; nothing where it was stood elsewhere since.
-    fn found(&self, stands: u64, workspace: Option<LandingPlace>) -> bool {
+    pub fn found(&self, stands: u64, workspace: Option<LandingPlace>) -> bool {
         self.place.send_if_modified(|place| {
             let awaited = place.stands == stands && place.finding.is_some();
             if awaited {

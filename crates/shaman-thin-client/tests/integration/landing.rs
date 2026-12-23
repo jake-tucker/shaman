@@ -262,7 +262,13 @@ async fn a_remote_out_of_reach_may_be_chosen_and_nothing_found_there_late_moves_
         .try_again(lab_key)
         .await
         .expect("it answers again");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    phone
+        .landing_until(|landing| {
+            offered(landing)
+                .iter()
+                .any(|remote| remote.name == "lab" && remote.tag.is_none())
+        })
+        .await;
     assert_eq!(phone.landing_origin().await, stands("desk", Some("shaman")));
 
     phone.shutdown();
