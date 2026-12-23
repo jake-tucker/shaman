@@ -2085,6 +2085,9 @@ impl Redeemer {
         let ways_changed = stored.remote.ways != before_remote.ways
             || stored.direct_ways != before_direct
             || stored.answered != before_answered;
+        // A check found how the ways it asked stood, which hearing that they
+        // are open, or which of them answered last, leaves as it was.
+        let asked_ways_changed = stored.remote.ways != before_remote.ways;
         let grant_changed = stored.remote.capabilities != before_remote.capabilities
             || stored.remote.posture_ceiling != before_remote.posture_ceiling;
 
@@ -2180,7 +2183,7 @@ impl Redeemer {
             .lock()
             .expect("transport support lock is not poisoned")
             .insert(key, update.transport_support.clone());
-        if ways_changed {
+        if asked_ways_changed || direct_candidates_changed {
             self.checks.lock().unwrap().remove(&key);
             self.completed_checks
                 .lock()
@@ -14020,6 +14023,82 @@ mod tests {
             task.abort();
         }
         redeemer.shutdown().await;
+    }
+
+    /// A Server's first word after a pairing confirms the ways the invite
+    /// gave. What a check of them found still stands, and is expired only by
+    /// ways that are not the ones it asked.
+    #[tokio::test]
+    async fn a_check_outlives_an_update_confirming_its_ways_and_not_one_changing_them() {
+        let data = tempfile::tempdir().unwrap();
+        let address: std::net::SocketAddr = "192.168.1.20:7791".parse().unwrap();
+        let offer = |address| {
+            DirectIpOffer::from_socket_addr(address, DirectAddressPolicy::default()).unwrap()
+        };
+        let redeemer = holding(
+            redeemer(&data),
+            &IdentityMaterial::fresh(),
+            Way::Direct(address),
+        );
+        redeemer.remotes.write().unwrap()[0].direct_ways = StoredDirectWays {
+            tracked: true,
+            listener_state: crate::StoredListenerState::Unknown,
+            automatic_ips: vec![],
+            configured_hostnames: vec![],
+            manual_ips: vec![offer(address)],
+            invite_only_hostnames: vec![],
+            answered_direct: vec![],
+        };
+        let mut stored = redeemer.stored_remote("workstation").ok().unwrap();
+        let client = redeemer.pairing_client(&stored).await.ok().unwrap();
+        let mut fence = redeemer.begin_update_stream(&stored, &client).unwrap();
+        let mut tell = |direct| {
+            let update = PairingUpdate {
+                direct,
+                relays: vec![],
+                offer: None,
+                grant: PeerGrant::new(
+                    [PeerCapability::SessionsRead],
+                    crate::protocol::PostureCeiling::Ask,
+                )
+                .into(),
+                discovery_secret: None,
+                transport_support: TransportSupport::empty(),
+                network_sharing: None,
+            };
+            assert!(matches!(
+                redeemer.apply_staged_pairing_update(
+                    &mut stored,
+                    &mut fence,
+                    &update,
+                    PairingProtocol::CURRENT.version
+                ),
+                PairingUpdateApplyOutcome::Applied { .. }
+            ));
+        };
+        let checked = || {
+            redeemer
+                .connectivity_snapshot("workstation")
+                .last_check_age_ms
+                .is_some()
+        };
+
+        redeemer.note_explicit_check_completed("workstation");
+        tell(crate::DirectListenerOffer::Open {
+            addresses: vec![],
+            hostnames: vec![],
+        });
+        assert!(checked(), "the same ways, now known to be open");
+
+        tell(crate::DirectListenerOffer::Open {
+            addresses: vec![offer("192.168.1.21:7791".parse().unwrap())],
+            hostnames: vec![],
+        });
+        assert!(!checked(), "a way the check never asked");
+
+        redeemer.note_explicit_check_completed("workstation");
+        tell(crate::DirectListenerOffer::Closed);
+        assert!(!checked(), "the ways the check asked are gone");
     }
 
     #[tokio::test]
