@@ -328,7 +328,7 @@ private struct ModelsWaitedOn: View {
       Label {
         Text(verbatim: waits.words)
       } icon: {
-        Image(systemName: "hourglass")
+        Image(systemName: waits.failed ? "exclamationmark.triangle" : "hourglass")
       }
       .font(.footnote)
       .foregroundStyle(.secondary)

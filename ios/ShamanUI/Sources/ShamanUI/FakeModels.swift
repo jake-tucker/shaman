@@ -16,9 +16,11 @@
         switch self {
         case .read: nil
         case .loading:
-          LandingWaits(words: "The models are still loading. A session can begin once they have.", own: nil)
+          LandingWaits(
+            words: "The models are still loading. A session can begin once they have.", failed: false, own: nil)
         case .unread(let why):
-          LandingWaits(words: "Could not load the models here: \(why).", own: "Use the server's own model")
+          LandingWaits(
+            words: "Could not load the models here: \(why).", failed: true, own: "Use the server's own model")
         }
       }
     }

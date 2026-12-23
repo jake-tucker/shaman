@@ -143,6 +143,8 @@ pub struct Landing {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LandingWaits {
     pub words: String,
+    /// Whether the Models could not be read, rather than being still to come.
+    pub failed: bool,
     /// The offer to begin with the Server's own instead, where the Models
     /// could not be read and no tile chooses it.
     pub own: Option<String>,
@@ -530,6 +532,7 @@ pub(crate) fn waits(chosen: Option<&AgentSelection>, known: &Known) -> Option<La
             Waits::Loading => LandingWaits {
                 words: "The models are still loading. A session can begin once they have."
                     .to_owned(),
+                failed: false,
                 own: None,
             },
             Waits::Unread(why) => LandingWaits {
@@ -542,6 +545,7 @@ pub(crate) fn waits(chosen: Option<&AgentSelection>, known: &Known) -> Option<La
                         ""
                     }
                 ),
+                failed: true,
                 own: (!offer.is_some_and(Offer::stands_the_servers_own))
                     .then(|| "Use the server's own model".to_owned()),
             },
@@ -1771,6 +1775,7 @@ mod tests {
             waits.words,
             "The models are still loading. A session can begin once they have."
         );
+        assert!(!waits.failed);
         assert_eq!(waits.own, None);
         assert_eq!(landing.agent, None, "not the server's, which it is not");
 
@@ -1793,6 +1798,7 @@ mod tests {
             waits.words,
             "Could not load the models here: its sessions may not be read."
         );
+        assert!(waits.failed);
         assert_eq!(waits.own.as_deref(), Some("Use the server's own model"));
 
         // Out of reach is the nearer reason.
