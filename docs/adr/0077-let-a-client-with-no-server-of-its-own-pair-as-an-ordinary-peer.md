@@ -4,7 +4,7 @@ _Extended by ADR-0079, which decides how a thin Client stands at a Relay. Narrow
 
 _Amended by ADR-0105 and ADR-0106: the peer-to-remote hop (#646) is closed with a deliberate `PROTOCOL_FLOOR` lift, and every Peer — Server or thin Client alike — receives only what its explicit Grant allows rather than everything short of administration._
 
-_Amended by ADR-0129: a thin Client has no outlook. Each window's landing has an origin of its own; where the Pairing under it ends, the landing goes to the Remote last chosen to begin on that is still held, or to none._
+_Amended by ADR-0129: a thin Client has no outlook. Each window's landing has an origin of its own; where the Pairing under it ends, the landing goes to the Remote last chosen to begin on that is still held, or to none. Where one side becomes too old for the other, it goes to the one chosen before it that the Client can speak with, else to another that it can, and stays where there is none; the one it left is still remembered._
 
 _Amends ADR-0017's clause that a Client never dials a Remote itself, for a thin Client alone. Leaves ADR-0045 and ADR-0046 as they are: a Relay still carries bytes and holds no trust, and a Pairing is still formed only by redeeming an Invite._
 

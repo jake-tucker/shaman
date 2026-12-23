@@ -121,7 +121,12 @@ pending withdrawal warning; in `unreadTree` and `unreadableTree` the
 `paired` phone's trees are never read, or cannot be, so `/12`'s sheet stands at "Loading" or says why; and in
 `subagentStopRefused` every Subagent's stop is refused, which `/12`'s sheet says in its own banner. In `oneTooOld` the
 `several` phone's home lab alone is too old for the app, so the Landing offers it as "Update Shaman there" and refuses it
-once it was asked again. In `releases` the `several` phone pairs across releases: the laptop no longer works with an app
+once it was asked again, "Asking homelab…" standing beneath "On workstation" meanwhile, for a moment or for
+`--trying-takes <seconds>`. In `updatedSince` that home lab was updated since it last answered, so it answers as it is
+chosen and the Landing moves there. In `turnsTooOld` the `several` phone's workstation, where the Landing stands, is
+found too old for the app as `com.jaketucker.shaman.fake.tooOld` is posted, so the Landing leaves it for the laptop,
+chosen before it, which the notice banner says; posted again it is the laptop, and once more the home lab, where the
+Landing then stays, there being nowhere better. In `releases` the `several` phone pairs across releases: the laptop no longer works with an app
 as old as this one and the home lab's Shaman is too old for the app, so each stands at the listing's foot where an
 Unreachable row would, naming the side to update, and trying either again is refused saying so; in Network sharing the
 home lab reads "Update homelab" and is excluded from bulk enablement; a Session on either opens unread, saying why where
@@ -227,10 +232,13 @@ tile whole. "Other model" opens the sheet, and nothing else does: every Provider
 Model or of its Provider, Copilot's "Gemini 3 Pro" dimmed as "Unavailable", and at its foot the Model Options of the
 Model chosen, Effort a menu, Fast a switch and Codex's Verbosity a second menu. What is chosen there stands second
 among the tiles at once, however the sheet goes, and the workstation's own, come back to by its tile, its row or an
-option set back, is nothing chosen; a Session keeps the combination it was begun with first among the recent ones, of
+option set back, is held by its name as any other is, since another server's own may be another; a Session keeps the combination it was begun with first among the recent ones, of
 which the fake keeps eight as the core does, for the fake's life, once the fake's Server has made it, so not one
 refused or never answered; and what was last chosen stands on each new-session screen after, on every Remote that offers
-it. The home lab says that none would serve, "Agent unavailable", and the laptop says nothing, as a Server too old to
+it. In `modelsLoading` the `composing` phone last chose Codex's Model and the workstation has yet to list its Models,
+so the screen says so in the tiles' place (`landing.waits`) and send waits, until
+`com.jaketucker.shaman.fake.modelsRead` is posted; in `modelsUnread` they cannot be read, so it says why and offers "Use
+the server's own model" (`landing.waits.own`). The home lab says that none would serve, "Agent unavailable", and the laptop says nothing, as a Server too old to
 say does, so neither stands a selector. "Begin somewhere else" pushes the Workspace Picker over
 `FakeWorkspace.canned`: the workstation's `shaman` and `dotfiles` are Repositories offering the main Worktree or a new
 one, which a Prompt sent there has made, its bar reading "Creating worktree", before "Starting"; `notes` is outside
@@ -342,7 +350,9 @@ window. A Pairing ended where no window's Landing stood is said once, by one win
 that the Remote removed this phone, or may still list it. In `removedThere` the `several` phone's
 workstation, where the Landing stands, removes this phone a few seconds after launch, or after
 `--removed-after <seconds>`, so the Landing goes to the laptop, chosen before it, saying why; in `lastRemovedThere` the
-`paired` phone's one server does, so it offers pairing alone, saying why.
+`paired` phone's one server does, so it offers pairing alone, saying why. A server that one side becomes too old to
+work with is left the same way, but that any other server will do where none was chosen before, that the Landing stays
+where there is none, and that it stays remembered, so a window made once it is updated stands there again.
 
 **A real Server.** `../scripts/ios-pair-scratch-server.sh` builds Shaman, starts a scratch Server of this checkout's own
 from an empty database, Serving on the Mac's addresses, makes an Invite and launches the built app with it, in a core
@@ -553,15 +563,17 @@ If the phone is locked, stop and ask for it to be unlocked.
 - The Agent a Session begun from the Landing gets is chosen on the Landing's model selector, which the core writes
   whole, tiles, sheet and options, as `Landing.models`, and stands only where the Landing's Server names an Agent and
   lets this phone begin a Session, and its Model Catalog is in hand; elsewhere the Landing shows `agent`, or nothing,
-  and the Session is left to its Server. What is chosen is the window's while it is open, and is remembered by the
+  and the Session is left to its Server. While an Agent is chosen and it is not known whether the Remote offers it,
+  `waits` says so in the selector's place and nothing begins, so what is shown is what begins; where the Models cannot
+  be read, it offers the Server's own in that window alone. What is chosen is the window's while it is open, and is remembered by the
   device's core for every window made after, one Agent for every Remote: where the Remote does not offer it, its
   Server's own stands and what is remembered stays. `NewSessionModel` names its screen as it follows the Landing
   (`landing(for:)`). It is never kept by the scene. The combinations Sessions were begun with are the device's, kept for
   each Remote in the core's own file, and stand as tiles in every window. The sheet is presented by "Other model" alone,
   and the new-session screen never takes the
   keyboard by itself. A combination is kept once its Server is seen holding the Session, never for a beginning refused
-  or unanswered, and the Server's own combination, however it is come back to, is nothing chosen, so a Session begun
-  with it names no Agent. Below an `unrestricted` limit the Server refuses a Session that names an ACP Provider's mode,
+  or unanswered. The Server's own combination, however it is come back to, is held by its name, since another Server's
+  own may be another, and a Session begun with it where it is the Server's own names no Agent. Below an `unrestricted` limit the Server refuses a Session that names an ACP Provider's mode,
   so the core leaves the mode out of every tile, of what is begun with and of what is kept, judged by the Grant as each
   is drawn and again as the Session is asked for: one chosen or kept while modes were allowed names its mode again once
   they are. An option the Server does not let this phone set stands disabled with its `whyNotAllowed` beneath it.
