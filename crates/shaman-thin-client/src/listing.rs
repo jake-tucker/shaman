@@ -1988,7 +1988,8 @@ impl Listings {
 
     /// The Repository a Landing standing in `workspace` of the Remote whose
     /// key's fingerprint is `fingerprint` leaves as it moves, where that is
-    /// known by its URL.
+    /// known by its URL: as the Remote says it now, or as it did when the
+    /// Landing came to stand there, while it has said nothing since.
     pub fn repository(
         &self,
         fingerprint: &str,
@@ -2006,6 +2007,7 @@ impl Listings {
                 .collect::<Vec<_>>()
         });
         repository_of(&workspace.workspace(), known.as_deref())
+            .or_else(|| RepositoryAddress::parse(workspace.cloned_from.as_deref()?))
     }
 
     /// The Remotes a Landing standing at the one whose key's fingerprint is
@@ -2122,11 +2124,7 @@ impl Listings {
         }
         Ok((
             fingerprint,
-            LandingPlace {
-                id: offered.id.clone(),
-                path: offered.path.clone(),
-                name: remote.paths.workspace_name(offered),
-            },
+            LandingPlace::of(offered, remote.paths.workspace_name(offered)),
         ))
     }
 

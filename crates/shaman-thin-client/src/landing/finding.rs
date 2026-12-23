@@ -128,11 +128,7 @@ async fn find(
 
 /// `workspace` of `machine`, as a Landing stands in it.
 fn place_in(workspace: &Workspace, machine: &Machine) -> LandingPlace {
-    LandingPlace {
-        id: workspace.id.clone(),
-        path: workspace.path.clone(),
-        name: machine.answered.paths.workspace_name(workspace),
-    }
+    LandingPlace::of(workspace, machine.answered.paths.workspace_name(workspace))
 }
 
 /// What `answered` says of a Remote, as the rule asks it.

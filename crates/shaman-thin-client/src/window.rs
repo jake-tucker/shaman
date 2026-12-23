@@ -442,11 +442,10 @@ impl ThinClientWindow {
         }
         let inner = &self.device.inner;
         let landing = &self.window.landing;
-        let leaving = inner.landings.standing(landing).and_then(|stands| {
-            inner
-                .listing
-                .repository(&stands.fingerprint, stands.workspace.as_ref()?)
-        });
+        let leaving = inner
+            .landings
+            .leaving(landing)
+            .and_then(|(left, workspace)| inner.listing.repository(&left, &workspace));
         if !inner.landings.choose_remote(landing, &remote, leaving) {
             return Err(crate::remotes::gone());
         }

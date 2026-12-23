@@ -424,3 +424,47 @@ async fn a_workspace_remembered_that_is_gone_is_passed_over_for_a_window_made_af
     phone.shutdown();
     desk.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_cold_start_a_remote_out_of_reach_is_left_for_the_clone_of_its_repository() {
+    let desk = ServingServer::start("thin-landing-cold-desk").await;
+    let lab = ServingServer::start("thin-landing-cold-lab").await;
+    let desk_holder = tempfile::tempdir().expect("make the desk's directory");
+    let lab_holder = tempfile::tempdir().expect("make the lab's directory");
+    let shaman = clone_of(
+        &desk_holder,
+        "shaman",
+        "https://someone:secret@example.com/shaman/shaman.git",
+    );
+    let copy = clone_of(&lab_holder, "copy", "git@example.com:shaman/shaman.git");
+    desk.begin(&shaman, "Map the workspace").await;
+    worked(&lab, &copy, "Map it there").await;
+    lab.begin(&workspace(&lab_holder, "latest"), "Write the latest")
+        .await;
+    let gate = Gate::open(desk.serving_address()).await;
+    let phone = Phone::new();
+    pair_by(&phone, &desk, Way::Direct(gate.address()), "desk").await;
+    pair(&phone, &lab, "lab").await;
+    phone.choose_workspace("desk", "shaman").await;
+    let kept = phone.window.kept_landing().expect("stands somewhere");
+    assert!(!kept.contains("secret"), "{kept}");
+
+    // Launched again with the desk quiet, a window handed back its Landing and
+    // one begun where one was last chosen each leave the desk's Repository.
+    gate.shut_now();
+    let phone = phone.relaunched_before_a_window();
+    for window in [phone.window_kept(&kept), phone.another_window()] {
+        window
+            .landing_until(|landing| landing.unreachable.is_some())
+            .await;
+        window.choose_remote("lab").await.expect("chosen");
+        window
+            .landing_origin_until(|shown| *shown == stands("lab", Some("copy")))
+            .await;
+        window.choose_remote("desk").await.expect("chosen");
+    }
+
+    phone.shutdown();
+    desk.shutdown().await;
+    lab.shutdown().await;
+}

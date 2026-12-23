@@ -1017,6 +1017,7 @@ mod tests {
             id: WorkspaceId(name.to_owned()),
             path: PathBuf::from(name),
             name: name.to_owned(),
+            cloned_from: None,
         }
     }
 

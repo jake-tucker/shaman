@@ -129,9 +129,27 @@ pub(crate) struct LandingPlace {
     pub path: PathBuf,
     /// Its name, as the Remote names it.
     pub name: String,
+    /// The URL its Repository was cloned from, as the Remote lists it, any
+    /// credentials in it redacted there: what a Clone of it elsewhere is
+    /// known by while the Remote says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<String>,
 }
 
 impl LandingPlace {
+    /// `workspace`, as a Remote lists it, which calls it `name`.
+    pub fn of(workspace: &Workspace, name: String) -> Self {
+        Self {
+            id: workspace.id.clone(),
+            path: workspace.path.clone(),
+            name,
+            cloned_from: workspace
+                .repository
+                .as_ref()
+                .and_then(|repository| repository.origin_url.clone()),
+        }
+    }
+
     /// It as the Workspace a Remote would list, as far as it says.
     pub fn workspace(&self) -> Workspace {
         Workspace {
@@ -455,6 +473,20 @@ impl Landings {
             workspace: place.workspace,
             finding: place.finding.is_some(),
         })
+    }
+
+    /// The Workspace `window`'s Landing leaves as its reader moves it, with
+    /// the Remote it is of, by its key's fingerprint. One standing where
+    /// nobody moved it, still looking first in the Workspace last chosen
+    /// there, as after a cold start with that Remote quiet, leaves that one.
+    pub fn leaving(&self, window: &WindowLanding) -> Option<(String, LandingPlace)> {
+        let place = window.place.borrow().clone();
+        let remote = place.remote?;
+        let workspace = match place.finding {
+            Some(Way::Home) => self.last_chosen_on(&remote),
+            _ => place.workspace,
+        }?;
+        Some((remote, workspace))
     }
 
     /// Moves `window`'s Landing to the Remote `remote`, as its reader chose,

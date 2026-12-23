@@ -3125,6 +3125,7 @@ mod tests {
             id: shaman_protocol::WorkspaceId(name.to_owned()),
             path: name.into(),
             name: name.to_owned(),
+            cloned_from: None,
         }
     }
 
