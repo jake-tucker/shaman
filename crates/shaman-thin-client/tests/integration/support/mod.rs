@@ -1383,6 +1383,38 @@ pub struct Phone {
     first: Option<Window>,
 }
 
+/// A phone whose app was ended: what is left of it on the device.
+pub struct Ended {
+    directory: tempfile::TempDir,
+    enclave: Arc<TestEnclave>,
+    store: Arc<TestBlobStore>,
+    timings: CoreTimings,
+    protocol: PairingProtocol,
+}
+
+impl Ended {
+    /// Launched again, its core open and no window yet asked for.
+    pub fn launched_before_a_window(self) -> Phone {
+        let Self {
+            directory,
+            enclave,
+            store,
+            timings,
+            protocol,
+        } = self;
+        let core = open(&directory, &enclave, &store, timings, protocol);
+        Phone {
+            directory,
+            enclave,
+            store,
+            timings,
+            protocol,
+            core,
+            first: None,
+        }
+    }
+}
+
 impl std::ops::Deref for Phone {
     type Target = Window;
 
@@ -1476,14 +1508,22 @@ impl Phone {
     /// and no window yet asked for, as it stands before its first scene is
     /// made.
     pub fn relaunched_before_a_window(self) -> Self {
-        let mut phone = self.relaunched();
-        phone.first = None;
-        phone
+        self.ended().launched_before_a_window()
     }
 
     /// The phone after the app was ended, its directory changed by `change`
     /// while nothing of the core runs to write over it, and launched again.
     pub fn relaunched_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
+        let ended = self.ended();
+        change(ended.directory.path());
+        let mut phone = ended.launched_before_a_window();
+        phone.first = Some(Window::of(&phone.core));
+        phone
+    }
+
+    /// The phone once the app was ended, which hears nothing until it is
+    /// launched again.
+    pub fn ended(self) -> Ended {
         let Self {
             directory,
             enclave,
@@ -1495,16 +1535,12 @@ impl Phone {
         } = self;
         drop(first);
         drop(core);
-        change(directory.path());
-        let core = open(&directory, &enclave, &store, timings, protocol);
-        Self {
+        Ended {
             directory,
             enclave,
             store,
             timings,
             protocol,
-            first: Some(Window::of(&core)),
-            core,
         }
     }
 

@@ -472,8 +472,10 @@ async fn a_pairing_ended_before_any_window_is_said_by_the_first_window_that_stan
 
     // The app is ended; the desk removes this phone; the core opens again
     // and hears of it before the app asks for any window.
-    desk.remove_peer(&phone.fingerprint()).await;
-    let phone = phone.relaunched_before_a_window();
+    let fingerprint = phone.fingerprint();
+    let ended = phone.ended();
+    desk.remove_peer(&fingerprint).await;
+    let phone = ended.launched_before_a_window();
     phone
         .servers_until(|servers| servers.remotes.iter().all(|row| row.name != "desk"))
         .await;
@@ -723,8 +725,10 @@ async fn a_pairing_ended_before_any_window_is_said_by_the_window_whose_kept_land
     // The app is ended; the desk removes this phone; the core opens again
     // and hears of it before the app asks for any window.
     drop(other);
-    desk.remove_peer(&phone.fingerprint()).await;
-    let phone = phone.relaunched_before_a_window();
+    let fingerprint = phone.fingerprint();
+    let ended = phone.ended();
+    desk.remove_peer(&fingerprint).await;
+    let phone = ended.launched_before_a_window();
     phone
         .servers_until(|servers| servers.remotes.iter().all(|row| row.name != "desk"))
         .await;
