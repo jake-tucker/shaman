@@ -154,7 +154,8 @@ impl ThinClientWindow {
 #[uniffi::export]
 impl ThinClientWindow {
     /// Tells `listener` where this window's Landing stands now, and again on
-    /// every change, until the subscription is cancelled.
+    /// every change, one that reads alike included, until the subscription is
+    /// cancelled.
     pub fn watch_landing_origin(
         &self,
         listener: Arc<dyn LandingOriginListener>,

@@ -3232,6 +3232,34 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_moved_between_two_workspaces_of_one_name_is_told_of() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        hold(&core, &["desk"]);
+        let landings = &core.inner.landings;
+        let window = landings.window();
+        let work = workspace("shaman");
+        let play = landing::LandingPlace {
+            id: shaman_protocol::WorkspaceId("elsewhere".to_owned()),
+            ..work.clone()
+        };
+        assert!(landings.choose_workspace(&window, "desk-key", work));
+        let mut origin = window.origin();
+        let kept = landings.kept(&window);
+        origin.mark_unchanged();
+        landings.show();
+        assert!(!origin.has_changed().unwrap(), "it stands where it did");
+
+        assert!(landings.choose_workspace(&window, "desk-key", play));
+        assert!(
+            origin.has_changed().unwrap(),
+            "the scene keeps where it stands as it is told"
+        );
+        assert_ne!(landings.kept(&window), kept);
+    }
+
+    #[test]
     fn an_answer_asked_for_moves_nothing_once_another_is_or_the_reader_left() {
         let directory = tempfile::tempdir().unwrap();
         let hw = TestPhoneHardware::new();

@@ -247,10 +247,14 @@ pub(crate) struct WindowLanding {
     /// one was made.
     agent: watch::Sender<Option<AgentSelection>>,
     shown: watch::Sender<LandingOrigin>,
+    /// Which Remote, by its key's fingerprint, and which Workspace `shown` was
+    /// last told of, two of which may read alike.
+    told_of: Mutex<(Option<String>, Option<WorkspaceId>)>,
 }
 
 impl WindowLanding {
-    /// Where it stands, as the bottom bar says it, now and on every change.
+    /// Where it stands, as the bottom bar says it, now, on every change of
+    /// that, and as it comes to stand elsewhere, however alike the two read.
     pub fn origin(&self) -> watch::Receiver<LandingOrigin> {
         self.shown.subscribe()
     }
@@ -396,6 +400,7 @@ impl Landings {
                 place: watch::Sender::new(place),
                 agent: watch::Sender::new(remembered.agent.clone()),
                 shown: watch::Sender::new(LandingOrigin::Nowhere),
+                told_of: Mutex::default(),
             });
             let mut windows = locked(&self.windows);
             windows.retain(|window| window.strong_count() > 0);
@@ -622,8 +627,11 @@ impl Landings {
                     }
                 }
             };
+            let stands_at = (place.remote, place.workspace.map(|workspace| workspace.id));
+            let elsewhere =
+                std::mem::replace(&mut *locked(&window.told_of), stands_at.clone()) != stands_at;
             window.shown.send_if_modified(|shown| {
-                let changed = *shown != origin;
+                let changed = *shown != origin || elsewhere;
                 *shown = origin;
                 changed
             });
