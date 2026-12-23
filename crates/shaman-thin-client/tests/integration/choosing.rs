@@ -213,7 +213,7 @@ async fn the_picker_lists_every_remotes_workspaces_and_choosing_one_moves_the_la
     assert_eq!(landing.elsewhere.as_deref(), Some("Begin somewhere else"));
     // Where its Server names an Agent, the selector says it, in the Agent
     // line's place.
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert_eq!(landing.agent, None);
     let tile = &landing.models.expect("a selector").tiles[0];
     assert_eq!(
@@ -614,7 +614,7 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
     repository(&root, WORKING, "main");
     desk.set_workspace_roots(&[&root]).await;
     choose(&phone, None, WORKING).await;
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     let own = ("Scripted".to_owned(), "none · default".to_owned());
     assert_eq!(tiles(&landing), [(own.0.clone(), own.1.clone(), true)]);
     let sheet = landing.models.expect("a selector").sheet;
@@ -656,9 +656,7 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
         .window
         .watch_landing("another".to_owned(), Arc::new(Told(sender)));
     let landing = heard
-        .wait_for(|landing: &Option<Landing>| {
-            landing.as_ref().is_some_and(|landing| selects(landing))
-        })
+        .wait_for(|landing: &Option<Landing>| landing.as_ref().is_some_and(selects))
         .await
         .expect("heard")
         .clone()
@@ -671,7 +669,7 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
     drop(another);
 
     // Begun with it, the Session runs on it, in a Worktree prepared for it.
-    phone.landing_until(|landing| selects(landing)).await;
+    phone.landing_until(selects).await;
     let reading = phone.begin_in_new_worktree("Tidy the build");
     reading
         .frame_until(|frame| frame.bar.as_ref().is_some_and(|bar| bar.since.is_some()))
@@ -729,7 +727,7 @@ async fn choosing_on(desk: &ServingServer) -> (Phone, tempfile::TempDir, PathBuf
 
 /// Chooses the Model named `name` in the sheet of the Landing's selector.
 async fn choose_model(phone: &Phone, name: &str) {
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     let row = landing
         .models
         .expect("a selector")
@@ -761,7 +759,7 @@ async fn an_agent_is_kept_among_the_tiles_only_once_a_session_is_begun_with_it()
         .await;
     phone.acts_until(false).await;
     choose_model(&phone, "Scripted").await;
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert_eq!(
         tiles(&landing),
         [("Scripted".to_owned(), "none · default".to_owned(), true)],
@@ -810,15 +808,15 @@ async fn the_agent_chosen_on_one_remote_stands_on_another_and_back() {
         .await;
     assert!(tiles(&landing)[1].2, "chosen on the desk");
     // The same screen followed again keeps what it chose.
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
 
     // It is the Landing's, wherever that moves.
     choose(&phone, Some("lab"), "assistant").await;
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
     choose(&phone, Some("desk"), "shaman").await;
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert!(tiles(&landing)[1].2, "{:?}", tiles(&landing));
 
     desk.shutdown().await;
@@ -1199,7 +1197,7 @@ async fn no_selector_stands_where_no_session_may_begin_and_what_was_chosen_is_th
     );
 
     desk.hold(&PeerCapability::ALL).await;
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert!(landing.can_send);
     assert_eq!(
         tiles(&landing)[1],
@@ -1274,7 +1272,7 @@ async fn a_worktree_no_longer_allowed_for_the_agent_chosen_is_refused_in_the_wor
     // Nothing was begun with it, so it is none of those kept.
     desk.hold(&PeerCapability::ALL).await;
     choose_model(&phone, "Scripted").await;
-    let landing = phone.landing_until(|landing| selects(landing)).await;
+    let landing = phone.landing_until(selects).await;
     assert_eq!(tiles(&landing).len(), 1, "{:?}", tiles(&landing));
 
     desk.shutdown().await;
