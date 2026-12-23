@@ -410,7 +410,7 @@ pub fn visual_error_words() -> VisualErrorWords {
         unreachable: UNREACHABLE_VISUAL.to_owned(),
         forbidden: PeerCapability::SessionsRead.refusal().to_owned(),
         server_too_old: TOO_OLD_FOR_THIS.to_owned(),
-        app_too_old: Behind::App.refusal(),
+        app_too_old: Behind::App.refusal("The server"),
         too_large: shaman_client_model::visuals::VisualStillFailure::TooLarge
             .message()
             .to_owned(),
@@ -698,7 +698,7 @@ pub(crate) fn classify_error(error: anyhow::Error, access: &RemoteAccess) -> Vis
         }
         if let Some(behind) = Behind::of_code(refusal.code) {
             return VisualFetchError::Behind {
-                message: behind.refusal(),
+                message: behind.refusal(access.leading()),
             };
         }
         return match refusal.code {

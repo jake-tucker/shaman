@@ -55,16 +55,9 @@ impl Behind {
     }
 
     /// What an act refused for it says, in the banner over the screen that
-    /// asked.
-    pub fn refusal(self) -> String {
-        match self {
-            Self::App => "That server no longer works with an app as old as this one: update the \
-                          app, and the pairing works again"
-                .to_owned(),
-            Self::Server => "That server's Shaman is too old to work with this app: update Shaman \
-                             there, and the pairing works again"
-                .to_owned(),
-        }
+    /// asked, which the Remote `named` need not stand on.
+    pub fn refusal(self, named: &str) -> String {
+        format!("{}, and the pairing works again", self.apart(named))
     }
 
     /// Why the Remote `named` — its name, or "The server" where the phone
@@ -102,18 +95,10 @@ impl Behind {
         )
     }
 
-    /// Why a tree cannot be read, after "Could not load subagents: ".
-    pub fn tree_refusal(self) -> String {
-        match self {
-            Self::App => {
-                "that server no longer works with an app as old as this one; update the app"
-                    .to_owned()
-            }
-            Self::Server => {
-                "that server's Shaman is too old to work with this app; update Shaman there"
-                    .to_owned()
-            }
-        }
+    /// Why a tree headed on the Remote `named`, as it is called mid-sentence,
+    /// cannot be read.
+    pub fn tree_unread(self, named: &str) -> String {
+        format!("Could not load subagents: {}", self.apart(named))
     }
 
     /// What the confirmation screen says where pairing is refused for it.
@@ -167,12 +152,12 @@ mod tests {
             (Behind::Server, "update Shaman there"),
         ] {
             for words in [
-                behind.refusal(),
+                behind.refusal("desk"),
                 behind.pairing_refused(),
                 behind.composer_line("desk"),
                 behind.landing_line("desk"),
                 behind.unread("desk"),
-                behind.tree_refusal(),
+                behind.tree_unread("desk"),
                 behind.tag(),
             ] {
                 let lowered = words.to_lowercase();

@@ -1722,38 +1722,38 @@ impl Listings {
     /// phone and it could no longer work together across is asked something
     /// cheap besides, failing as it is refused while that still holds.
     pub async fn try_again(&self, fingerprint: &str, deadline: Duration) -> Result<(), ActError> {
-        let (origin_named, held) = {
+        let held = {
             let state = self.shared.lock();
-            let held = state
+            let origin_named = state.remotes.len() > 1;
+            state
                 .remotes
                 .iter()
                 .find(|followed| followed.answered.fingerprint == fingerprint)
                 .map(|followed| {
                     (
                         followed.answered.name.clone(),
+                        followed.answered.access(origin_named),
                         followed.transport.clone(),
                         followed.reach.clone(),
                         followed.recovery.clone(),
                         followed.answered.behind.map(|_| followed.commands.clone()),
                     )
-                });
-            (state.remotes.len() > 1, held)
+                })
         };
-        let (name, transport, reach, recovery, behind) = held.ok_or_else(|| ActError::Gone {
-            message: "This phone is no longer paired with that server".to_owned(),
-        })?;
+        let (name, access, transport, reach, recovery, behind) =
+            held.ok_or_else(|| ActError::Gone {
+                message: "This phone is no longer paired with that server".to_owned(),
+            })?;
         if let Some(commands) = behind {
             // Told to try now, its catalog is read afresh, and stands as the
             // Remote answers it; asked within the deadline any try is.
             transport.say_try_now();
             return match tokio::time::timeout(deadline, commands.health()).await {
-                Ok(answered) => answered.map(|_| ()).map_err(failed),
+                Ok(answered) => answered
+                    .map(|_| ())
+                    .map_err(|error| failed(acts::worded(error, &access, None))),
                 Err(_) => Err(ActError::Unreachable {
-                    message: if origin_named {
-                        format!("{name} did not answer in time")
-                    } else {
-                        "The server did not answer in time".to_owned()
-                    },
+                    message: format!("{} did not answer in time", access.leading()),
                 }),
             };
         }
@@ -1779,14 +1779,9 @@ impl Listings {
         if answered {
             return Ok(());
         }
-        let named = if origin_named {
-            name.as_str()
-        } else {
-            "the server"
-        };
         Err(ActError::Unreachable {
             message: if self.shared.network.has_path() {
-                format!("No way to {named} answered")
+                format!("No way to {} answered", access.named())
             } else {
                 "This phone has no network connection".to_owned()
             },
@@ -1959,9 +1954,15 @@ impl Listings {
                 .remotes
                 .iter()
                 .find(|followed| followed.answered.fingerprint == fingerprint)
-                .map(|followed| (followed.machine(), followed.transport.clone()))
+                .map(|followed| {
+                    (
+                        followed.machine(),
+                        followed.transport.clone(),
+                        followed.answered.access(state.remotes.len() > 1),
+                    )
+                })
         };
-        let (machine, transport) = asked.ok_or_else(crate::remotes::gone)?;
+        let (machine, transport, access) = asked.ok_or_else(crate::remotes::gone)?;
         // Its catalog is read afresh too, and stands as the Remote answers it.
         transport.say_try_now();
         let refused = match tokio::time::timeout(deadline, machine.commands.health()).await {
@@ -1977,11 +1978,11 @@ impl Listings {
             .or(machine.answered.behind);
         Err(match (behind, refused) {
             (Some(behind), _) => ActError::Refused {
-                message: behind.refusal(),
+                message: behind.refusal(access.leading()),
             },
-            (None, Some(error)) => failed(error),
+            (None, Some(error)) => failed(acts::worded(error, &access, None)),
             (None, None) => ActError::Unreachable {
-                message: format!("{} did not answer in time", machine.answered.name),
+                message: format!("{} did not answer in time", access.leading()),
             },
         })
     }
@@ -3361,7 +3362,8 @@ async fn ask_for_listings(
     }
 }
 
-/// An act's `error`, as the banner over the screen that asked says it.
+/// An act's `error`, as the banner over the screen that asked says it, in the
+/// words [`acts::worded`] had it say, where it had.
 pub(crate) fn failed(error: anyhow::Error) -> ActError {
     if let Some(unreached) = error.downcast_ref::<NotReached>() {
         return ActError::Unreachable {
@@ -3379,7 +3381,10 @@ pub(crate) fn failed(error: anyhow::Error) -> ActError {
     }
     if let Some(behind) = Behind::of_code(refusal.code) {
         return ActError::Refused {
-            message: behind.refusal(),
+            message: match error.downcast_ref::<acts::Apart>() {
+                Some(apart) => apart.to_string(),
+                None => behind.refusal("The server"),
+            },
         };
     }
     match refusal.code {

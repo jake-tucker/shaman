@@ -299,7 +299,12 @@ async fn a_remote_too_old_is_asked_again_as_it_is_chosen_and_moved_to_only_where
     let Err(ActError::Refused { message }) = refused else {
         panic!("refused as too old: {refused:?}");
     };
-    assert!(message.contains("update Shaman there"), "{message}");
+    assert_eq!(
+        message,
+        "lab runs a Shaman too old to work with this app: update Shaman there, and the pairing \
+         works again",
+        "named, the list it was chosen from having closed"
+    );
     assert_eq!(phone.landing_origin().await, stands("desk", Some("shaman")));
 
     // Updated since the phone last heard of it, it is moved to there and then.
@@ -463,6 +468,151 @@ async fn after_a_cold_start_a_remote_out_of_reach_is_left_for_the_clone_of_its_r
             .await;
         window.choose_remote("desk").await.expect("chosen");
     }
+
+    phone.shutdown();
+    desk.shutdown().await;
+    lab.shutdown().await;
+}
+
+/// What a window says as its Landing leaves the lab, too old to work with,
+/// for the desk.
+const LEFT_FOR_THE_DESK: &str = "lab runs a Shaman too old to work with this app: update Shaman \
+                                 there. New sessions begin in desk";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_leaves_a_remote_too_old_for_the_one_chosen_before_and_the_next_returns_once_updated()
+ {
+    let attic = ServingServer::start("thin-landing-leaves-attic").await;
+    let desk = ServingServer::start("thin-landing-leaves-desk").await;
+    let lab = ServingServer::start("thin-landing-leaves-lab").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let mapped = desk
+        .begin(&workspace(&holder, "shaman"), "Map the workspace")
+        .await;
+    lab.begin(&workspace(&holder, "notes"), "Sort the notes")
+        .await;
+    let phone = Phone::new();
+    pair(&phone, &attic, "attic").await;
+    pair(&phone, &desk, "desk").await;
+    pair(&phone, &lab, "lab").await;
+    phone.choose_workspace("desk", "shaman").await;
+    phone.choose_workspace("lab", "notes").await;
+    let draft = phone.landing_until(|_| true).await.draft;
+    phone
+        .window
+        .set_draft(draft.clone(), "Tidy the build".to_owned(), 0);
+    // Another window stands at the attic, a Session of the desk open in it.
+    let other = phone.another_window();
+    other.choose_remote("attic").await.expect("chosen");
+    let desk_key = reference(&phone, "desk").await;
+    let reading = other.open(&format!("{desk_key}/{mapped}"));
+    let frame = reading.frame_until(|frame| frame.composer.is_some()).await;
+    // The lab is the one last chosen again, by the window standing there.
+    phone.choose_workspace("lab", "notes").await;
+
+    let lab = lab.restarted_speaking(OLDER).await;
+    phone
+        .landing_origin_until(|shown| *shown == stands("desk", Some("shaman")))
+        .await;
+    let said = phone.notice_until(Option::is_some).await.expect("said");
+    assert_eq!(said.words, LEFT_FOR_THE_DESK);
+    phone.window.notice_seen(said.id);
+    assert_eq!(phone.notice_until(|_| true).await, None, "said once");
+    assert_eq!(
+        phone.window.draft(draft).text,
+        "Tidy the build",
+        "what is written goes with it"
+    );
+    assert_eq!(other.landing_origin().await, stands("attic", None));
+    assert_eq!(other.notice_until(|_| true).await, None, "no move of its own");
+    assert_eq!(
+        reading.frame_until(|_| true).await.place,
+        frame.place,
+        "an open session is undisturbed"
+    );
+    drop((reading, other));
+
+    // It is no choice: a window made now, and one after a cold start, begins
+    // at the lab, and leaves it as this one did.
+    let next = phone.another_window();
+    next.landing_origin_until(|shown| *shown == stands("desk", Some("shaman")))
+        .await;
+    let said = next.notice_until(Option::is_some).await.expect("said");
+    assert_eq!(said.words, LEFT_FOR_THE_DESK);
+    drop(next);
+    let phone = phone.relaunched();
+    phone
+        .landing_origin_until(|shown| *shown == stands("desk", Some("shaman")))
+        .await;
+    let said = phone.notice_until(Option::is_some).await.expect("said");
+    assert_eq!(said.words, LEFT_FOR_THE_DESK);
+
+    // Updated, it moves no Landing back, and the next window stands there.
+    let lab = lab.restarted_speaking(PairingProtocol::CURRENT).await;
+    phone.core.came_to_front();
+    phone
+        .landing_until(|landing| {
+            offered(landing)
+                .iter()
+                .any(|remote| remote.name == "lab" && remote.tag.is_none())
+        })
+        .await;
+    assert_eq!(phone.landing_origin().await, stands("desk", Some("shaman")));
+    phone
+        .another_window()
+        .landing_origin_until(|shown| *shown == stands("lab", Some("notes")))
+        .await;
+
+    phone.shutdown();
+    attic.shutdown().await;
+    desk.shutdown().await;
+    lab.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_leaves_a_remote_too_old_for_any_other_that_can_be_spoken_with_and_stays_where_none_can()
+ {
+    let desk = ServingServer::start("thin-landing-stays-desk").await;
+    let lab = ServingServer::start("thin-landing-stays-lab").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    lab.begin(&workspace(&holder, "notes"), "Sort the notes")
+        .await;
+    let phone = Phone::new();
+    pair(&phone, &lab, "lab").await;
+    pair(&phone, &desk, "desk").await;
+    phone.choose_workspace("lab", "notes").await;
+
+    let desk = desk.restarted_speaking(OLDER).await;
+    let too_old = |name: &'static str| {
+        move |landing: &Landing| {
+            offered(landing).iter().any(|remote| {
+                remote.name == name && remote.tag.as_deref() == Some("Update Shaman there")
+            })
+        }
+    };
+    phone.listing_until(|listing| listing.unreachable.len() == 1).await;
+    let lab = lab.restarted_speaking(OLDER).await;
+    let landing = phone
+        .landing_until(|landing| too_old("lab")(landing) && too_old("desk")(landing))
+        .await;
+    assert_eq!(
+        landing.unreachable.as_deref(),
+        Some(
+            "lab runs a Shaman too old to work with this app: update Shaman there. Nothing \
+             begins there until then."
+        )
+    );
+    assert_eq!(phone.landing_origin().await, stands("lab", Some("notes")));
+    assert_eq!(phone.notice_until(|_| true).await, None);
+
+    // The desk was never chosen, and can be spoken with again.
+    let desk = desk.restarted_speaking(PairingProtocol::CURRENT).await;
+    phone.core.came_to_front();
+    phone
+        .landing_origin_until(|shown| *shown == stands("desk", None))
+        .await;
+    let said = phone.notice_until(Option::is_some).await.expect("said");
+    assert_eq!(said.words, LEFT_FOR_THE_DESK);
 
     phone.shutdown();
     desk.shutdown().await;

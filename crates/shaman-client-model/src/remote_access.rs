@@ -6,7 +6,8 @@
 //!
 //! The words are kept here once, so the TUI, the desktop app and the phone say
 //! the same things. A [`RemoteAccess`] holds what the Client calls the Remote
-//! mid-sentence, and none of its sentences leads with that. Every method that
+//! mid-sentence, and none of its sentences leads with that; one of the
+//! Client's own that does has [`RemoteAccess::leading`]. Every method that
 //! answers a sentence for something not allowed is named `why_…`, and answers
 //! none where it is allowed; the rest answer what is so.
 //!
@@ -260,6 +261,20 @@ impl RemoteAccess {
     /// What `remote` lets this side do there, called by its name.
     pub fn of(remote: &Remote) -> Self {
         Self::new(remote.name.clone(), remote.grant())
+    }
+
+    /// What the Client calls the Remote mid-sentence.
+    pub fn named(&self) -> &str {
+        &self.named
+    }
+
+    /// What the Client calls the Remote where a sentence leads with it.
+    pub fn leading(&self) -> &str {
+        if self.named == THE_SERVER {
+            "The server"
+        } else {
+            &self.named
+        }
     }
 
     /// The same, but that its Sessions may not be read.

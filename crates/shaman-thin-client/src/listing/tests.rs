@@ -1969,6 +1969,47 @@ fn an_act_a_server_too_old_answers_with_a_bare_not_found_is_refused_as_it_being_
     );
 }
 
+/// The banner stands over whichever screen asked, so what it says names the Server, where the phone
+/// holds more than one.
+#[test]
+fn an_act_refused_for_one_side_too_old_for_the_other_names_the_server() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let behind = || {
+        let body = serde_json::to_vec(&SessionError::new(
+            SessionErrorCode::PairingServerBehind,
+            "update Shaman here".to_owned(),
+        ))
+        .unwrap();
+        let mut refused = http::Response::new(shaman_client::full_body(body));
+        *refused.status_mut() = http::StatusCode::UPGRADE_REQUIRED;
+        refused.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        Arc::new(shaman_client::testing::ScriptedTransport::new(vec![Ok(
+            refused,
+        )]))
+    };
+    for (others, named) in [(vec![], "The server"), (vec!["lab"], "desk")] {
+        let (listings, _directory) = listings(&runtime);
+        let desk = remote("desk", vec![session("Mine", "shaman", 1, NOW.0)]);
+        let reference = reference(&desk.fingerprint, desk.sessions.as_ref().unwrap()[0].id());
+        listings.hold_over(desk, behind());
+        for other in others {
+            listings.hold_over(remote(other, Vec::new()), behind());
+        }
+        assert_eq!(
+            runtime.block_on(listings.settle(&reference, true)),
+            Err(ActError::Refused {
+                message: format!(
+                    "{named} runs a Shaman too old to work with this app: update Shaman there, \
+                     and the pairing works again"
+                )
+            })
+        );
+    }
+}
+
 /// A command the Server refuses as sent by an app too old to have meant it is refused alone, in
 /// the Server's own words, which name the side to update: it is no refusal of the pairing.
 #[test]

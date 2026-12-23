@@ -199,6 +199,9 @@ pub(crate) enum Reading {
     Read(Box<SubagentTreeSnapshot>),
     /// It cannot be read, as its Server or Remote says.
     Failed(String),
+    /// Its Remote and the phone cannot work together until the side named is
+    /// updated.
+    Apart(Behind),
     /// Its top-level Session was deleted, and every Session in it.
     Gone,
 }
@@ -824,7 +827,7 @@ impl Trees {
         let Some(tree) = held.trees.get_mut(&tree_id) else {
             return false;
         };
-        tree.reading = Reading::Failed(behind.tree_refusal());
+        tree.reading = Reading::Apart(behind);
         tree.tell();
         true
     }
@@ -867,7 +870,9 @@ fn absorb_failed(held: &mut Held, into: u64) {
         .trees
         .iter()
         .filter(|(id, other)| {
-            **id != into && other.remote == remote && matches!(other.reading, Reading::Failed(_))
+            **id != into
+                && other.remote == remote
+                && matches!(other.reading, Reading::Failed(_) | Reading::Apart(_))
         })
         .map(|(id, _)| *id)
         .collect::<Vec<_>>();
@@ -1359,6 +1364,12 @@ pub(crate) fn sheet(
         Reading::Loading => return empty(Some("Loading"), None),
         Reading::Failed(why) => {
             return empty(None, Some(format!("Could not load subagents: {why}")));
+        }
+        Reading::Apart(behind) => {
+            let named = pairings
+                .by_key(heading)
+                .map_or("the server", |paired| paired.access.named());
+            return empty(None, Some(behind.tree_unread(named)));
         }
         Reading::Gone => return empty(None, None),
         Reading::Read(tree) => tree,

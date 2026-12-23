@@ -20,7 +20,7 @@ use shaman_client_model::remote_access::RemoteAccess;
 use shaman_protocol::{ApprovalPosture, SessionError, SessionErrorCode};
 use tokio::sync::watch;
 
-use crate::ActError;
+use crate::{ActError, behind::Behind};
 
 /// How many acts are under way, and whether any is, which Swift is told.
 #[derive(Clone)]
@@ -161,10 +161,22 @@ pub(crate) fn forbidden(error: &anyhow::Error) -> bool {
         .is_some_and(|refusal| refusal.peer_refusal().is_some())
 }
 
+/// What a refusal says for one side being too old for the other, naming the
+/// Server it is of, said ahead of the Server's own words.
+#[derive(Clone, Debug)]
+pub(crate) struct Apart(pub String);
+
+impl std::fmt::Display for Apart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 /// `error` in the words the phone says it in: a Server's refusal for what
-/// this phone may not do there as `access` says it, `held` being the Approval
-/// Posture last read of the Session whose work was asked for, where any was;
-/// and anything else as it came.
+/// this phone may not do there, or for one side being too old for the other,
+/// as `access` names the Server, `held` being the Approval Posture last read
+/// of the Session whose work was asked for, where any was; and anything else
+/// as it came.
 pub(crate) fn worded(
     error: anyhow::Error,
     access: &RemoteAccess,
@@ -177,7 +189,14 @@ pub(crate) fn worded(
                 ..error
             }
             .into(),
-            None => error.into(),
+            None => {
+                let apart = Behind::of_code(error.code)
+                    .map(|behind| Apart(behind.refusal(access.leading())));
+                match apart {
+                    Some(apart) => anyhow::Error::from(error).context(apart),
+                    None => error.into(),
+                }
+            }
         },
         Err(error) => error,
     }

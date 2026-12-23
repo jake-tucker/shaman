@@ -462,8 +462,8 @@ async fn sessions_and_their_trees_across_the_gap_say_which_side_to_update_and_he
     assert_eq!(
         failed.failed.as_deref(),
         Some(
-            "Could not load subagents: that server no longer works with an app as old as this \
-             one; update the app"
+            "Could not load subagents: the server no longer works with an app as old as this \
+             one: update the app"
         )
     );
 
