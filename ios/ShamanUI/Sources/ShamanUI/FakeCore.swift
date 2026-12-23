@@ -87,6 +87,13 @@
       /// The `several` phone whose home lab alone is too old for the app, so the Landing offers it beside the other two
       /// and asks it again as it is chosen, which is refused.
       case oneTooOld
+      /// The `oneTooOld` phone whose home lab was updated since it last answered, so it answers as it is chosen on the
+      /// Landing, which moves there.
+      case updatedSince
+      /// The `several` phone whose workstation, where the Landing stands, is found too old for the app as `tooOld` is
+      /// posted, so the Landing goes to the laptop, chosen before it, saying why; and whose laptop is once that is
+      /// posted again, and its home lab once more, when the Landing has nowhere better and stays.
+      case turnsTooOld
       /// The `several` phone whose workstation, where the Landing stands, removes this phone a moment after the app
       /// opens, so the Landing goes to the laptop, chosen before it, saying why.
       case removedThere
@@ -141,6 +148,8 @@
     static let resume = "com.jaketucker.shaman.fake.resume"
     /// What has the workstation of `modelsLoading` list its Models, posted likewise.
     static let modelsRead = "com.jaketucker.shaman.fake.modelsRead"
+    /// What has the next server of `turnsTooOld`, in the order they are held, found too old for the app as it is posted.
+    static let tooOld = "com.jaketucker.shaman.fake.tooOld"
     /// Darwin notifications driving live network map transitions in the `networkMap` scenario.
     public static let mapHandoff = "com.jaketucker.shaman.fake.mapHandoff"
     public static let mapReplace = "com.jaketucker.shaman.fake.mapReplace"
@@ -234,13 +243,16 @@
     private let unreachable: Mutex<[String: UnreachableHint]>
     /// The Remotes held that answer but that the phone and they no longer work together across, and which side is to
     /// be updated: `.updateApp` or `.updateServer`.
-    private let behind: [String: UnreachableHint]
+    private let behind: Mutex<[String: UnreachableHint]>
+    /// Those of them updated since they last answered, which work with the phone again once asked.
+    private let updated: Set<String>
     /// That a Remote is newer than the app, which every window says, a window made later included.
     let newer: Notice?
     /// How far the workstation's Models have been read.
     private let modelsStand: Mutex<FakeModels.Standing>
-    /// How long trying a Remote again takes to answer.
-    private let tryingTakes = Duration.milliseconds(400)
+    /// How long trying a Remote again takes to answer: a moment, or as long as a UI test needs, as
+    /// `--trying-takes <seconds>` makes it.
+    private let tryingTakes: Duration
 
     /// Each composer's draft, and whether an act is under way.
     let acts: FakeActs
@@ -331,7 +343,8 @@
           .relayTurnedOn,
           .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere, .mermaid, .visuals:
           [Self.workstation(named: "workstation")]
-        case .several, .reaching, .unreachable, .sidekick, .releases, .oneTooOld, .removedThere, .remoteSubagents,
+        case .several, .reaching, .unreachable, .sidekick, .releases, .oneTooOld, .updatedSince, .turnsTooOld,
+          .removedThere, .remoteSubagents,
           .cappedSubagent,
           .limited:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
@@ -381,24 +394,40 @@
         default: [:]
         }
       self.unreachable = Mutex(unreachable)
-      behind =
+      if let flag = arguments.firstIndex(of: "--trying-takes"), arguments.indices.contains(flag + 1),
+        let seconds = Double(arguments[flag + 1])
+      {
+        tryingTakes = .seconds(seconds)
+      } else {
+        tryingTakes = .milliseconds(400)
+      }
+      let behind: [String: UnreachableHint] =
         switch scenario {
         case .releases: ["laptop": .updateApp, "homelab": .updateServer]
-        case .oneTooOld: ["homelab": .updateServer]
+        case .oneTooOld, .updatedSince: ["homelab": .updateServer]
         default: [:]
         }
+      self.behind = Mutex(behind)
+      updated = scenario == .updatedSince ? ["homelab"] : []
       newer =
         scenario == .releases
         ? Notice(id: 1, words: "workstation runs a newer Shaman; some things may not show") : nil
       if scenario == .several || scenario == .reaching || scenario == .unreachable || scenario == .sidekick
-        || scenario == .releases || scenario == .oneTooOld || scenario == .remoteSubagents
+        || scenario == .releases || scenario == .oneTooOld || scenario == .updatedSince || scenario == .remoteSubagents
         || scenario == .cappedSubagent || scenario == .limited
       {
         choose("workstation", workspace: nil)
       }
-      if scenario == .removedThere {
+      if scenario == .removedThere || scenario == .turnsTooOld {
         choose("laptop", workspace: nil)
         choose("workstation", workspace: nil)
+      }
+      if scenario == .turnsTooOld {
+        var token: Int32 = 0
+        notify_register_dispatch(Self.tooOld, &token, .main) { [weak self] _ in
+          guard let self, let next = self.heldNames().first(where: { !self.isBehind($0) }) else { return }
+          self.turnsTooOld(next)
+        }
       }
       if scenario == .removedThere || scenario == .lastRemovedThere {
         // `--removed-after <seconds>` makes the moment as long as a UI test needs.
@@ -484,6 +513,18 @@
     func readModels() {
       modelsStand.withLock { $0 = .read }
       tellWindows { $0.tellLanding() }
+    }
+
+    /// The Remote `name` is found too old for the app, as the core hears it refused: each window's Landing that stands
+    /// there leaves it.
+    func turnsTooOld(_ name: String) {
+      behind.withLock { $0[name] = .updateServer }
+      tellServers()
+      tellWindows { window in
+        window.leaveOneTooOld()
+        window.moved()
+        window.tellListing()
+      }
     }
 
     /// What the Remote `name` lets the phone do now.
@@ -654,11 +695,12 @@
       let access = access(of: remote)
       let withheld = access.withheld(named ? remote : "the server")
       let workingCopy = workspace != nil && listed.map({ if case .bare = $0.source { true } else { false } }) == true
-      let beginsThere = workspace != nil && !cut && !workingCopy && behind[remote] == nil && withheld == nil
+      let apart = self.apart(remote)
+      let beginsThere = workspace != nil && !cut && !workingCopy && apart == nil && withheld == nil
       let waits =
         beginsThere && chosen != nil && remote == "workstation" ? modelsStand.withLock { $0.waits } : nil
       // The selector says the Agent where it stands, and what a Server would give isn't known while it is apart.
-      let agent = models == nil && waits == nil && !cut && behind[remote] == nil ? self.agent(on: remote) : nil
+      let agent = models == nil && waits == nil && !cut && apart == nil ? self.agent(on: remote) : nil
       return Landing(
         title: "New session",
         place: ((named && remotes == nil ? [remote] : []) + [workspace].compactMap { $0 }).joined(separator: " · "),
@@ -668,7 +710,7 @@
             id: FakeWorkspace.reference(remote, $0), glyph: listed?.glyph, name: $0,
             description: listed?.description)
         },
-        finding: finding && !cut && behind[remote] == nil && withheld == nil ? "Finding a workspace…" : nil,
+        finding: finding && !cut && apart == nil && withheld == nil ? "Finding a workspace…" : nil,
         asks: workspace == nil && !finding
           ? "Choose a workspace\(named && remotes == nil ? " on \(remote)" : "") to begin in." : nil,
         elsewhere: "Begin somewhere else",
@@ -680,14 +722,7 @@
         providerGlyph: agent?.glyph,
         unreachable: cut
           ? "\(named ? remote : "The server") is unreachable. Nothing begins there until it answers."
-          : behind[remote].map { apart in
-            let named = named ? remote : "The server"
-            return apart == .updateApp
-              ? "\(named) no longer works with an app as old as this one: update the app. Nothing begins there until "
-                + "then."
-              : "\(named) runs a Shaman too old to work with this app: update Shaman there. Nothing begins there "
-                + "until then."
-          },
+          : apart.map { "\($0). Nothing begins there until then." },
         note: note, tag: access.tag, withheld: withheld, placeholder: "Message",
         canSend: beginsThere && waits == nil,
         draft: FakeOpenedSession.landingDraft)
@@ -752,12 +787,7 @@
       }
       // A Session on a Remote across the gap is never read: why stands where its conversation would, and its
       // composer takes nothing.
-      if let found, let apart = behind[found.remote] {
-        let named = remotes.count > 1 ? found.remote : "The server"
-        let why =
-          apart == .updateApp
-          ? "\(named) no longer works with an app as old as this one: update the app"
-          : "\(named) runs a Shaman too old to work with this app: update Shaman there"
+      if let found, let why = self.apart(found.remote) {
         var cut = frame
         cut.composer?.unreachable = "\(why). Nothing sent goes anywhere until then."
         cut.composer?.canSend = false
@@ -816,27 +846,45 @@
 
     /// Refuses the Remote `name` where it and the phone no longer work together, naming the side to update.
     private func refuseBehind(_ name: String) throws(ActError) {
-      switch behind[name] {
-      case .updateApp:
-        throw .Refused(
-          message: "That server no longer works with an app as old as this one: update the app, and the pairing works "
-            + "again")
-      case .updateServer:
-        throw .Refused(
-          message: "That server's Shaman is too old to work with this app: update Shaman there, and the pairing works "
-            + "again")
-      default: break
+      if let why = apart(name) {
+        throw .Refused(message: "\(why), and the pairing works again")
       }
     }
 
     /// Whether the Remote `name` and the phone no longer work together.
     func isBehind(_ name: String) -> Bool {
-      behind[name] != nil
+      behind.withLock { $0[name] != nil }
     }
 
-    /// Asks the Remote `name`, across releases from the phone, again, which refuses it after a moment as it did.
+    /// Why the Remote `name` and the phone no longer work together, naming the side to update, where they don't.
+    func apart(_ name: String) -> String? {
+      let named = heldNames().count > 1 ? shown(name) : "The server"
+      return switch behind.withLock({ $0[name] }) {
+      case nil: nil
+      case .updateApp: "\(named) no longer works with an app as old as this one: update the app"
+      default: "\(named) runs a Shaman too old to work with this app: update Shaman there"
+      }
+    }
+
+    /// Where a Landing goes from the Remote `name`, too old to work with: the one chosen before it that the phone can
+    /// speak with, else another held that it can.
+    func next(after name: String) -> String? {
+      let held = heldNames()
+      let chosen = remembered.withLock { $0.remotes.filter(held.contains) }
+      return (chosen + held).first { $0 != name && !isBehind($0) }
+    }
+
+    /// Asks the Remote `name`, across releases from the phone, again, which refuses it after a moment as it did, but
+    /// where it was updated since, when it works with the phone again wherever it is shown.
     func askAgain(_ name: String) async throws(ActError) {
       try? await Task.sleep(for: tryingTakes)
+      if updated.contains(name), behind.withLock({ $0.removeValue(forKey: name) }) != nil {
+        tellServers()
+        tellWindows { window in
+          window.moved()
+          window.tellListing()
+        }
+      }
       try refuseBehind(name)
     }
 
@@ -1138,7 +1186,7 @@
       let remotes = held.withLock { $0.map(\.name) }
       var listing = FakeSession.listing(
         of: sessions.withLock { $0 }, on: remotes, unanswered: unanswered,
-        unreachable: unreachable.withLock { $0 }.merging(behind) { held, _ in held }, shelf: shelf,
+        unreachable: unreachable.withLock { $0 }.merging(behind.withLock { $0 }) { held, _ in held }, shelf: shelf,
         scope: scope, query: query, access: limits.withLock { $0 }, now: Date())
       // A Remote renamed is named so where a row names its Origin.
       for (was, now) in renamed.withLock({ $0 }) {
@@ -1398,7 +1446,7 @@
         let isUnreachable = unreachableMap[row.name] != nil
         let isPaused = row.access?.lowercased().contains("paused") == true
         let needsUpdateNote: String? =
-          switch behind[row.name] {
+          switch behind.withLock({ $0[row.name] }) {
           case .updateApp: "Update this app"
           case .updateServer: "Update Shaman on \(row.name)"
           default: nil
@@ -1606,7 +1654,7 @@
               members: ethernetMembers))
         }
       } else {
-        for row in rows where unreachableMap[row.name] == nil && behind[row.name] == nil && row.name != "scratch" {
+        for row in rows where unreachableMap[row.name] == nil && !isBehind(row.name) && row.name != "scratch" {
           connections.append(
             NetworkMapConnectionObservation(
               connectionId: "conn-\(row.name)",
@@ -2410,7 +2458,7 @@
     }
 
     /// Remembers that `model` was chosen on a window's Landing.
-    func choose(_ model: FakeModels.Combination?) {
+    func choose(_ model: FakeModels.Combination) {
       remembered.withLock { $0.model = model }
     }
 
@@ -2434,9 +2482,6 @@
 
     /// Where a Landing that comes to the Remote `remote` by nobody's choice stands there.
     func home(at remote: String) -> FakePlace {
-      if let workspace = remembered.withLock({ $0.workspaces[remote] }) {
-        return FakePlace(remote: remote, workspace: workspace)
-      }
       let finding = FakeFinding()
       return switch find(on: remote, finding) {
       case .notYet: FakePlace(remote: remote, finding: finding)
@@ -2446,7 +2491,7 @@
 
     /// The Workspace a Landing that came to the Remote `remote` as `finding` says stands in, once that answers.
     func find(on remote: String, _ finding: FakeFinding) -> FakeFound {
-      guard !unanswered.contains(remote), behind[remote] == nil, unreachable.withLock({ $0[remote] == nil }) else {
+      guard !unanswered.contains(remote), !isBehind(remote), unreachable.withLock({ $0[remote] == nil }) else {
         return .notYet
       }
       return .found(
@@ -2463,7 +2508,7 @@
     /// core offers them: where the phone can speak with more than one, or the Landing stands at none it can.
     func remotesOffered(standing: String?, asking: String?) -> LandingRemotes? {
       let rows = held.withLock { $0 }
-      let speaking = rows.filter { behind[$0.name] == nil }
+      let speaking = rows.filter { !isBehind($0.name) }
       guard rows.count > 1, speaking.count > 1 || !speaking.contains(where: { $0.name == standing }) else { return nil }
       let named = standing.map(shown)
       return LandingRemotes(
@@ -2474,7 +2519,7 @@
             if unreachable.withLock({ $0[row.name] != nil }) {
               "Unreachable"
             } else {
-              switch behind[row.name] {
+              switch behind.withLock({ $0[row.name] }) {
               case .updateApp: "Update the app"
               case .updateServer: "Update Shaman there"
               default: access(of: row.name).tag

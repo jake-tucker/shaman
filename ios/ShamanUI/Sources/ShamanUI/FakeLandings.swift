@@ -7,6 +7,8 @@
     var workspace: String?
     /// How it finds a Workspace on its Remote, while it has yet to.
     var finding: FakeFinding?
+    /// The Workspace it left for a Remote where none was found, whose Repository it still leaves as it is moved on.
+    var left: FakeWorkspace?
     /// The Remote being asked again whether it works with the phone.
     var asking: String?
   }
@@ -29,7 +31,7 @@
     var remotes: [String] = []
     /// The Workspace last chosen on each.
     var workspaces: [String: String] = [:]
-    /// The Agent last chosen, none standing for the Server's own.
+    /// The Agent last chosen, the Server's own by its name; none where none has been.
     var model: FakeModels.Combination?
 
     mutating func choose(_ remote: String, workspace: String?) {
@@ -56,11 +58,16 @@
     /// the one last `chosen` there, or the one its Sessions, `sessions`, worked in last.
     func workspace(on remote: String, chosen: String?, sessions: [FakeSession]) -> String? {
       let listed = FakeWorkspace.canned.filter { $0.remote == remote && $0.unavailable == nil }
-      if let left = leaving?.repository, let same = listed.first(where: { $0.repository == left }) {
-        return same.name
+      // One whose Server can't read it is passed over, as is one that's gone.
+      let chosen = listed.first { $0.name == chosen }
+      if let left = leaving?.repository {
+        let clones = listed.filter { $0.repository == left }
+        if let same = clones.first(where: { $0.name == chosen?.name }) ?? clones.first {
+          return same.name
+        }
       }
       if let chosen {
-        return chosen
+        return chosen.name
       }
       return sessions.filter { session in
         session.remote == remote && listed.contains { $0.name == session.workspace }

@@ -63,6 +63,7 @@
       chosenModel = Mutex(fake.chosenModel())
       notice = Mutex(fake.newer)
       fake.hold(self)
+      leaveOneTooOld()
     }
 
     // MARK: Where the Landing stands
@@ -110,6 +111,7 @@
         else { return false }
         place.workspace = workspace
         place.finding = nil
+        place.left = workspace == nil ? finding.leaving : nil
         return true
       }
       if found {
@@ -158,6 +160,25 @@
         guard place.remote == name else { return false }
         place = home
         return true
+      }
+    }
+
+    /// Moves this window's Landing off a Remote that one side is too old to work with, to the one chosen before it that
+    /// the phone can speak with, else another that it can, saying why in this window; it stays where there is none.
+    /// It is no choice, so a window made after an update stands there again.
+    func leaveOneTooOld() {
+      guard let remote = currentRemote(), let why = fake.apart(remote), let next = fake.next(after: remote) else {
+        return
+      }
+      let home = fake.home(at: next)
+      place.withLock { place in
+        let asking = place.asking
+        place = home
+        place.asking = asking
+      }
+      moved()
+      if case .remote(_, let beginsIn) = currentLandingOrigin() {
+        say("\(why). \(beginsIn.said)")
       }
     }
 
@@ -227,6 +248,7 @@
         place.withLock { $0 = fake.home(at: remote) }
         moved()
       }
+      leaveOneTooOld()
     }
 
     /// Tells this window's listing's listeners what it shows now.
@@ -263,7 +285,7 @@
 
     /// Holds what `choose` makes of what this window chooses among as what is chosen, here and in the windows made
     /// after, and tells the Landing.
-    private func choose(_ choose: (FakeModels.Choosing) throws(ActError) -> FakeModels.Combination?) throws(ActError) {
+    private func choose(_ choose: (FakeModels.Choosing) throws(ActError) -> FakeModels.Combination) throws(ActError) {
       guard let models = currentModels() else {
         throw .Gone(message: "No model can be chosen here now")
       }
@@ -406,7 +428,7 @@
     }
 
     /// Moves this window's Landing to the Remote `remote` names, as the core does: one across releases is asked again
-    /// first, and refused, as it never answers; at the rest a Workspace is found after a moment, once it answers.
+    /// first, and refused unless it has been updated since; a Workspace is found there after a moment, once it answers.
     public func chooseRemote(_ remote: String) async throws(ActError) {
       guard let remote = fake.name(of: remote) else {
         throw .Gone(message: "This phone is no longer paired with that server")
@@ -415,7 +437,10 @@
       fake.choose(remote, workspace: nil)
       let place = place.withLock { $0 }
       guard place.remote != remote else { return }
-      let leaving = place.remote.flatMap { left in place.workspace.flatMap { FakeWorkspace.find(left, $0) } }
+      // Where it has yet to stand, or found nowhere to, it still leaves where it stood before that.
+      let leaving =
+        place.finding?.leaving ?? place.left
+        ?? place.remote.flatMap { left in place.workspace.flatMap { FakeWorkspace.find(left, $0) } }
       stand(at: remote, finding: FakeFinding(leaving: leaving))
       Task { [weak self] in
         try? await Task.sleep(for: .milliseconds(300))
@@ -424,7 +449,7 @@
     }
 
     /// Asks the Remote `remote` again where it and the phone no longer work together, the Landing saying so meanwhile,
-    /// and refuses it as it is refused there.
+    /// and refuses it where it is refused there still.
     private func mayBegin(on remote: String) async throws(ActError) {
       guard fake.isBehind(remote) else { return }
       place.withLock { $0.asking = remote }

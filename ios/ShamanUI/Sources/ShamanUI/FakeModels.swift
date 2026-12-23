@@ -259,33 +259,28 @@
             options: options))
       }
 
-      /// What choosing the tile `id` chooses: none for the Server's own.
-      func tile(_ id: String) throws(ActError) -> Combination? {
+      /// What choosing the tile `id` chooses. The Server's own is held by its name as any other is, since another
+      /// Server's may be another.
+      func tile(_ id: String) throws(ActError) -> Combination {
         guard let chosen = combinations.first(where: { $0.id == id }) else {
           throw .Gone(message: "That is no longer offered")
         }
-        return choice(chosen)
-      }
-
-      /// What choosing `combination` holds as chosen, by whichever way it was chosen: none where it is the Server's
-      /// own, which a Session that names no Agent gets.
-      private func choice(_ combination: Combination) -> Combination? {
-        combination == own ? nil : combination
+        return chosen
       }
 
       /// What choosing the Model `id` chooses: it with each option at its own value, or what is chosen, where it is
-      /// that Model already; none where that is the Server's own.
-      func model(_ id: String) throws(ActError) -> Combination? {
+      /// that Model already.
+      func model(_ id: String) throws(ActError) -> Combination {
         guard let (_, model) = find(id) else { throw .Gone(message: "That is no longer offered") }
         if model.unavailable {
           throw .Invalid(message: "Unavailable")
         }
-        return choice(standing.model == id ? standing : allowed(model.own))
+        return standing.model == id ? standing : allowed(model.own)
       }
 
-      /// What is chosen with its Model's option `option` set to `value`; none where that is the Server's own. Refused,
-      /// saying why, where the Server does not let the phone set it.
-      func setting(_ option: String, to value: String) throws(ActError) -> Combination? {
+      /// What is chosen with its Model's option `option` set to `value`. Refused, saying why, where the Server does not
+      /// let the phone set it.
+      func setting(_ option: String, to value: String) throws(ActError) -> Combination {
         var standing = standing
         guard let offered = find(standing.model)?.1.options.first(where: { $0.id == option }) else {
           throw .Gone(message: "That is no longer offered")
@@ -299,7 +294,7 @@
         default: throw .Gone(message: "That is no longer offered")
         }
         standing.values[option] = value
-        return choice(standing)
+        return standing
       }
     }
   }

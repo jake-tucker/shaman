@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// Which Remote a new Session begins on, over the fake: the new-session screen says it where there is another to begin
 /// on, a menu there moves it to another and finds a Workspace on it, and nothing else done in the app moves it.
@@ -8,10 +9,10 @@ final class LandingRemoteTests: XCTestCase {
   }
 
   @MainActor
-  private func launched(_ scenario: String) -> XCUIApplication {
+  private func launched(_ scenario: String, _ arguments: String...) -> XCUIApplication {
     let app = XCUIApplication()
     // As a new scene opens, so that the landing is the scenario's, and not one an earlier test's scene kept.
-    app.launchArguments = ["--fake", scenario, "--forget-scene"]
+    app.launchArguments = ["--fake", scenario, "--forget-scene"] + arguments
     app.launch()
     return app
   }
@@ -96,15 +97,62 @@ final class LandingRemoteTests: XCTestCase {
 
   @MainActor
   func testAServerTooOldIsAskedAgainAndRefusedNamingItWhileTheLandingStays() {
-    let app = launched("oneTooOld")
+    let app = launched("oneTooOld", "--trying-takes", "4")
     compose(app)
     choose("homelab, Update Shaman there", picturing: "The servers, one too old", in: app)
+    let asking = element("landing.asking", in: app)
+    XCTAssertTrue(asking.waitForExistence(timeout: 4))
+    XCTAssertEqual(asking.label, "Asking homelab…")
+    XCTAssertEqual(app.buttons["landing.remote"].value as? String, "workstation", "where a session would begin")
+    attach("A server too old asked again")
     let refused = app.descendants(matching: .any).matching(
-      NSPredicate(format: "label CONTAINS %@", "update Shaman there")
+      NSPredicate(format: "label CONTAINS %@", "homelab runs a Shaman too old to work with this app")
     ).firstMatch
     XCTAssertTrue(refused.waitForExistence(timeout: 10))
     stands(on: "workstation", in: "shaman", app)
     attach("A server too old refused")
+  }
+
+  @MainActor
+  func testAServerTooOldButUpdatedSinceIsMovedToAsItAnswers() {
+    let app = launched("updatedSince")
+    compose(app)
+    choose("homelab, Update Shaman there", picturing: "The servers, one updated since", in: app)
+    stands(on: "homelab", in: "home-assistant", app)
+    attach("A server updated since moved to")
+  }
+
+  @MainActor
+  func testAServerFoundTooOldIsLeftForTheOneChosenBeforeItSayingWhyAndStoodOnWhereThereIsNoOther() {
+    let app = launched("turnsTooOld")
+    compose(app)
+    stands(on: "workstation", in: "shaman", app)
+    let composer = element("landing.composer", in: app)
+    composer.tap()
+    composer.typeText("Tidy the build")
+    notify_post("com.jaketucker.shaman.fake.tooOld")
+    stands(on: "laptop", in: "design-system", app)
+    let said = app.descendants(matching: .any).matching(
+      NSPredicate(
+        format: "label CONTAINS %@",
+        "workstation runs a Shaman too old to work with this app: update Shaman there. New sessions begin in laptop")
+    ).firstMatch
+    XCTAssertTrue(said.waitForExistence(timeout: 10))
+    XCTAssertEqual(composer.value as? String, "Tidy the build", "what was written stays")
+    attach("A server found too old left for another")
+
+    notify_post("com.jaketucker.shaman.fake.tooOld")
+    // The one server left to begin on, no menu offers another.
+    let place = app.staticTexts.matching(identifier: "landing.place")
+    XCTAssertTrue(place.waitForOne(NSPredicate(format: "label == %@", "homelab · home-assistant")))
+    notify_post("com.jaketucker.shaman.fake.tooOld")
+    let line = element("landing.unreachable", in: app)
+    XCTAssertTrue(line.waitForExistence(timeout: 10))
+    XCTAssertEqual(
+      line.label,
+      "homelab runs a Shaman too old to work with this app: update Shaman there. Nothing begins there until then.")
+    XCTAssertEqual(app.buttons["landing.remote"].value as? String, "homelab", "there is nowhere better")
+    attach("Every server too old")
   }
 
   @MainActor

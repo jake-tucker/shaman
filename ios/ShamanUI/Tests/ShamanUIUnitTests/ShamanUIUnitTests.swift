@@ -3213,16 +3213,16 @@ private final class HeldTime: BackgroundTasks {
     try await until(next) { tiles($0).contains("Haiku 5.5, Claude") }
   }
 
-  @Test func theServersOwnCombinationComeBackToByAnyRoadIsNothingChosen() throws {
+  @Test func theServersOwnCombinationComeBackToByAnyRoadIsHeldByItsName() throws {
     var choosing = FakeModels.Choosing(catalog: FakeModels.native, recents: [])
     choosing.chosen = try choosing.model("claude/haiku-5-5")
     #expect(choosing.chosen != nil)
     choosing.chosen = try choosing.model("claude/fable-5-2")
-    #expect(choosing.chosen == nil, "its row in the sheet")
+    #expect(choosing.chosen == choosing.own, "its row in the sheet")
     choosing.chosen = try choosing.setting("fast", to: "on")
     #expect(choosing.chosen?.model == "claude/fable-5-2")
-    #expect(try choosing.setting("fast", to: "off") == nil, "an option set away and back")
-    #expect(try choosing.tile(choosing.own.id) == nil, "its tile")
+    #expect(try choosing.setting("fast", to: "off") == choosing.own, "an option set away and back")
+    #expect(try choosing.tile(choosing.own.id) == choosing.own, "its tile")
   }
 
   @Test func theFakeKeepsWhatTheCoreWouldOfTheCombinationsBegunWith() {
@@ -3549,10 +3549,36 @@ private final class HeldTime: BackgroundTasks {
     #expect(rows(model.landing) == ["> workstation", "laptop", "homelab, Update Shaman there"])
     let choosing = Task { await model.chooseRemote(FakeCore.fingerprint(of: "homelab")) }
     try await until { model.landing?.remotes?.asking == "Asking homelab…" }
+    #expect(model.landing?.remotes?.words == "On workstation", "where a session begun meanwhile begins")
+    #expect(model.landing?.canSend == true)
     await choosing.value
-    #expect(model.banner?.contains("update Shaman there") == true)
+    #expect(
+      model.banner
+        == "homelab runs a Shaman too old to work with this app: update Shaman there, and the pairing works again")
     try await until { model.landing?.remotes?.asking == nil }
     #expect(model.landing?.remotes?.words == "On workstation")
+  }
+
+  @Test func aRemoteTooOldAndUpdatedSinceAnswersAsItIsChosenAndTheLandingMovesThere() async throws {
+    let (model, following) = try await following(FakeWindow(.updatedSince))
+    defer { following.cancel() }
+    #expect(rows(model.landing) == ["> workstation", "laptop", "homelab, Update Shaman there"])
+    await model.chooseRemote(FakeCore.fingerprint(of: "homelab"))
+    try await until { model.landing?.workspace?.name == "home-assistant" }
+    #expect(rows(model.landing) == ["workstation", "laptop", "> homelab"])
+    #expect(model.banner == nil)
+    #expect(model.landing?.canSend == true)
+  }
+
+  @Test func theServersOwnAgentOnceChosenIsHeldByItsNameAndWaitedForAsAnyOther() async throws {
+    let core = FakeWindow(.modelsLoading)
+    core.fake.readModels()
+    let (model, following) = try await following(core)
+    defer { following.cancel() }
+    let own = try #require(model.landing?.models?.tiles.first)
+    model.chooseTile(own.id)
+    try await until { model.landing?.models?.tiles.first?.chosen == true }
+    #expect(core.fake.chosenModel()?.model == "claude/fable-5-2")
   }
 
   @Test func theAgentChosenStandsOnTheNextScreenAndInTheNextWindow() async throws {
@@ -4223,6 +4249,47 @@ private final class CountedScanner {
     await stands(window, at: "laptop · billing-api")
     try await window.chooseRemote(FakeCore.fingerprint(of: "homelab"))
     await stands(window, at: "homelab · home-assistant")
+  }
+
+  @Test func aCloneIsFoundByTheRuleTheLastChosenOfSeveralFirstAndOneThatCannotBeReadPassedOver() {
+    let left = FakeFinding(leaving: FakeWorkspace.find("workstation", "shaman"))
+    #expect(left.workspace(on: "laptop", chosen: "billing-api", sessions: []) == "shaman")
+    #expect(FakeFinding().workspace(on: "laptop", chosen: "billing-api", sessions: []) == "billing-api")
+    #expect(FakeFinding().workspace(on: "workstation", chosen: "photo-archive", sessions: []) == nil)
+  }
+
+  @Test func aLandingLeavesARemoteTooOldForTheOneChosenBeforeAndStaysWhereThereIsNone() async throws {
+    let phone = FakeCore(.turnsTooOld)
+    let window = try #require(phone.window() as? FakeWindow)
+    let other = try #require(phone.window() as? FakeWindow)
+    try await other.chooseWorkspace("workspace/homelab/relay-infra")
+    try await window.chooseWorkspace("workspace/laptop/billing-api")
+    try await window.chooseWorkspace("workspace/workstation/dotfiles")
+
+    phone.turnsTooOld("workstation")
+    #expect(await beginsIn(window) == "laptop · billing-api")
+    #expect(
+      await said(in: window)
+        == "workstation runs a Shaman too old to work with this app: update Shaman there. New sessions begin in "
+        + "laptop · billing-api")
+    #expect(await beginsIn(other) == "homelab · relay-infra")
+    #expect(await said(in: other) == nil, "no move of its own")
+    let next = try #require(phone.window() as? FakeWindow)
+    #expect(await beginsIn(next) == "laptop · billing-api")
+    #expect(await said(in: next)?.hasPrefix("workstation runs a Shaman too old") == true, "it is the one remembered")
+
+    phone.turnsTooOld("laptop")
+    #expect(await beginsIn(window) == "homelab · relay-infra")
+    phone.turnsTooOld("homelab")
+    #expect(await beginsIn(window) == "homelab · relay-infra", "nowhere is better")
+  }
+
+  /// What the core says of its own accord in `window` now.
+  private func said(in window: FakeWindow) async -> String? {
+    for await notice in window.notices() {
+      return notice?.words
+    }
+    return nil
   }
 
   @Test func whatIsFoundLateMovesNoLaterChoice() async throws {
