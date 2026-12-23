@@ -218,6 +218,9 @@ pub(crate) struct Place {
     /// How it came to a Remote it has yet to find a Workspace of, while it
     /// looks for one.
     finding: Option<Way>,
+    /// The Repository it left for a Remote where nothing was found, which it
+    /// still leaves as it is moved on.
+    left: Option<RepositoryAddress>,
     /// How many times it has been stood somewhere, so that what was found or
     /// asked for one stand is no part of the next.
     stands: u64,
@@ -237,6 +240,7 @@ struct Asking {
 impl Place {
     fn stand(&mut self, remote: Option<String>, workspace: Option<LandingPlace>, way: Way) {
         self.finding = (remote.is_some() && workspace.is_none()).then_some(way);
+        self.left = None;
         self.remote = remote;
         self.workspace = workspace;
         self.stands += 1;
@@ -360,7 +364,10 @@ impl WindowLanding {
         self.place.send_if_modified(|place| {
             let awaited = place.stands == stands && place.finding.is_some();
             if awaited {
-                place.finding = None;
+                let way = place.finding.take();
+                if let (None, Some(Way::Chosen { leaving })) = (&workspace, way) {
+                    place.left = leaving;
+                }
                 place.workspace = workspace;
             }
             awaited
@@ -531,10 +538,13 @@ impl Landings {
                 place.asking = None;
                 return;
             }
-            // One yet to stand anywhere where it came to still leaves where it
-            // was before that.
-            let way = match place.finding.take() {
-                Some(way @ Way::Chosen { leaving: Some(_) }) => way,
+            // One yet to stand anywhere where it came to, or that found nowhere
+            // there, still leaves where it was before that.
+            let way = match (place.finding.take(), place.left.take()) {
+                (Some(way @ Way::Chosen { leaving: Some(_) }), _) => way,
+                (_, Some(left)) => Way::Chosen {
+                    leaving: Some(left),
+                },
                 _ => Way::Chosen { leaving },
             };
             place.stand(Some(remote.to_owned()), None, way);

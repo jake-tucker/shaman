@@ -176,6 +176,18 @@ async fn a_remote_chosen_finds_the_repository_left_then_the_last_chosen_then_the
     assert!(landing.asks.is_some() && !landing.can_send, "{landing:?}");
     assert_eq!(phone.landing_origin().await, stands("attic", None));
 
+    // Moved on from there, it still leaves the Repository it stood in.
+    phone.choose_workspace("lab", "notes").await;
+    phone.choose_workspace("desk", "shaman").await;
+    phone.choose_remote("attic").await.expect("chosen");
+    phone
+        .landing_until(|landing| landing.finding.is_none() && landing.workspace.is_none())
+        .await;
+    phone.choose_remote("lab").await.expect("chosen");
+    phone
+        .landing_origin_until(|shown| *shown == stands("lab", Some("copy")))
+        .await;
+
     phone.shutdown();
     desk.shutdown().await;
     lab.shutdown().await;
