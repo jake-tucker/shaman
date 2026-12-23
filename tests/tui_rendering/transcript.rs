@@ -10249,7 +10249,11 @@ fn the_plain_text_setting_decides_what_a_table_offers_a_text_only_paste() {
             )))
             .unwrap();
         let buffer = rendered_application_buffer(&application, 80, 24);
-        let start = text_position(&buffer, "a ");
+        // Found by the row beneath it: the frame also draws the Workspace's
+        // name, whose random end may read as a header as short as this one.
+        let one = text_position(&buffer, "one");
+        let start = (one.0, one.1 - 2);
+        assert_eq!(buffer[start].symbol(), "a");
         let end = text_position(&buffer, "two");
         assert_eq!(
             select_transcript_payload(&mut application, start, (end.0 + 2, end.1)),
