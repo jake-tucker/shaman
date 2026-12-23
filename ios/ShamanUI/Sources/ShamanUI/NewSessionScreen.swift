@@ -263,25 +263,14 @@ private struct LandingMiddle: View {
 }
 
 /// Which Remote the Landing stands on, as the menu that moves it to another: each by its name, the one stood on ticked,
-/// over what a Session begun there would meet. While one chosen is asked whether it works with the phone it says so in
-/// its place.
+/// over what a Session begun there would meet. While one chosen is asked whether it works with the phone it says so
+/// beneath, as a Session begun meanwhile still begins where the menu says.
 private struct RemoteMenu: View {
   let remotes: LandingRemotes
   let choose: (String) -> Void
 
   var body: some View {
-    if let asking = remotes.asking {
-      HStack(spacing: 6) {
-        ProgressView()
-          .controlSize(.small)
-          .accessibilityHidden(true)
-        Text(verbatim: asking)
-      }
-      .font(.subheadline)
-      .foregroundStyle(.secondary)
-      .accessibilityElement(children: .combine)
-      .accessibilityIdentifier("landing.asking")
-    } else {
+    VStack(spacing: 2) {
       Menu {
         ForEach(remotes.remotes, id: \.remote) { remote in
           Toggle(
@@ -312,6 +301,18 @@ private struct RemoteMenu: View {
       .accessibilityLabel(Text(verbatim: remotes.label))
       .accessibilityValue(Text(verbatim: remotes.value))
       .accessibilityIdentifier("landing.remote")
+      if let asking = remotes.asking {
+        HStack(spacing: 6) {
+          ProgressView()
+            .controlSize(.small)
+            .accessibilityHidden(true)
+          Text(verbatim: asking)
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("landing.asking")
+      }
     }
   }
 }

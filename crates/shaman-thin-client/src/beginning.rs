@@ -183,8 +183,8 @@ pub struct LandingRemotes {
     pub label: String,
     /// The Remote it stands on, as it is spoken.
     pub value: String,
-    /// Said while the Remote chosen is asked whether it speaks with this
-    /// phone, in place of `words`.
+    /// Said beneath `words` while the Remote chosen is asked whether it speaks
+    /// with this phone: a Session begun meanwhile begins where `words` says.
     pub asking: Option<String>,
     /// Each Remote, in the order the sheet of Servers lists them.
     pub remotes: Vec<LandingRemote>,
