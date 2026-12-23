@@ -795,7 +795,9 @@ impl ThinClientWindow {
     /// what it remembers of the choice.
     async fn landing_moved(&self, remote: String) -> Result<(), ActError> {
         let inner = self.device.inner.clone();
-        inner.drafts.written_for(beginning::LANDING_DRAFT, remote);
+        inner
+            .drafts
+            .written_for(beginning::LANDING_DRAFT, remote, self.window.id);
         self.device
             .run(async move { inner.remember_landings().await })
             .await

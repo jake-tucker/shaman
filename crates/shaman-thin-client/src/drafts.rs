@@ -624,10 +624,12 @@ impl Drafts {
 
     /// The draft of the composer `key` names, which names no Remote, is written
     /// for the one whose key's fingerprint is `remote` now, and goes with that
-    /// one: the Landing moved there with what was written on it.
-    pub fn written_for(&self, key: &str, remote: String) {
+    /// one: the Landing of the window `by` moved there with what was written on
+    /// it. What another window wrote was written on that one's Landing, and
+    /// stays as it is; what none has this run is each window's.
+    pub fn written_for(&self, key: &str, remote: String, by: u64) {
         self.of(key).send_if_modified(|held| {
-            if held.remote.is_some() {
+            if held.remote.is_some() && held.by.is_none_or(|wrote| wrote == by) {
                 held.remote = Some(remote);
             }
             false
@@ -1777,6 +1779,32 @@ mod tests {
         drafts.set(landing, String::new(), 0);
         drafts.give_back_sent(landing, sent, "Begin it", false);
         drafts.keep_remotes(&["lab".to_owned()]);
+        assert_eq!(drafts.get(landing).text, "");
+    }
+
+    #[test]
+    fn one_windows_landing_moving_leaves_what_another_wrote_where_it_was_written() {
+        let drafts = Drafts::default();
+        let landing = beginning_key();
+        let wrote = |text: &str, remote: &str, by: u64| {
+            drafts.set_for(
+                landing,
+                text.to_owned(),
+                0,
+                Some(remote.to_owned()),
+                Some(by),
+            );
+        };
+        wrote("Tidy the desk", "desk", 1);
+        drafts.written_for(landing, "lab".to_owned(), 2);
+        drafts.keep_remotes(&["desk".to_owned()]);
+        assert_eq!(drafts.get(landing).text, "Tidy the desk");
+
+        // Its own window's move takes it along.
+        drafts.written_for(landing, "attic".to_owned(), 1);
+        drafts.keep_remotes(&["attic".to_owned()]);
+        assert_eq!(drafts.get(landing).text, "Tidy the desk");
+        drafts.keep_remotes(&["desk".to_owned()]);
         assert_eq!(drafts.get(landing).text, "");
     }
 
