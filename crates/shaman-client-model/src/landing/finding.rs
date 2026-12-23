@@ -29,7 +29,7 @@ use shaman_protocol::{
     Origin, RecentWorkspaceRequest, ResolveWorkspaceRequest, ResolvedWorkspace, Workspace,
 };
 
-use super::place::{Finding, Found, KnownMachine, LastChosen, Trying, Way, repository_of};
+use super::place::{Finding, Found, KnownMachine, LastChosen, Way, is_gone, repository_of};
 use crate::{
     client::ClientModel, repository_address::RepositoryAddress, submission::HeldSaid,
     workspaces::WorkspaceResolutionSurface,
@@ -74,12 +74,100 @@ impl From<Found> for FoundHere {
     }
 }
 
+/// The Landing of such a Client finding where it stands: by the shared rule,
+/// and by what only this Client asks and tells its reader.
+#[derive(Clone, Debug)]
+pub(super) struct FindingHere {
+    rule: Finding,
+    /// Whether the Client was launched in the directory it already stands in,
+    /// which is all it asks about.
+    launched: bool,
+    /// What its Server was last asked about, until it answers.
+    asked: Option<Asked>,
+    /// Whether it refused the directory the Client was launched in.
+    launch_refused: bool,
+    /// Whether it is over, nothing having been found, which only the reader's
+    /// choice changes.
+    over: bool,
+    /// Whether it asked for the Sessions there, which it does once: where
+    /// they can't be read, a listing asked for since is what settles it.
+    asked_for_sessions: bool,
+    /// Whether the reader was told that they can't be.
+    said_unread: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Asked {
+    /// The Workspace the rule named, and whether by a directory last worked
+    /// in there, which may be gone without the Workspace being.
+    Workspace { by_directory: bool },
+    /// The directory the Client was launched in.
+    LaunchedIn,
+    /// Where the Landing already stands, or would on opening here.
+    WhereItStands,
+}
+
+impl FindingHere {
+    pub(super) fn new(way: Way) -> Self {
+        Self::by(Finding::new(way), false)
+    }
+
+    fn launched() -> Self {
+        Self::by(Finding::new(Way::Home), true)
+    }
+
+    fn by(rule: Finding, launched: bool) -> Self {
+        Self {
+            rule,
+            launched,
+            asked: None,
+            launch_refused: false,
+            over: false,
+            asked_for_sessions: false,
+            said_unread: false,
+        }
+    }
+
+    /// Whether the Landing stands on its machine without the reader having
+    /// moved it, nor the Client having been launched where it stands.
+    pub(super) fn is_home(&self) -> bool {
+        !self.launched && self.rule.is_home()
+    }
+
+    /// Finds it from the start, what its Server said until now standing no
+    /// longer.
+    pub(super) fn begin_again(&mut self) {
+        self.rule.begin_again();
+        *self = Self::by(self.rule.clone(), self.launched);
+    }
+
+    /// Takes its Server's answer to what it last asked about. `None` where it
+    /// moves nothing: nothing is awaited, or what was asked about is passed
+    /// over for the next. Otherwise where the Landing is to stand, or why it
+    /// stays where it was, to be said.
+    fn answer(
+        &mut self,
+        answer: Result<ResolvedWorkspace, String>,
+    ) -> Option<Result<ResolvedWorkspace, String>> {
+        match self.asked.take()? {
+            Asked::Workspace { by_directory } if !(by_directory && answer.is_ok()) => {
+                self.rule.answer(answer)
+            }
+            Asked::LaunchedIn if is_gone(&answer) => {
+                self.launch_refused = true;
+                None
+            }
+            Asked::Workspace { .. } | Asked::LaunchedIn | Asked::WhereItStands => Some(answer),
+        }
+    }
+}
+
 impl ClientModel {
     /// The Landing, launched in the directory it stands in, asks its Server
     /// about that directory.
     pub fn find_where_it_launched(&mut self) {
         self.landing.launched_in = self.landing.execution_directory.clone();
-        self.landing.finding = Some(Finding::new(Way::Launched));
+        self.landing.finding = Some(FindingHere::launched());
     }
 
     /// The Client has no directory of its own to begin in: the Landing opens
@@ -90,7 +178,7 @@ impl ClientModel {
     /// ([`ManagedEvent::LandingMemory`](crate::events::ManagedEvent::LandingMemory)).
     pub fn open_where_it_was_left(&mut self) {
         self.landing.opens_in = self.landing.execution_directory.clone();
-        self.landing.finding = Some(Finding::new(Way::Home));
+        self.landing.finding = Some(FindingHere::new(Way::Home));
     }
 
     /// Whether the Landing is still to say where it stands, so nothing may be
@@ -99,7 +187,7 @@ impl ClientModel {
         self.landing
             .finding
             .as_ref()
-            .is_some_and(|finding| !finding.over && !finding.is_by(&Way::Launched))
+            .is_some_and(|finding| !finding.over && !finding.launched)
     }
 
     /// Whether the Landing stands nowhere ([`is_nowhere`]) and is no longer
@@ -132,7 +220,7 @@ impl ClientModel {
             return None;
         }
         let begin = |model: &mut Self| model.resolutions.begin(WorkspaceResolutionSurface::Landing);
-        let (trying, step) = match self.find_landing_place() {
+        let (asked, step) = match self.find_landing_place() {
             FoundHere::NotYet => {
                 self.say_it_cannot_be_found();
                 return None;
@@ -154,12 +242,16 @@ impl ClientModel {
                 let request = self
                     .landing
                     .workspace_request(self.landing_origin(), &workspace);
-                let trying = Trying::Workspace {
-                    id: workspace.id,
+                self.landing
+                    .finding
+                    .as_mut()?
+                    .rule
+                    .asking_about(&workspace.id);
+                let asked = Asked::Workspace {
                     by_directory: request.remembered_execution_directory.is_some(),
                 };
                 (
-                    trying,
+                    asked,
                     LandingStep::Resolve {
                         request_id: begin(self),
                         request,
@@ -167,7 +259,7 @@ impl ClientModel {
                 )
             }
             FoundHere::LaunchedIn(path) => (
-                Trying::LaunchedIn,
+                Asked::LaunchedIn,
                 LandingStep::Resolve {
                     request_id: begin(self),
                     request: ResolveWorkspaceRequest {
@@ -180,7 +272,7 @@ impl ClientModel {
                 },
             ),
             FoundHere::WhereItStands => (
-                Trying::WhereItStands,
+                Asked::WhereItStands,
                 match self.landing.opens_in.clone() {
                     Some(fallback) => LandingStep::Recent {
                         request_id: begin(self),
@@ -193,7 +285,7 @@ impl ClientModel {
                 },
             ),
         };
-        self.landing.finding.as_mut()?.try_out(trying);
+        self.landing.finding.as_mut()?.asked = Some(asked);
         Some(step)
     }
 
@@ -215,7 +307,12 @@ impl ClientModel {
     /// The Repository the Landing leaves as it moves: that of where it stands,
     /// or of where it was before a machine it has yet to stand anywhere on.
     pub(crate) fn repository_left(&self) -> Option<RepositoryAddress> {
-        if let Some(leaving) = self.landing.finding.as_ref().and_then(Finding::leaving) {
+        if let Some(leaving) = self
+            .landing
+            .finding
+            .as_ref()
+            .and_then(|finding| finding.rule.leaving())
+        {
             return Some(leaving.clone());
         }
         repository_of(
@@ -259,7 +356,7 @@ impl ClientModel {
         if self.landing.is_opening() && !self.knows_what_was_chosen() {
             return FoundHere::NotYet;
         }
-        if finding.is_by(&Way::Launched) {
+        if finding.launched {
             return FoundHere::WhereItStands;
         }
         let origin = self.landing_origin();
@@ -275,13 +372,13 @@ impl ClientModel {
             worked_in: self.sidebar().workspaces_worked_in(origin),
             paths: paths.as_ref(),
         };
-        if let Some(found) = finding.cloned_or_last_chosen(&machine) {
+        if let Some(found) = finding.rule.cloned_or_last_chosen(&machine) {
             return found.into();
         }
-        if finding.is_by(&Way::Home) && *origin == Origin::Local {
+        if finding.is_home() && *origin == Origin::Local {
             return FoundHere::WhereItStands;
         }
-        let found = finding.last_worked_in(&machine);
+        let found = finding.rule.last_worked_in(&machine);
         match found {
             Found::NotYet => {
                 let origin = origin.clone();
@@ -294,7 +391,7 @@ impl ClientModel {
                 FoundHere::NotYet
             }
             Found::Nothing
-                if machine.reads && *origin == Origin::Local && !finding.launch_refused() =>
+                if machine.reads && *origin == Origin::Local && !finding.launch_refused =>
             {
                 self.landing
                     .launched_in

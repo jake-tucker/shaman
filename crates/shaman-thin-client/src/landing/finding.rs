@@ -101,7 +101,7 @@ async fn find(
         if !machine.answered.allows(PeerCapability::FilesystemRead) {
             return Some(place_in(&workspace, &machine));
         }
-        finding.asking_about(&workspace);
+        finding.asking_about(&workspace.id);
         let answer = machine
             .commands
             .resolve_workspace(ResolveWorkspaceRequest {

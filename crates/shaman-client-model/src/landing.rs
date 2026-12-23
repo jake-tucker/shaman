@@ -50,10 +50,11 @@ mod resolving;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use finding::FindingHere;
 pub use finding::LandingStep;
 pub(crate) use finding::is_nowhere;
 use finding::nowhere;
-use place::{Finding, Way};
+use place::Way;
 pub use resolving::{LandingChosen, Resolutions, Resolved};
 
 /// What the Landing says where it stands nowhere on its machine
@@ -120,7 +121,7 @@ pub struct Landing {
     returns: Option<Stood>,
     /// How the Landing is finding where to stand on its machine, until it
     /// stands somewhere.
-    finding: Option<Finding>,
+    finding: Option<FindingHere>,
     /// The directory a Client with none of its own to begin in opens in where
     /// nowhere was worked in, until the Landing first stands on this machine.
     opens_in: Option<PathBuf>,
@@ -488,11 +489,7 @@ impl Landing {
     /// Whether a Client with no directory of its own is finding where to open,
     /// the reader having chosen nowhere since.
     pub fn is_opening(&self) -> bool {
-        self.opens_in.is_some()
-            && self
-                .finding
-                .as_ref()
-                .is_some_and(|finding| finding.is_by(&Way::Home))
+        self.opens_in.is_some() && self.finding.as_ref().is_some_and(FindingHere::is_home)
     }
 
     /// The Checkout State of the Worktree the Landing stands in on `origin`:
@@ -701,7 +698,7 @@ impl Landing {
             .map_or(ExecutionDirectoryStatus::Available, |remembered| {
                 remembered.status.clone()
             });
-        self.finding = Some(Finding::new(way));
+        self.finding = Some(FindingHere::new(way));
     }
 
     /// Stands it nowhere, nothing having been found where it is.

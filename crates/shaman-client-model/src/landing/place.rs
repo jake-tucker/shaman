@@ -27,20 +27,10 @@ use crate::repository_address::RepositoryAddress;
 #[derive(Clone, Debug)]
 pub struct Finding {
     way: Way,
-    /// What it waits on its Server to answer for.
-    trying: Option<Trying>,
+    /// The Workspace it waits on its Server to resolve.
+    asking: Option<WorkspaceId>,
     /// The Workspaces its Server refused.
     passed_over: HashSet<WorkspaceId>,
-    /// Whether it refused the directory the Client was launched in.
-    launch_refused: bool,
-    /// Whether it is over, nothing having been found, which only the reader's
-    /// choice changes.
-    pub(super) over: bool,
-    /// Whether it asked for the Sessions there, which it does once: where
-    /// they can't be read, a listing asked for since is what settles it.
-    pub(super) asked_for_sessions: bool,
-    /// Whether the reader was told that they can't be.
-    pub(super) said_unread: bool,
 }
 
 /// How the Landing came to its machine.
@@ -52,19 +42,6 @@ pub enum Way {
     /// It stands there without the reader having moved it: on the machine it
     /// opens on, or on one it was sent to.
     Home,
-    /// The Client was launched in the directory it already stands in.
-    Launched,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum Trying {
-    /// A Workspace, and whether by a directory last worked in there, which
-    /// may be gone without the Workspace being.
-    Workspace { id: WorkspaceId, by_directory: bool },
-    /// The directory the Client was launched in.
-    LaunchedIn,
-    /// Where the Landing already stands, or would on opening here.
-    WhereItStands,
 }
 
 /// What a Client knows of a machine, as the Landing finds where to stand on
@@ -108,12 +85,8 @@ impl Finding {
     pub fn new(way: Way) -> Self {
         Self {
             way,
-            trying: None,
+            asking: None,
             passed_over: HashSet::new(),
-            launch_refused: false,
-            over: false,
-            asked_for_sessions: false,
-            said_unread: false,
         }
     }
 
@@ -121,16 +94,13 @@ impl Finding {
     pub fn leaving(&self) -> Option<&RepositoryAddress> {
         match &self.way {
             Way::Chosen { leaving } => leaving.as_ref(),
-            Way::Home | Way::Launched => None,
+            Way::Home => None,
         }
     }
 
-    pub(crate) fn is_by(&self, way: &Way) -> bool {
-        self.way == *way
-    }
-
-    pub(super) fn launch_refused(&self) -> bool {
-        self.launch_refused
+    /// Whether the Landing stands there without the reader having moved it.
+    pub fn is_home(&self) -> bool {
+        self.way == Way::Home
     }
 
     /// Finds it from the start, what its Server said until now standing no
@@ -139,17 +109,9 @@ impl Finding {
         *self = Self::new(self.way.clone());
     }
 
-    pub(super) fn try_out(&mut self, trying: Trying) {
-        self.trying = Some(trying);
-    }
-
-    /// Waits on the machine's Server to resolve `workspace`, by its own
-    /// directory.
-    pub fn asking_about(&mut self, workspace: &Workspace) {
-        self.try_out(Trying::Workspace {
-            id: workspace.id.clone(),
-            by_directory: false,
-        });
+    /// Waits on the machine's Server to resolve the Workspace `id`.
+    pub fn asking_about(&mut self, id: &WorkspaceId) {
+        self.asking = Some(id.clone());
     }
 
     /// Where the rule has the Landing stand on `machine`.
@@ -234,32 +196,31 @@ impl Finding {
             .map_or(Found::Nothing, Found::Workspace)
     }
 
-    /// Takes its Server's answer to what it last asked about. `None` where it
-    /// moves nothing: nothing is awaited, or what was asked about is passed
-    /// over for the next. Otherwise where the Landing is to stand, or why it
-    /// stays where it was, to be said.
+    /// Takes its Server's answer about the Workspace it last asked about.
+    /// `None` where it moves nothing: none is awaited, or that one is passed
+    /// over for the next. Otherwise where the Landing is to stand.
     pub fn answer(
         &mut self,
         answer: Result<ResolvedWorkspace, String>,
     ) -> Option<Result<ResolvedWorkspace, String>> {
-        let gone = match &answer {
-            Ok(context) => matches!(
-                context.execution_status,
-                ExecutionDirectoryStatus::Unavailable { .. }
-            ),
-            Err(_) => true,
-        };
-        match self.trying.take()? {
-            Trying::Workspace { id, by_directory } if gone && !(by_directory && answer.is_ok()) => {
-                self.passed_over.insert(id);
-                None
-            }
-            Trying::LaunchedIn if gone => {
-                self.launch_refused = true;
-                None
-            }
-            Trying::Workspace { .. } | Trying::LaunchedIn | Trying::WhereItStands => Some(answer),
+        let id = self.asking.take()?;
+        if is_gone(&answer) {
+            self.passed_over.insert(id);
+            return None;
         }
+        Some(answer)
+    }
+}
+
+/// Whether a Server's `answer` about a directory is that none can be stood in
+/// there.
+pub(super) fn is_gone(answer: &Result<ResolvedWorkspace, String>) -> bool {
+    match answer {
+        Ok(context) => matches!(
+            context.execution_status,
+            ExecutionDirectoryStatus::Unavailable { .. }
+        ),
+        Err(_) => true,
     }
 }
 
