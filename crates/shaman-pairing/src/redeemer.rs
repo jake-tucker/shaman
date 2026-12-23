@@ -127,6 +127,17 @@ impl PairingKey {
     }
 }
 
+/// What each of `remotes` is called, the first of any that share a Pairing.
+fn names_of(remotes: &[StoredRemote]) -> HashMap<PairingKey, String> {
+    let mut names = HashMap::new();
+    for stored in remotes {
+        names
+            .entry(PairingKey::of(stored))
+            .or_insert_with(|| stored.remote.name.clone());
+    }
+    names
+}
+
 /// App activity for one pairing across all phone windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhonePacketDemand {
@@ -533,6 +544,11 @@ pub struct Redeemer {
     identity: Arc<dyn Identity>,
     timings: RedeemerTimings,
     remotes: Arc<RwLock<Vec<StoredRemote>>>,
+    /// What each Remote is called now, for a connection to be recorded under.
+    /// Connections are recorded with `remotes` held, and by whoever holds a
+    /// lock its holder waits on, so recording one never waits on `remotes`.
+    /// Nothing else is locked while this is held.
+    remote_names: Arc<StdMutex<HashMap<PairingKey, String>>>,
     /// Held by the one change to the records under way, from what it reads to
     /// what it leaves, and taken before any other lock here.
     changing: Arc<StdMutex<()>>,
@@ -733,6 +749,7 @@ impl Redeemer {
             protocol,
             identity,
             timings,
+            remote_names: Arc::new(StdMutex::new(names_of(&remotes))),
             remotes: Arc::new(RwLock::new(remotes)),
             changing: Arc::default(),
             pairing_changes: Arc::new(watch::channel(0).0),
@@ -5928,10 +5945,7 @@ impl Redeemer {
                 write_private_json(&file, &before).map_err(internal_pairing_failure)?;
                 return Err(failure);
             }
-            *self
-                .remotes
-                .write()
-                .expect("Remote record lock is not poisoned") = after;
+            self.replace_records(after);
             drop(writer);
             self.note_listing_change();
             self.hooked(|hooks| hooks.changed(self));
@@ -5944,6 +5958,20 @@ impl Redeemer {
         self.changing
             .lock()
             .expect("Remote change lock is not poisoned")
+    }
+
+    /// Has the Remotes' records be `records`, and each Remote called what they
+    /// call it.
+    fn replace_records(&self, records: Vec<StoredRemote>) {
+        let mut remotes = self
+            .remotes
+            .write()
+            .expect("Remote record lock is not poisoned");
+        *self
+            .remote_names
+            .lock()
+            .expect("Remote name lock is not poisoned") = names_of(&records);
+        *remotes = records;
     }
 
     /// Persists a change to the Remotes' records without firing listing
@@ -5963,10 +5991,7 @@ impl Redeemer {
         }
         self.write_records(&changed)
             .map_err(internal_pairing_failure)?;
-        *self
-            .remotes
-            .write()
-            .expect("Remote record lock is not poisoned") = changed;
+        self.replace_records(changed);
         Ok((answer, true))
     }
 
@@ -5988,10 +6013,7 @@ impl Redeemer {
         if changed == before {
             return None;
         }
-        self.remotes
-            .write()
-            .expect("Remote record lock is not poisoned")
-            .clone_from(&changed);
+        self.replace_records(changed.clone());
         let write = self.write_records(&changed);
         if let Err(error) = &write {
             tracing::warn!(
@@ -6936,18 +6958,17 @@ impl Redeemer {
             .pinned_tls(remote, &identity)
             .map_err(internal_pairing_failure)?;
         let key = PairingKey::of(remote);
-        let observer_remotes = Arc::clone(&self.remotes);
+        let observer_names = Arc::clone(&self.remote_names);
         let observer_history = Arc::clone(&self.connectivity_history);
         let observer_reason = Arc::clone(&self.last_diagnostic_reason);
         let observer_changes = Arc::clone(&self.connectivity_changes);
         let observer_clock = self.shared_history_clock();
         let connectivity_observer: crate::client::ConnectivityObserver = Arc::new(move |event| {
-            let current_name = observer_remotes
-                .read()
-                .expect("Remote record lock is not poisoned")
-                .iter()
-                .find(|stored| PairingKey::of(stored) == key)
-                .map(|stored| stored.remote.name.clone());
+            let current_name = observer_names
+                .lock()
+                .expect("Remote name lock is not poisoned")
+                .get(&key)
+                .cloned();
             let Some(remote_name) = current_name else {
                 return;
             };
@@ -10614,6 +10635,90 @@ mod tests {
         let snapshot = replacement.connectivity_snapshot("workstation");
         assert!(snapshot.history.is_empty());
         assert!(snapshot.last_check_age_ms.is_none());
+    }
+
+    /// Installing a connection records it with the Remotes' records held. A
+    /// change waiting to be written to them keeps out whoever reads them next,
+    /// so recording it must not.
+    #[tokio::test]
+    async fn a_connection_is_recorded_while_a_change_to_the_records_waits_on_its_install() {
+        let data = tempfile::tempdir().unwrap();
+        let owner = holding(
+            redeemer(&data),
+            &IdentityMaterial::fresh(),
+            Way::Direct("192.168.1.20:7791".parse().unwrap()),
+        );
+        let stored = owner.stored_remote("workstation").ok().unwrap();
+        let client = owner.pairing_client(&stored).await.ok().unwrap();
+        let observer = client.connectivity_observer.clone().expect("an observer");
+        let fence = owner.promotion_fence(&stored);
+
+        let (installed, heard) = std::sync::mpsc::channel();
+        let installing = owner.clone();
+        std::thread::spawn(move || {
+            let promoted = installing.promote_if_fenced(fence, &client, None, None, |_| {
+                let remotes = Arc::clone(&installing.remotes);
+                std::thread::spawn(move || drop(remotes.write()));
+                // Held here to be read, they can't be read again once the change waits.
+                while installing.remotes.try_read().is_ok() {
+                    std::thread::yield_now();
+                }
+                observer(shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                    shaman_protocol::ConnectivityTransitionKind::Connected,
+                ));
+            });
+            let _ = installed.send(promoted.is_some());
+        });
+        let promoted = heard
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the install ends");
+        assert!(promoted);
+        let recorded = |name: &str| owner.connectivity_snapshot(name).history.len();
+        assert_eq!(recorded("workstation"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_recorded_under_the_name_its_remote_goes_by_now() {
+        let data = tempfile::tempdir().unwrap();
+        let owner = holding(
+            redeemer(&data),
+            &IdentityMaterial::fresh(),
+            Way::Direct("192.168.1.20:7791".parse().unwrap()),
+        );
+        let stored = owner.stored_remote("workstation").ok().unwrap();
+        let client = owner.pairing_client(&stored).await.ok().unwrap();
+        let observer = client.connectivity_observer.clone().expect("an observer");
+        let connects = || {
+            observer(shaman_protocol::ConnectivityHistoryEvent::outgoing(
+                shaman_protocol::ConnectivityTransitionKind::Connected,
+            ));
+        };
+        let recorded = |name: &str| {
+            owner
+                .connectivity_history
+                .lock()
+                .unwrap()
+                .entries_for_remote(name, owner.history_now_ms())
+                .len()
+        };
+
+        owner
+            .change_remotes(|remotes| {
+                remotes[0].remote.name = "desk".to_owned();
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        connects();
+        assert_eq!((recorded("workstation"), recorded("desk")), (0, 1));
+
+        owner
+            .change_remotes(|remotes| {
+                remotes.clear();
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
+        connects();
+        assert_eq!(recorded("desk"), 1, "nothing is recorded of one forgotten");
     }
 
     #[tokio::test]
