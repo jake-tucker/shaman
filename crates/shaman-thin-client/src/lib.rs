@@ -3137,9 +3137,9 @@ mod tests {
         landings.stand_at_the_only_remote();
         assert_eq!(stands(&core, &first).as_deref(), Some("desk"));
 
-        landings.choose_workspace(&first, "lab-key", workspace("notes"));
-        landings.choose_workspace(&first, "desk-key", workspace("shaman"));
-        landings.choose_remote(&first, "lab-key", None);
+        assert!(landings.choose_workspace(&first, "lab-key", workspace("notes")));
+        assert!(landings.choose_workspace(&first, "desk-key", workspace("shaman")));
+        assert!(landings.choose_remote(&first, "lab-key", None));
         assert_eq!(
             stands(&core, &first).as_deref(),
             Some("lab"),
@@ -3147,7 +3147,7 @@ mod tests {
         );
         let second = landings.window();
         assert_eq!(stands(&core, &second).as_deref(), Some("lab · notes"));
-        landings.choose_workspace(&second, "desk-key", workspace("dotfiles"));
+        assert!(landings.choose_workspace(&second, "desk-key", workspace("dotfiles")));
         assert_eq!(stands(&core, &first).as_deref(), Some("lab"));
         assert_eq!(
             landings
@@ -3174,7 +3174,7 @@ mod tests {
             window.origin().borrow().begins_in().unwrap().said,
             "New sessions begin where you choose"
         );
-        landings.choose_remote(&landings.window(), "lab-key", None);
+        assert!(landings.choose_remote(&landings.window(), "lab-key", None));
         assert_eq!(stands(&core, &window), None, "another window's choice");
     }
 
@@ -3186,8 +3186,8 @@ mod tests {
         hold(&core, &["desk", "lab", "attic", "shed"]);
         let landings = &core.inner.landings;
         let [there, elsewhere] = [landings.window(), landings.window()];
-        landings.choose_workspace(&elsewhere, "lab-key", workspace("notes"));
-        landings.choose_workspace(&there, "desk-key", workspace("shaman"));
+        assert!(landings.choose_workspace(&elsewhere, "lab-key", workspace("notes")));
+        assert!(landings.choose_workspace(&there, "desk-key", workspace("shaman")));
         assert_eq!(
             stands(&core, &elsewhere).as_deref(),
             Some("lab · notes"),
@@ -3210,6 +3210,28 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_whose_pairing_ended_as_it_was_chosen_is_neither_stood_on_nor_remembered() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        hold(&core, &["desk", "lab", "attic"]);
+        let landings = &core.inner.landings;
+        let window = landings.window();
+        assert!(landings.choose_workspace(&window, "desk-key", workspace("shaman")));
+        let kept = landings.kept(&window);
+
+        // It ended since it was seen that a Session may begin there, its
+        // Landings moved before this one came to it.
+        hold(&core, &["desk", "attic"]);
+        landings.leave("lab-key");
+        let remembered = landings.remembered();
+        assert!(!landings.choose_remote(&window, "lab-key", None));
+        assert!(!landings.choose_workspace(&window, "lab-key", workspace("notes")));
+        assert_eq!(landings.kept(&window), kept, "it stays where it was");
+        assert_eq!(landings.remembered(), remembered);
+    }
+
+    #[test]
     fn an_answer_asked_for_moves_nothing_once_another_is_or_the_reader_left() {
         let directory = tempfile::tempdir().unwrap();
         let hw = TestPhoneHardware::new();
@@ -3227,7 +3249,7 @@ mod tests {
         window.ask("desk-key");
         assert!(!window.asked(asked), "another was asked since");
         let asked = window.ask("lab-key");
-        landings.choose_workspace(&window, "desk-key", workspace("shaman"));
+        assert!(landings.choose_workspace(&window, "desk-key", workspace("shaman")));
         assert!(!window.asked(asked), "another was chosen since");
         let asked = window.ask("lab-key");
         window.stop_asking();
@@ -3242,7 +3264,7 @@ mod tests {
         hold(&core, &["desk"]);
         let landings = &core.inner.landings;
         let first = core.clone().window(None);
-        landings.choose_workspace(first.landing(), "desk-key", workspace("shaman"));
+        assert!(landings.choose_workspace(first.landing(), "desk-key", workspace("shaman")));
         landings.choose_agent(
             first.landing(),
             serde_json::from_value(serde_json::json!({

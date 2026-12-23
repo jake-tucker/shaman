@@ -446,7 +446,9 @@ impl ThinClientWindow {
                 .listing
                 .repository(&stands.fingerprint, stands.workspace.as_ref()?)
         });
-        inner.landings.choose_remote(landing, &remote, leaving);
+        if !inner.landings.choose_remote(landing, &remote, leaving) {
+            return Err(crate::remotes::gone());
+        }
         self.landing_moved(remote).await
     }
 
@@ -461,9 +463,12 @@ impl ThinClientWindow {
         if !self.may_begin_on(&remote).await? {
             return Ok(());
         }
-        inner
+        if !inner
             .landings
-            .choose_workspace(&self.window.landing, &remote, workspace);
+            .choose_workspace(&self.window.landing, &remote, workspace)
+        {
+            return Err(crate::remotes::gone());
+        }
         self.landing_moved(remote).await
     }
 

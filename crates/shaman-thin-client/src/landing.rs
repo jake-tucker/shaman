@@ -339,6 +339,9 @@ struct Kept {
 #[derive(Clone)]
 pub(crate) struct Landings {
     redeemer: Redeemer,
+    /// Held as a Landing is stood somewhere, from seeing which Remotes are
+    /// held to its standing there, so that a Pairing ending meanwhile either
+    /// is seen or finds the Landing there to move.
     remembered: Arc<Mutex<RememberedLandings>>,
     windows: Arc<Mutex<Vec<Weak<WindowLanding>>>>,
     /// Held as they are shown, so none is shown as the Remotes were held
@@ -385,22 +388,20 @@ impl Landings {
     /// a choice, and moved by that window's own from then on.
     pub fn window(&self) -> Arc<WindowLanding> {
         self.stand_at_the_only_remote();
-        let mut place = Place::default();
-        let agent = {
+        let window = {
             let remembered = locked(&self.remembered);
+            let mut place = Place::default();
             place.stand_at_home(remembered.last_chosen(&self.held()).cloned(), &remembered);
-            remembered.agent.clone()
-        };
-        let window = Arc::new(WindowLanding {
-            place: watch::Sender::new(place),
-            agent: watch::Sender::new(agent),
-            shown: watch::Sender::new(LandingOrigin::Nowhere),
-        });
-        {
+            let window = Arc::new(WindowLanding {
+                place: watch::Sender::new(place),
+                agent: watch::Sender::new(remembered.agent.clone()),
+                shown: watch::Sender::new(LandingOrigin::Nowhere),
+            });
             let mut windows = locked(&self.windows);
             windows.retain(|window| window.strong_count() > 0);
             windows.push(Arc::downgrade(&window));
-        }
+            window
+        };
         self.show();
         window
     }
@@ -421,13 +422,10 @@ impl Landings {
             return;
         };
         let only = &only.remote.fingerprint;
-        let remembered = {
-            let mut remembered = locked(&self.remembered);
-            if remembered.last_chosen(&held).is_none() {
-                remembered.remotes.push(only.clone());
-            }
-            remembered.clone()
-        };
+        let mut remembered = locked(&self.remembered);
+        if remembered.last_chosen(&held).is_none() {
+            remembered.remotes.push(only.clone());
+        }
         for window in self.windows() {
             window.place.send_if_modified(|place| {
                 let nowhere = place.remote.is_none();
@@ -437,6 +435,7 @@ impl Landings {
                 nowhere
             });
         }
+        drop(remembered);
         self.show();
     }
 
@@ -456,13 +455,20 @@ impl Landings {
     /// Moves `window`'s Landing to the Remote `remote`, as its reader chose,
     /// to find a Workspace of it to stand in: one of the Repository `leaving`,
     /// which it leaves, before any other. One already there stays as it is.
+    /// Answers whether it did: nothing moves, nor is remembered, where the
+    /// Remote is held no more.
+    #[must_use]
     pub fn choose_remote(
         &self,
         window: &WindowLanding,
         remote: &str,
         leaving: Option<RepositoryAddress>,
-    ) {
-        locked(&self.remembered).choose_remote(remote);
+    ) -> bool {
+        let mut remembered = locked(&self.remembered);
+        if find(&self.held(), remote).is_none() {
+            return false;
+        }
+        remembered.choose_remote(remote);
         window.place.send_modify(|place| {
             if place.remote.as_deref() == Some(remote) {
                 place.asking = None;
@@ -476,17 +482,31 @@ impl Landings {
             };
             place.stand(Some(remote.to_owned()), None, way);
         });
+        drop(remembered);
         self.show();
+        true
     }
 
     /// Stands `window`'s Landing in `workspace` of the Remote `remote`, as its
-    /// reader chose.
-    pub fn choose_workspace(&self, window: &WindowLanding, remote: &str, workspace: LandingPlace) {
-        locked(&self.remembered).choose_workspace(remote, workspace.clone());
+    /// reader chose. Answers whether it did, as [`Self::choose_remote`] does.
+    #[must_use]
+    pub fn choose_workspace(
+        &self,
+        window: &WindowLanding,
+        remote: &str,
+        workspace: LandingPlace,
+    ) -> bool {
+        let mut remembered = locked(&self.remembered);
+        if find(&self.held(), remote).is_none() {
+            return false;
+        }
+        remembered.choose_workspace(remote, workspace.clone());
         window.place.send_modify(|place| {
             place.stand(Some(remote.to_owned()), Some(workspace), Way::Home);
         });
+        drop(remembered);
         self.show();
+        true
     }
 
     /// Has `window`'s Landing begin Sessions with `agent`, as its reader
@@ -506,12 +526,9 @@ impl Landings {
     /// stood there goes to the Remote last chosen that is still held, or to
     /// none, and no other moves.
     pub fn leave(&self, remote: &str) {
+        let mut remembered = locked(&self.remembered);
         let held = self.held();
-        let remembered = {
-            let mut remembered = locked(&self.remembered);
-            remembered.forget(remote);
-            remembered.clone()
-        };
+        remembered.forget(remote);
         let next = remembered.last_chosen(&held);
         for window in self.windows() {
             window.place.send_if_modified(|place| {
@@ -529,6 +546,7 @@ impl Landings {
                 stood_there
             });
         }
+        drop(remembered);
         self.stand_at_the_only_remote();
         self.show();
     }
@@ -552,14 +570,15 @@ impl Landings {
     /// names, held or not, by its key's fingerprint, where it can be read.
     pub fn restore(&self, window: &WindowLanding, kept: &str) -> Option<String> {
         let kept = serde_json::from_str::<Kept>(kept).ok()?;
+        let remembered = locked(&self.remembered);
         if find(&self.held(), &kept.remote).is_some() {
-            let remembered = self.remembered();
             window.place.send_modify(|place| match kept.workspace {
                 Some(workspace) => {
                     place.stand(Some(kept.remote.clone()), Some(workspace), Way::Home);
                 }
                 None => place.stand_at_home(Some(kept.remote.clone()), &remembered),
             });
+            drop(remembered);
             self.show();
         }
         Some(kept.remote)
