@@ -4,21 +4,24 @@
 //!
 //! Matching and ranking live in `shaman_client_model::completion` (ADR-0084):
 //! - `/word` as the whole draft (single line, no whitespace, caret at end)
-//!   offers at most [`AUTOCOMPLETE_LIMIT`] Slash Commands via
+//!   offers every matching Slash Command via
 //!   [`command_matches_for_on`] for [`ClientKind::Desktop`], omitting the seven
 //!   TUI-only commands.
-//! - `$word` at the start of a token offers at most [`AUTOCOMPLETE_LIMIT`]
-//!   Skills via [`skill_completion`], alongside disabled (at provider limit),
+//! - `$word` at the start of a token offers every matching
+//!   Skill via [`skill_completion`], alongside disabled (at provider limit),
 //!   stale, and catalog status rows.
 //!
 //! The list renders inside a zero-height holder directly above `composer-box`,
 //! pinned flush to its top edge and exact width, squaring the corners the two
 //! share and fading in where it stands (`Transition::opacity().enter_in_instant()`),
 //! so the Transcript, the field, the agent reading, and the button never move.
-//! In a short window it clamps its height below the band and scrolls.
+//! It shows at most [`COMPLETION_ROWS`] rows, fewer in a short window where its
+//! height clamps below the band, and scrolls to the rest.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use rune::{Cursor, El, GrowthSpec, Mark, MarkRange, Transition, Tx, col, el, row, text};
 use rune_kit::popover::fit_scroll;
@@ -29,8 +32,8 @@ use shaman_client_model::commands::{
     SemanticCommandId, descriptor, slash_command_invocation_on, tui_command_unavailable_message,
 };
 use shaman_client_model::completion::{
-    AUTOCOMPLETE_LIMIT, SkillCompletion, command_matches_for_on, reference_trigger,
-    skill_completion, skill_trigger, slash_trigger,
+    COMPLETION_ROWS, SkillCompletion, command_matches_for_on, reference_trigger, skill_completion,
+    skill_trigger, slash_trigger,
 };
 use shaman_client_model::text_binding::BindingKind;
 use shaman_client_model::{
@@ -170,9 +173,20 @@ pub(crate) struct CompletionMode {
     pub(crate) message: Option<String>,
 }
 
+impl CompletionCandidate {
+    fn row_key(&self) -> String {
+        match self {
+            Self::Command(id) => command_row_key(*id),
+            Self::Model(item) => model_row_key(item),
+            Self::Skill(skill) => skill_row_key(&skill.id),
+            Self::Reference(target) => reference_row_key(target),
+        }
+    }
+}
+
 impl CompletionMode {
     fn has_list(&self) -> bool {
-        !self.candidates.is_empty() || !self.disabled.is_empty() || !self.stale.is_empty()
+        self.row_count() > 0
     }
 
     fn has_rows(&self) -> bool {
@@ -200,11 +214,32 @@ impl CompletionMode {
     }
 
     fn active_row_key(&self) -> Option<String> {
-        match self.candidates.get(self.selected)? {
-            CompletionCandidate::Command(id) => Some(command_row_key(*id)),
-            CompletionCandidate::Model(item) => Some(model_row_key(item)),
-            CompletionCandidate::Skill(skill) => Some(skill_row_key(&skill.id)),
-            CompletionCandidate::Reference(target) => Some(reference_row_key(target)),
+        self.candidates
+            .get(self.selected)
+            .map(CompletionCandidate::row_key)
+    }
+
+    /// Every row of the list: the candidates, then the Skills out of reach.
+    fn row_count(&self) -> usize {
+        self.candidates.len() + self.disabled.len() + self.stale.len()
+    }
+
+    /// The Skill out of reach on row `index`, which stands after the
+    /// candidates, and how it is drawn.
+    fn passive_skill(&self, index: usize) -> Option<(&SkillDescriptor, SkillRowKind)> {
+        let index = index.checked_sub(self.candidates.len())?;
+        match index.checked_sub(self.disabled.len()) {
+            None => Some((&self.disabled[index], SkillRowKind::Disabled)),
+            Some(index) => Some((self.stale.get(index)?, SkillRowKind::Stale)),
+        }
+    }
+
+    fn row_key(&self, index: usize) -> String {
+        match self.candidates.get(index) {
+            Some(candidate) => candidate.row_key(),
+            None => self
+                .passive_skill(index)
+                .map_or_else(String::new, |(skill, _)| skill_row_key(&skill.id)),
         }
     }
 
@@ -399,7 +434,6 @@ impl ComposerCompletion {
         let candidates: Vec<_> = model
             .reference_completions(query)
             .into_iter()
-            .take(AUTOCOMPLETE_LIMIT)
             .map(CompletionCandidate::Reference)
             .collect();
         let previous = self.mode.as_ref().filter(|mode| {
@@ -1005,7 +1039,7 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
         CompletionKind::References => "Issues and pull requests",
     };
 
-    let row_count = mode.candidates.len() + mode.disabled.len() + mode.stale.len();
+    let row_count = mode.row_count();
     let has_message = mode.message.is_some();
     let message_h = if has_message { row_h } else { 0.0 };
 
@@ -1022,7 +1056,7 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     } else {
         (window.viewport[1] - BAND - 120.0).max(row_h + LIST_PAD * 2.0 + message_h)
     };
-    let max_natural_list_h = AUTOCOMPLETE_LIMIT as f32 * row_h;
+    let max_natural_list_h = COMPLETION_ROWS as f32 * row_h;
     let available_list_h = (available_panel_h - LIST_PAD * 2.0 - message_h)
         .min(max_natural_list_h)
         .max(row_h);
@@ -1048,60 +1082,26 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
         // `Tx::scroll_into_view_in` instead; goes away once Rune suppresses
         // `reveal_selected` on pointer-motion selection (or distinguishes
         // pointer-moved hover from layout-induced hover).
-        let mut virtual_rows = col()
+        let (keyed, row_kit) = (Rc::new(mode.clone()), kit.clone());
+        let listed = Rc::clone(&keyed);
+        let virtual_rows = col()
             .key("composer-completion-rows")
             .w_full()
             .growth(GrowthSpec::default())
-            .virtualize(row_h);
-
-        for (index, candidate) in mode.candidates.iter().enumerate() {
-            let is_active = index == mode.selected;
-            let layout = RowLayout {
-                position: index + 1,
-                total: row_count,
-                height: row_h,
-                radius: row_r,
-            };
-            let row_el = match candidate {
-                CompletionCandidate::Command(id) => {
-                    command_row(window, *id, index, is_active, layout, kit)
-                }
-                CompletionCandidate::Reference(target) => {
-                    reference_row(target, index, is_active, layout, kit)
-                }
-                CompletionCandidate::Model(item) => model_row(item, index, is_active, layout, kit),
-                CompletionCandidate::Skill(skill) => skill_row(
-                    skill,
-                    SkillRowKind::Offered { index, is_active },
-                    layout,
-                    kit,
-                ),
-            };
-            virtual_rows = virtual_rows.child(row_el);
-        }
-
-        let mut offset = mode.candidates.len();
-        for skill in &mode.disabled {
-            offset += 1;
-            let layout = RowLayout {
-                position: offset,
-                total: row_count,
-                height: row_h,
-                radius: row_r,
-            };
-            virtual_rows =
-                virtual_rows.child(skill_row(skill, SkillRowKind::Disabled, layout, kit));
-        }
-        for skill in &mode.stale {
-            offset += 1;
-            let layout = RowLayout {
-                position: offset,
-                total: row_count,
-                height: row_h,
-                radius: row_r,
-            };
-            virtual_rows = virtual_rows.child(skill_row(skill, SkillRowKind::Stale, layout, kit));
-        }
+            .virtual_rows(
+                row_count,
+                row_h,
+                move |_: &Window, index| Cow::Owned(keyed.row_key(index)),
+                move |window: &Window, index| {
+                    let layout = RowLayout {
+                        position: index + 1,
+                        total: row_count,
+                        height: row_h,
+                        radius: row_r,
+                    };
+                    list_row(window, &listed, index, layout, &row_kit)
+                },
+            );
 
         let natural_list_h = row_count as f32 * row_h;
         let viewport_h = natural_list_h.min(available_list_h);
@@ -1156,6 +1156,35 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     }
 
     content
+}
+
+/// Draws row `index` of the list `mode` holds.
+fn list_row(
+    window: &Window,
+    mode: &CompletionMode,
+    index: usize,
+    layout: RowLayout,
+    kit: &Kit,
+) -> El {
+    let is_active = index == mode.selected;
+    match mode.candidates.get(index) {
+        Some(CompletionCandidate::Command(id)) => {
+            command_row(window, *id, index, is_active, layout, kit)
+        }
+        Some(CompletionCandidate::Reference(target)) => {
+            reference_row(target, index, is_active, layout, kit)
+        }
+        Some(CompletionCandidate::Model(item)) => model_row(item, index, is_active, layout, kit),
+        Some(CompletionCandidate::Skill(skill)) => skill_row(
+            skill,
+            SkillRowKind::Offered { index, is_active },
+            layout,
+            kit,
+        ),
+        None => mode
+            .passive_skill(index)
+            .map_or_else(el, |(skill, kind)| skill_row(skill, kind, layout, kit)),
+    }
 }
 
 /// Binds pointer selection and activation for a selectable completion row.

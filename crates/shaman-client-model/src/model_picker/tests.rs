@@ -2325,6 +2325,28 @@ fn model_mentions_keep_provider_identity_and_highlight_as_machines_answer() {
 }
 
 #[test]
+fn model_mentions_offer_every_match_and_leave_a_highlight_far_down_in_its_place() {
+    use crate::events::ManagedEvent;
+    let mut client = fixtures::model();
+    let mut catalog = fresh_all_providers_catalog(None, None, None);
+    catalog.providers[0].models = (0..15)
+        .map(|index| {
+            let mut model = codex_model();
+            model.id = ModelId::new(format!("many-{index:02}"));
+            model.display_name = format!("Many {index:02}");
+            model
+        })
+        .collect();
+    fixtures::own_lifecycle(&mut client, ManagedEvent::ModelCatalog(catalog));
+
+    let rows = client.model_mentions("many", None);
+    assert_eq!(rows.offered.len(), 15);
+    let held = client.model_mentions("many", Some(&rows.offered[12].key));
+    assert_eq!(held.selected, 12);
+    assert_eq!(held.offered, rows.offered, "the order holds");
+}
+
+#[test]
 fn model_mention_labels_follow_catalog_names_without_options_or_a_machine() {
     use crate::events::ManagedEvent;
     let mut client = fixtures::model();

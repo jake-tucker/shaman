@@ -18,24 +18,31 @@ fn offered(query: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// The commands `query`'s list opens on, before it is scrolled.
+fn opening(query: &str) -> Vec<&'static str> {
+    let mut names = offered(query);
+    names.truncate(COMPLETION_ROWS);
+    names
+}
+
 #[test]
 fn the_slash_list_ranks_as_it_always_has() {
     assert_eq!(
-        offered(""),
+        opening(""),
         [
             "aside", "browse", "compact", "context", "exit", "models", "new", "options", "connect",
             "pair"
         ]
     );
     assert_eq!(
-        offered("s"),
+        opening("s"),
         [
             "serve", "settle", "sidebar", "sessions", "settings", "sidekick", "issues", "context",
             "metrics", "update"
         ]
     );
     assert_eq!(
-        offered("mo"),
+        opening("mo"),
         [
             "models",
             "move",
@@ -50,18 +57,18 @@ fn the_slash_list_ranks_as_it_always_has() {
         ]
     );
     assert_eq!(
-        offered("se"),
+        opening("se"),
         [
             "serve", "settle", "sessions", "settings", "themes", "models", "links", "unsettle",
             "browse", "exit"
         ]
     );
     assert_eq!(
-        offered("comp"),
+        opening("comp"),
         ["compact", "new", "commit-push", "commit-push-pr", "options"]
     );
     assert_eq!(
-        offered("pa"),
+        opening("pa"),
         [
             "pair",
             "compact",
@@ -76,24 +83,26 @@ fn the_slash_list_ranks_as_it_always_has() {
         ]
     );
     assert_eq!(
-        offered("x"),
+        opening("x"),
         ["exit", "export-visual", "context", "worktree", "compact"]
     );
-    assert_eq!(offered("export"), ["export-visual"]);
-    assert_eq!(offered("exit"), ["exit", "worktree", "export-visual"]);
-    assert_eq!(offered("approvals"), ["posture"], "found by its alias");
-    assert!(offered("zzzz").is_empty());
+    assert_eq!(opening("export"), ["export-visual"]);
+    assert_eq!(opening("exit"), ["exit", "worktree", "export-visual"]);
+    assert_eq!(opening("approvals"), ["posture"], "found by its alias");
+    assert!(opening("zzzz").is_empty());
 }
 
 #[test]
-fn an_empty_slash_list_offers_at_most_the_limit_with_pairing_inside_it() {
+fn an_empty_slash_list_offers_every_command_and_opens_with_pairing_in_view() {
     let empty = offered("");
-    assert_eq!(empty.len(), AUTOCOMPLETE_LIMIT);
-    // Onboarding, the metrics view and `/move` wait past the window, each
-    // just after the one it follows, so none pushes Pairing out of it.
-    assert!(!empty.contains(&"onboarding"));
-    assert!(!empty.contains(&"metrics"));
-    assert!(!empty.contains(&"move"));
+    let (opening, rest) = empty.split_at(COMPLETION_ROWS);
+    // Onboarding, the metrics view and `/move` wait past the rows the list
+    // opens on, each just after the one it follows, so none pushes Pairing
+    // out of them.
+    assert!(opening.contains(&"pair"));
+    for later in ["onboarding", "metrics", "move"] {
+        assert!(rest.contains(&later), "{later}: {rest:?}");
+    }
 }
 
 #[test]
@@ -291,15 +300,16 @@ fn a_draft_at_its_providers_limit_is_offered_only_the_skills_it_already_invokes(
 }
 
 #[test]
-fn a_skill_completion_offers_at_most_the_limit() {
+fn a_skill_completion_offers_every_match_past_the_rows_shown_at_once() {
     let mut many = catalog(SkillCatalogStatus::Fresh { warning: None }, None);
-    many.skills = (0..AUTOCOMPLETE_LIMIT + 3)
+    many.skills = (0..COMPLETION_ROWS + 3)
         .map(|index| skill(&format!("skill-{index:02}"), "A skill"))
         .collect();
 
     let completion = skill_completion("skill", Some(&many), &HashSet::new());
-    assert_eq!(completion.offered.len(), AUTOCOMPLETE_LIMIT);
+    assert_eq!(completion.offered.len(), COMPLETION_ROWS + 3);
     assert_eq!(completion.offered[0].name, "skill-00");
+    assert_eq!(completion.offered[COMPLETION_ROWS + 2].name, "skill-12");
 }
 
 #[test]

@@ -18,6 +18,7 @@ use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
 use shaman_client_model::client::RowBadge;
+use shaman_client_model::completion::COMPLETION_ROWS;
 use shaman_client_model::header::SessionHeader;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::remote_access::{Barred, RemoteAccess};
@@ -236,7 +237,7 @@ pub(super) fn render_with_slots(
     state.theme_picker.targets().forget();
     state.model_picker.list().forget_placement();
     state.session_picker.targets().forget();
-    state.composer_completion.targets().forget();
+    state.composer_completion.forget_frame();
     state.transcript_references.forget();
     state.approval_posture_picker.targets().forget();
     state.worktree_picker.targets.forget();
@@ -6992,27 +6993,32 @@ fn render_composer_completion(
     {
         return;
     }
-    let row_count = state.composer_completion.rows().len() as u16;
-    let ComposerDock { area, bordered } = ComposerDock::over(frame, composer_area, row_count);
-    let row_capacity = area.height.saturating_sub(if bordered { 2 } else { 0 });
+    let completion = &state.composer_completion;
+    let listed_rows = completion.rows().len();
+    let message = completion.message();
+    let desired_rows = listed_rows.min(COMPLETION_ROWS) + usize::from(message.is_some());
+    let ComposerDock { area, bordered } =
+        ComposerDock::over(frame, composer_area, desired_rows as u16);
+    let content_height = usize::from(area.height.saturating_sub(if bordered { 2 } else { 0 }));
+    // What the catalog has to say stands beneath the list however far that
+    // scrolls, giving way only where there is room for one row of the list.
+    let message = message.filter(|_| listed_rows == 0 || content_height > 1);
+    let row_capacity = content_height - usize::from(message.is_some()).min(content_height);
     let content_width = area.width.saturating_sub(if bordered { 2 } else { 0 });
     let inner = if bordered {
         area.inner(ratatui::layout::Margin::new(1, 1))
     } else {
         area
     };
-    let rows = state
-        .composer_completion
-        .visible_rows(usize::from(row_capacity))
+    let mut rows = completion
+        .visible_rows(row_capacity)
         .into_iter()
         .enumerate()
         .map(|(offset, shown)| {
             if let Some(candidate) = shown.candidate {
-                state.composer_completion.targets().record_row(
-                    inner,
-                    inner.y + offset as u16,
-                    candidate,
-                );
+                completion
+                    .targets()
+                    .record_row(inner, inner.y + offset as u16, candidate);
             }
             completion_row_line(
                 shown.row,
@@ -7024,15 +7030,23 @@ fn render_composer_completion(
             )
         })
         .collect::<Vec<_>>();
-    let paragraph = if bordered {
-        Paragraph::new(rows).block(titled_overlay_block(
-            state.composer_completion.title(),
+    rows.extend(message.map(|message| {
+        completion_row_line(
+            CompletionRow::Message(message),
+            false,
+            usize::from(content_width),
+            true,
+            state,
             theme,
-        ))
+        )
+    }));
+    let paragraph = if bordered {
+        Paragraph::new(rows).block(titled_overlay_block(completion.title(row_capacity), theme))
     } else {
         Paragraph::new(rows).style(theme.surface.overlay)
     };
     clear_over(frame, state, area);
+    completion.record_area(area);
     frame.render_widget(paragraph, area);
     record_overlay_selection(frame, state, area, SelectionSurface::Completions, bordered);
 }
@@ -7103,8 +7117,7 @@ fn render_split_composer_completion(
         .max()
         .unwrap_or_default();
     let message_rows = usize::from(completion.message().is_some());
-    let listed_rows = rows.len() - message_rows;
-    let desired_rows = u16::try_from(listed_rows.max(pane_rows) + message_rows).unwrap_or(u16::MAX);
+    let desired_rows = (rows.len().min(COMPLETION_ROWS).max(pane_rows) + message_rows) as u16;
     let ComposerDock { area, bordered } =
         ComposerDock::spanning(frame, composer_area, width, desired_rows);
     let (split, message_area) = split(area);
@@ -7113,7 +7126,7 @@ fn render_split_composer_completion(
     }
     let list_width = usize::from(split.list.width);
     let lines = completion
-        .visible_listed_rows(usize::from(split.list.height))
+        .visible_rows(usize::from(split.list.height))
         .into_iter()
         .enumerate()
         .map(|(offset, shown)| {
@@ -7130,7 +7143,9 @@ fn render_split_composer_completion(
     let mut pane = selected.pane;
     pane.fit(usize::from(split.pane_content().height), theme);
     clear_over(frame, state, area);
-    frame.render_widget(titled_overlay_block(completion.title(), theme), area);
+    completion.record_area(area);
+    let title = completion.title(usize::from(split.list.height));
+    frame.render_widget(titled_overlay_block(title, theme), area);
     frame.render_widget(Paragraph::new(lines), split.list);
     split.draw_pane(frame, pane.lines, false, theme);
     if let Some(message) = completion.message() {

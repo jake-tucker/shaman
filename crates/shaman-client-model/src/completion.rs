@@ -14,8 +14,9 @@ use crate::{
     text_binding::skill_invocation_can_start,
 };
 
-/// The most candidates a completion offers at once.
-pub const AUTOCOMPLETE_LIMIT: usize = 10;
+/// The most rows a completion's list shows at once. Every match is offered,
+/// and a list longer than this scrolls.
+pub const COMPLETION_ROWS: usize = 10;
 
 /// The slash command name a draft is completing, and the span a chosen
 /// command replaces: a draft that is `/` and a word of no whitespace, all on
@@ -29,17 +30,17 @@ pub fn slash_trigger(text: &str, cursor: usize) -> Option<(&str, Range<usize>)> 
 }
 
 /// The commands a slash command's completion offers for `query` in the TUI,
-/// best first and at most [`AUTOCOMPLETE_LIMIT`] of them: each command the TUI
-/// offers with a slash command, ranked by its name, then its aliases, its title
-/// and its description, a name before an alias before the words.
+/// best first: each command the TUI offers with a slash command, ranked by its
+/// name, then its aliases, its title and its description, a name before an
+/// alias before the words.
 pub fn command_matches(query: &str) -> Vec<SemanticCommandId> {
     command_matches_for(ClientKind::Tui, query)
 }
 
 /// The commands a slash command's completion offers for `query` in `client`,
-/// best first and at most [`AUTOCOMPLETE_LIMIT`] of them: leaves out commands
-/// belonging solely to the other Client (such as the TUI's own commands in the
-/// desktop app) and commands gated to another platform.
+/// best first: leaves out commands belonging solely to the other Client (such
+/// as the TUI's own commands in the desktop app) and commands gated to another
+/// platform.
 pub fn command_matches_for(client: ClientKind, query: &str) -> Vec<SemanticCommandId> {
     command_matches_for_on(client, crate::chord::Platform::current(), query)
 }
@@ -153,11 +154,7 @@ pub fn command_matches_for_on(
             matches.insert(after, command);
         }
     }
-    matches
-        .into_iter()
-        .take(AUTOCOMPLETE_LIMIT)
-        .map(|(_, _, _, id)| id)
-        .collect()
+    matches.into_iter().map(|(_, _, _, id)| id).collect()
 }
 
 /// The current shorthand, including any repository qualifier. It remains
@@ -297,8 +294,8 @@ pub fn skill_completion(
     }
 }
 
-/// The Skills of `catalog` matching `query`, best first and at most
-/// [`AUTOCOMPLETE_LIMIT`] of them, by name before description.
+/// The Skills of `catalog` matching `query`, best first, by name before
+/// description.
 fn skill_matches(query: &str, catalog: &SkillCatalog) -> Vec<SkillDescriptor> {
     let mut matches = catalog
         .skills
@@ -324,7 +321,6 @@ fn skill_matches(query: &str, catalog: &SkillCatalog) -> Vec<SkillDescriptor> {
     });
     matches
         .into_iter()
-        .take(AUTOCOMPLETE_LIMIT)
         .map(|(_, _, _, skill)| skill.clone())
         .collect()
 }

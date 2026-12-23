@@ -4,13 +4,13 @@
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::commands::{SemanticCommandId, tui_command_unavailable_message};
-use shaman_client_model::completion::AUTOCOMPLETE_LIMIT;
+use shaman_client_model::completion::{COMPLETION_ROWS, command_matches_for_on};
 use shaman_client_model::entrance::ClientTransition;
 use shaman_client_runtime::{Ask, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    AdmitPromptRequest, ExecutionDirectory, MessageStatus, Outlook, PromptDelivery, ProviderId,
-    SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogCapabilities, SkillCatalogRequest,
-    SkillCatalogStatus, SkillDescriptor, SkillId, TurnStatus,
+    AdmitPromptRequest, ClientKind, ExecutionDirectory, MessageStatus, Outlook, PromptDelivery,
+    ProviderId, SessionReference, SessionSnapshot, SkillCatalog, SkillCatalogCapabilities,
+    SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, TurnStatus,
 };
 
 use super::completion::{
@@ -191,6 +191,30 @@ fn completion_option_keys(rt: &Runtime<Window>) -> Vec<String> {
         .collect()
 }
 
+/// The option rows standing whole inside the listbox, top to bottom.
+fn options_in_view(rt: &Runtime<Window>) -> Vec<String> {
+    completion_option_keys(rt)
+        .into_iter()
+        .filter(|key| {
+            let row = element(rt, key);
+            row.visible[3] + 0.5 >= row.rect[3]
+        })
+        .collect()
+}
+
+/// The last row of the list every slash command stands in.
+fn last_command(platform: Platform) -> String {
+    command_row_key(
+        *command_matches_for_on(
+            ClientKind::Desktop,
+            crate::chords::chord_platform(platform),
+            "",
+        )
+        .last()
+        .expect("the desktop app offers slash commands"),
+    )
+}
+
 fn active_descendant(rt: &Runtime<Window>) -> Option<String> {
     let tree = rt.accessibility_tree();
     let composer = tree
@@ -206,7 +230,7 @@ fn active_descendant(rt: &Runtime<Window>) -> Option<String> {
 }
 
 #[test]
-fn slash_completions_open_at_most_ten_and_keep_transcript_field_reading_and_button_still() {
+fn slash_completions_show_ten_rows_and_keep_transcript_field_reading_and_button_still() {
     let idle = session("Completions", 3, false);
     let (mut rt, _, _) = open_session(&idle, Platform::Mac);
     let viewport = crate::transcript::viewport_key(&reference(&idle));
@@ -267,7 +291,7 @@ fn slash_completions_open_at_most_ten_and_keep_transcript_field_reading_and_butt
     );
 
     let options = completion_option_keys(&rt);
-    assert_eq!(options.len(), AUTOCOMPLETE_LIMIT);
+    assert_eq!(options_in_view(&rt), options[..COMPLETION_ROWS]);
     assert_eq!(
         active_descendant(&rt).as_deref(),
         Some(options[0].as_str()),
@@ -342,7 +366,6 @@ fn navigation_uses_arrows_everywhere_ctrl_n_p_on_mac_alone_and_esc_stays_shut_in
 
         typed(&mut rt, "/");
         let options = completion_option_keys(&rt);
-        assert_eq!(options.len(), AUTOCOMPLETE_LIMIT, "{name}");
         assert_eq!(active_descendant(&rt).as_deref(), Some(options[0].as_str()));
 
         tap(&mut rt, Key::Down);
@@ -360,7 +383,7 @@ fn navigation_uses_arrows_everywhere_ctrl_n_p_on_mac_alone_and_esc_stays_shut_in
         tap(&mut rt, Key::Up);
         assert_eq!(
             active_descendant(&rt).as_deref(),
-            Some(options[AUTOCOMPLETE_LIMIT - 1].as_str()),
+            Some(last_command(platform).as_str()),
             "{name}: Up wraps to last"
         );
 
@@ -777,7 +800,7 @@ fn unavailable_listed_slash_commands_are_refused_with_the_availability_sentence(
 }
 
 #[test]
-fn skill_completions_respect_ten_limit_provider_cap_loading_and_a11y_roles() {
+fn skill_completions_offer_every_match_and_respect_provider_cap_loading_and_a11y_roles() {
     let idle = session("Caps", 1, false);
     let (mut rt, _, _) = open_session(&idle, Platform::Mac);
 
@@ -792,10 +815,22 @@ fn skill_completions_respect_ten_limit_provider_cap_loading_and_a11y_roles() {
     deliver_skills(&mut rt, many, Some(1));
     assert!(find(&rt, COMPLETION_MESSAGE_KEY).is_none());
     let options = completion_option_keys(&rt);
+    assert_eq!(options_in_view(&rt), options[..COMPLETION_ROWS]);
+
+    // Keying down past the rows in view reaches the rest, and only the last wraps.
+    for _ in 0..11 {
+        tap(&mut rt, Key::Down);
+    }
+    settle(&mut rt);
+    let last = skill_row_key(&SkillId::new("skill:skill-11"));
+    assert_eq!(active_descendant(&rt).as_deref(), Some(last.as_str()));
+    assert_eq!(options_in_view(&rt).last(), Some(&last));
+    tap(&mut rt, Key::Down);
+    settle(&mut rt);
     assert_eq!(
-        options.len(),
-        AUTOCOMPLETE_LIMIT,
-        "at most ten Skills offered"
+        active_descendant(&rt).as_deref(),
+        Some(options[0].as_str()),
+        "past the last Skill the list wraps to its first"
     );
 
     // Accessibility: listbox role on list, option role on rows.
@@ -902,7 +937,7 @@ fn skill_dismissal_stays_shut_in_token_and_pointer_click_takes_completion() {
 fn completion_and_skill_pill_scenes_draw_their_surfaces() {
     let mut rt = crate::testing::Opening::new().open().rt;
     crate::testing::pose(&mut rt, "composer-completions-commands");
-    assert_eq!(completion_option_keys(&rt).len(), AUTOCOMPLETE_LIMIT);
+    assert_eq!(options_in_view(&rt).len(), COMPLETION_ROWS);
 
     crate::testing::pose(&mut rt, "composer-completions-skills");
     assert!(find(&rt, COMPLETION_PANEL_KEY).is_some());
@@ -1310,15 +1345,14 @@ fn short_window_keyboard_navigation_reveals_selection_while_pointer_move_does_no
     typed(&mut rt, "/");
     settle(&mut rt);
     let options = completion_option_keys(&rt);
-    assert_eq!(options.len(), AUTOCOMPLETE_LIMIT);
     let list_rect = rect(&rt, COMPLETION_LIST_KEY);
 
     // Up wraps to the last option and reveals it inside the listbox viewport.
     tap(&mut rt, Key::Up);
     settle(&mut rt);
-    let last_key = options.last().expect("at least one option");
+    let last_key = last_command(Platform::Mac);
     assert_eq!(active_descendant(&rt).as_deref(), Some(last_key.as_str()));
-    let last_el = element(&rt, last_key);
+    let last_el = element(&rt, &last_key);
     assert!(
         last_el.visible[3] > 0.0,
         "wrapped last option must be scrolled into view: visible={:?} list={list_rect:?}",

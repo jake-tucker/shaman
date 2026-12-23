@@ -4,7 +4,7 @@
 //! model's ([`shaman_client_model::completion`]); which is selected, what
 //! was dismissed, and the window the rows are shown through are the TUI's.
 
-use std::{collections::HashSet, ops::Range};
+use std::{cell::Cell, collections::HashSet, ops::Range};
 
 use shaman_client_model::completion::{SkillCompletion, skill_completion, skill_trigger};
 
@@ -17,11 +17,12 @@ use shaman_client_model::{
 use super::commands::{
     SemanticCommandDescriptor, SemanticCommandId, command_matches_for_on, descriptor, slash_trigger,
 };
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 
 use super::{
     list_window::{ListWindow, WindowEntry},
     pointer_targets::PointerTargets,
+    state::ScrollDirection,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,28 +186,19 @@ impl CompletionMode {
         }
     }
 
-    fn title(&self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self.kind {
-            CompletionKind::Commands => " Commands ",
-            CompletionKind::Insertion => " Completion ",
-            CompletionKind::Skills => " Skills ",
-            CompletionKind::References => " Issues and pull requests · Tab to insert ",
-            CompletionKind::Models => " Models ",
+            CompletionKind::Commands => "Commands",
+            CompletionKind::Insertion => "Completion",
+            CompletionKind::Skills => "Skills",
+            CompletionKind::References => "Issues and pull requests",
+            CompletionKind::Models => "Models",
         }
     }
 
+    /// Every row of the list, which is not what the catalog has to say beside
+    /// it: that is [`Self::message`].
     fn rows(&self) -> Vec<(bool, CompletionRow<'_>)> {
-        let mut rows = self.listed_rows();
-        rows.extend(
-            self.message
-                .as_deref()
-                .map(|message| (false, CompletionRow::Message(message))),
-        );
-        rows
-    }
-
-    /// The rows short of what the catalog has to say.
-    fn listed_rows(&self) -> Vec<(bool, CompletionRow<'_>)> {
         let mut rows = self
             .candidates
             .iter()
@@ -288,6 +280,8 @@ pub(super) struct ComposerCompletion {
     /// Where the last frame drew each candidate's row, by its place among
     /// the candidates.
     targets: PointerTargets<usize>,
+    /// The box the last frame drew the list in, empty where it drew none.
+    area: Cell<Rect>,
 }
 
 impl ComposerCompletion {
@@ -305,7 +299,6 @@ impl ComposerCompletion {
         let trigger = CompletionTrigger::new(query, replacement);
         let candidates = candidates(&trigger.query)
             .into_iter()
-            .take(10)
             .map(CompletionCandidate::Reference)
             .collect::<Vec<_>>();
         if self.mode.as_ref().is_some_and(|mode| {
@@ -464,7 +457,7 @@ impl ComposerCompletion {
     pub(super) fn is_visible(&self) -> bool {
         self.mode
             .as_ref()
-            .is_some_and(|mode| !mode.rows().is_empty())
+            .is_some_and(|mode| mode.message.is_some() || !mode.rows().is_empty())
     }
 
     pub(super) fn is_skill_completion(&self) -> bool {
@@ -493,6 +486,41 @@ impl ComposerCompletion {
         }
     }
 
+    /// Gives up where the last frame drew the list.
+    pub(super) fn forget_frame(&self) {
+        self.targets.forget();
+        self.area.set(Rect::default());
+    }
+
+    /// Notes the box this frame draws the list in.
+    pub(super) fn record_area(&self, area: Rect) {
+        self.area.set(area);
+    }
+
+    /// Answers one step of the wheel over the list, saying whether it was over
+    /// it. The wheel moves the window alone: what is selected stays selected
+    /// until the pointer moves onto a row or the keys move on.
+    pub(super) fn wheel_at(
+        &mut self,
+        position: Position,
+        direction: ScrollDirection,
+        lines: usize,
+    ) -> bool {
+        if !self.area.get().contains(position) {
+            return false;
+        }
+        let furthest = self.rows().len().saturating_sub(self.window.capacity());
+        let first = self.window.first();
+        let moved = match direction {
+            ScrollDirection::Up => first.saturating_sub(lines),
+            ScrollDirection::Down => first.saturating_add(lines).min(furthest),
+        };
+        if moved != first {
+            self.window.scroll_to(moved);
+        }
+        true
+    }
+
     /// Where the last frame drew each candidate's row.
     pub(super) fn targets(&self) -> &PointerTargets<usize> {
         &self.targets
@@ -515,12 +543,25 @@ impl ComposerCompletion {
         }
     }
 
-    pub(super) fn title(&self) -> &'static str {
-        self.mode
-            .as_ref()
-            .map_or(" Completion ", CompletionMode::title)
+    /// The title of a popup showing `capacity` rows at once, which says how
+    /// far down the candidates the selection stands where there are more of
+    /// them than that.
+    pub(super) fn title(&self, capacity: usize) -> String {
+        let Some(mode) = self.mode.as_ref() else {
+            return String::new();
+        };
+        let mut title = format!(" {} ", mode.name());
+        let candidates = mode.candidates.len();
+        if candidates > capacity {
+            title.push_str(&format!("{}/{candidates} ", mode.selected + 1));
+        }
+        if mode.kind == CompletionKind::References {
+            title.push_str("· Tab to insert ");
+        }
+        title
     }
 
+    /// Every row of the list, shown or not.
     pub(super) fn rows(&self) -> Vec<(bool, CompletionRow<'_>)> {
         self.mode
             .as_ref()
@@ -529,36 +570,9 @@ impl ComposerCompletion {
 
     /// The rows the popup's window shows, each a candidate's by its place
     /// among them. Only a candidate can be chosen, so the rows standing after
-    /// them — Skills out of reach, and what the catalog has to say — are ones
-    /// the keys never stand on.
+    /// them — Skills out of reach — are ones the keys never stand on.
     pub(super) fn visible_rows(&self, capacity: usize) -> Vec<ShownCompletion<'_>> {
-        self.window_over(self.rows(), capacity)
-    }
-
-    /// [`Self::visible_rows`] short of what the catalog has to say, for a
-    /// popup that says it apart from the list.
-    pub(super) fn visible_listed_rows(&self, capacity: usize) -> Vec<ShownCompletion<'_>> {
-        self.window_over(
-            self.mode
-                .as_ref()
-                .map_or_else(Vec::new, CompletionMode::listed_rows),
-            capacity,
-        )
-    }
-
-    /// What the catalog has to say beside the rows: that it is loading or
-    /// refreshing, or why it could not be read.
-    pub(super) fn message(&self) -> Option<&str> {
-        self.mode.as_ref()?.message.as_deref()
-    }
-
-    /// The run of `rows` the window shows in `capacity` rows, following the
-    /// selected candidate.
-    fn window_over<'a>(
-        &self,
-        rows: Vec<(bool, CompletionRow<'a>)>,
-        capacity: usize,
-    ) -> Vec<ShownCompletion<'a>> {
+        let rows = self.rows();
         let candidates = self.mode.as_ref().map_or(0, |mode| mode.candidates.len());
         let entries = (0..rows.len())
             .map(|index| {
@@ -581,6 +595,12 @@ impl ComposerCompletion {
                 row,
             })
             .collect()
+    }
+
+    /// What the catalog has to say beside the rows: that it is loading or
+    /// refreshing, or why it could not be read.
+    pub(super) fn message(&self) -> Option<&str> {
+        self.mode.as_ref()?.message.as_deref()
     }
 
     fn hide(&mut self) {

@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 pub const COMPOSER_REFERENCES_PATH: &str = "/v1/composer/references";
 
+/// The most issues and pull requests one search suggests, which is as many as
+/// a Server asks its forge for at once.
+pub const MOST_REFERENCE_SUGGESTIONS: usize = 30;
+
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReferenceSearchRequest {

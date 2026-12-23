@@ -126,6 +126,27 @@ async fn recent_open_issues_and_prs_share_the_upstream_scope() {
 }
 
 #[tokio::test]
+async fn a_search_suggests_every_result_github_was_asked_for() {
+    let fake = FakeGithub::start(Flavor::DotCom).await;
+    let nodes: Vec<_> = (1..=30)
+        .map(|number| {
+            json!({
+                "__typename": "Issue", "title": "Bug", "number": number,
+                "state": "OPEN", "repository": {"nameWithOwner": "acme/app"}
+            })
+        })
+        .collect();
+    fake.on_graphql(FakeResponse::graphql_data(
+        json!({"search": {"nodes": nodes}}),
+    ));
+    let result = suggestions(&fake, "#").await;
+    assert_eq!(result["entries"].as_array().unwrap().len(), 30);
+    let requests = fake.graphql_requests();
+    assert_eq!(requests.len(), 1, "one search answers them all");
+    assert_eq!(requests[0].variables["first"], 30);
+}
+
+#[tokio::test]
 async fn a_qualified_exact_number_precedes_open_then_closed_title_matches() {
     let fake = FakeGithub::start(Flavor::DotCom).await;
     fake.on_graphql_request(|request| {

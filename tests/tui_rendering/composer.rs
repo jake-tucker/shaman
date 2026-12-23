@@ -4013,3 +4013,156 @@ fn model_mention_completion_edits_one_unit_then_submits_only_the_reference() {
     assert_eq!(created.prompt.text, "Ask model:copilot/opus-4 please");
     assert!(created.prompt.skill_invocations.is_empty());
 }
+
+/// `count` Skills named in the order a completion lists them.
+fn numbered_skills(count: usize) -> Vec<SkillDescriptor> {
+    (1..=count)
+        .map(|index| SkillDescriptor {
+            id: SkillId::new(format!("skill-{index:02}-id")),
+            name: format!("skill-{index:02}"),
+            description: "Listed".to_owned(),
+            scope: None,
+        })
+        .collect()
+}
+
+/// The Skills a completion shows on a frame `width` by 40, top to bottom.
+fn listed_skills(application: &Application, width: u16) -> Vec<String> {
+    rendered_application_rows_at(application, width, 40)
+        .iter()
+        .filter_map(|row| {
+            // The list stands left of the pane naming the selected Skill.
+            let at = row.find("$skill-")?;
+            Some(row[at + 1..at + "$skill-00".len()].to_owned())
+        })
+        .collect()
+}
+
+fn press_key(application: &mut Application, code: KeyCode) {
+    application
+        .handle_terminal_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        .expect("press a key");
+}
+
+#[test]
+fn keying_down_a_long_completion_reaches_every_match_before_wrapping() {
+    // Narrow enough for one-line rows, and wide enough for the split pane.
+    for width in [60, 120] {
+        let (_workspace, mut application) = application_with_skills(numbered_skills(25), None);
+        type_terminal_text(&mut application, "$skill");
+
+        let opened = listed_skills(&application, width);
+        assert_eq!(opened.len(), 10, "{width}: {opened:?}");
+        assert_eq!(opened[0], "skill-01");
+        let title = |application: &Application| {
+            rendered_application_rows_at(application, width, 40).join("\n")
+        };
+        assert!(title(&application).contains("Skills 1/25"));
+
+        for _ in 0..10 {
+            press_key(&mut application, KeyCode::Down);
+            title(&application);
+        }
+        let walked = listed_skills(&application, width);
+        assert_eq!(walked.len(), 10, "{width}: {walked:?}");
+        assert!(walked.contains(&"skill-11".to_owned()), "{walked:?}");
+        assert!(!walked.contains(&"skill-01".to_owned()), "{walked:?}");
+        assert!(title(&application).contains("Skills 11/25"));
+
+        for _ in 0..14 {
+            press_key(&mut application, KeyCode::Down);
+        }
+        assert!(title(&application).contains("Skills 25/25"));
+        press_key(&mut application, KeyCode::Down);
+        assert!(title(&application).contains("Skills 1/25"), "the end wraps");
+        press_key(&mut application, KeyCode::Up);
+        press_key(&mut application, KeyCode::Enter);
+        assert!(title(&application).contains("$skill-25"));
+    }
+}
+
+#[test]
+fn a_completion_that_fits_says_no_count() {
+    let (_workspace, mut application) = application_with_skills(numbered_skills(10), None);
+    type_terminal_text(&mut application, "$skill");
+    let drawn = rendered_application_rows_at(&application, 60, 40).join("\n");
+    assert!(drawn.contains(" Skills ─"), "{drawn}");
+}
+
+#[test]
+fn the_wheel_over_a_completion_scrolls_it_and_leaves_the_selection() {
+    let (_workspace, mut application) = application_with_skills(numbered_skills(25), None);
+    type_terminal_text(&mut application, "$skill");
+    let buffer = rendered_application_buffer(&application, 60, 40);
+    let (column, row) = text_position(&buffer, "$skill-05");
+    let wheel = |application: &mut Application, kind, row| {
+        application
+            .handle_terminal_event(InputEvent::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }))
+            .expect("turn the wheel");
+        listed_skills(application, 60)
+    };
+
+    let scrolled = wheel(&mut application, MouseEventKind::ScrollDown, row);
+    assert_ne!(scrolled[0], "skill-01", "{scrolled:?}");
+    assert!(
+        rendered_application_rows_at(&application, 60, 40)
+            .join("\n")
+            .contains("Skills 1/25"),
+        "wheeling chooses nothing"
+    );
+    for _ in 0..20 {
+        wheel(&mut application, MouseEventKind::ScrollDown, row);
+    }
+    let foot = listed_skills(&application, 60);
+    assert_eq!(foot.len(), 10, "{foot:?}");
+    assert_eq!(foot[9], "skill-25");
+    assert_eq!(
+        wheel(&mut application, MouseEventKind::ScrollUp, 0),
+        foot,
+        "the wheel elsewhere leaves the list alone"
+    );
+
+    press_key(&mut application, KeyCode::Down);
+    let revealed = listed_skills(&application, 60);
+    assert!(revealed.contains(&"skill-02".to_owned()), "{revealed:?}");
+}
+
+#[test]
+fn a_catalog_warning_stays_beneath_a_long_list_of_one_line_rows() {
+    let (workspace, mut application) = application_with_skills(numbered_skills(25), None);
+    let request = SkillCatalogRequest {
+        provider: ProviderId::new("codex"),
+        execution_directory: shaman::protocol::ExecutionDirectory {
+            path: workspace.path().to_owned(),
+        },
+    };
+    application
+        .handle_event(ApplicationEvent::SkillsListed {
+            request: request.clone(),
+            catalog: SkillCatalog {
+                provider: request.provider,
+                execution_directory: request.execution_directory,
+                skills: numbered_skills(25),
+                capabilities: SkillCatalogCapabilities {
+                    max_distinct_invocations: None,
+                    supported_deliveries: vec![SkillPromptDelivery::Initial],
+                },
+                status: SkillCatalogStatus::Fresh {
+                    warning: Some("One skill failed to load".to_owned()),
+                },
+            },
+        })
+        .expect("load skill catalog");
+    type_terminal_text(&mut application, "$skill");
+
+    let buffer = rendered_application_buffer(&application, 60, 40);
+    assert_eq!(listed_skills(&application, 60).len(), 10);
+    let (_, last) = text_position(&buffer, "$skill-10");
+    let (_, warning) = text_position(&buffer, "One skill failed to load");
+    assert_eq!(warning, last + 1, "the warning stands beneath the list");
+}

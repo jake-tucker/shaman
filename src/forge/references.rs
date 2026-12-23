@@ -3,13 +3,13 @@ use super::{
     ApiRequest, Forge, ForgeCredential, ForgeError, ForgeHost, ReadCache, TokenScope, cache::ttl,
     hygiene, is_repository_word,
 };
-use crate::protocol::{ComposerReference, ForgeErrorKind};
+use crate::protocol::{ComposerReference, ForgeErrorKind, MOST_REFERENCE_SUGGESTIONS};
 use serde_json::{Value, json};
 
 pub(super) type Cache = ReadCache<(TokenScope, String, u64), Option<ComposerReference>>;
 
-const SEARCH: &str = r#"query ComposerSearch($query:String!) {
- search(type:ISSUE, query:$query, first:30) {
+const SEARCH: &str = r#"query ComposerSearch($query:String!, $first:Int!) {
+ search(type:ISSUE, query:$query, first:$first) {
   nodes {
    __typename
    ... on Issue { number title state repository { nameWithOwner } }
@@ -73,8 +73,12 @@ pub(crate) async fn suggestions(
         }
     };
     let search = forge.graphql(
-        ApiRequest::graphql(host.clone(), SEARCH, json!({"query":query}))
-            .pinned(credential.clone()),
+        ApiRequest::graphql(
+            host.clone(),
+            SEARCH,
+            json!({"query":query, "first":MOST_REFERENCE_SUGGESTIONS}),
+        )
+        .pinned(credential.clone()),
     );
     let (exact, data) = tokio::join!(lookup, search);
     let exact = match exact {
@@ -108,7 +112,7 @@ pub(crate) async fn suggestions(
             entry.state.as_deref() != Some("open"),
         )
     });
-    entries.truncate(10);
+    entries.truncate(MOST_REFERENCE_SUGGESTIONS);
     // Sending a suggestion should not depend on another trip to GitHub.
     // Only reuse metadata we actually read with the same credential.
     for item in &entries {

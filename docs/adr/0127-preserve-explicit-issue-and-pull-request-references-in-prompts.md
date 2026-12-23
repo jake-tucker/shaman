@@ -14,7 +14,7 @@ Searching every repository the server can read would send ordinary typing to unr
 
 Without a recognised primary repository, shorthand stays ordinary text and offers no suggestions. A direct URL supplies its own host and repository even then. The serving server resolves targets using its enabled GitHub hosts and the caller's permissions (ADRs 0110 and 0114). It never guesses a host or tries another repository after a failed lookup.
 
-With an empty query the composer offers recent open issues and pull requests together. A number or title searches all states, with exact numbers first, then relevant open items, then closed and merged items. Up to ten suggestions show an icon for the kind, number, title and state. Tab or a click accepts a suggestion. Enter accepts only after the user navigates the list, so typing any shorthand and sending it still works. Escape dismisses the list. Even a unique exact match requires selection.
+With an empty query the composer offers recent open issues and pull requests together. A number or title searches all states, with exact numbers first, then relevant open items, then closed and merged items. Up to 30 suggestions, as many as one search of GitHub returns, show an icon for the kind, number, title and state, in a list that shows ten at once and scrolls to the rest. Tab or a click accepts a suggestion. Enter accepts only after the user navigates the list, so typing any shorthand and sending it still works. Escape dismisses the list. Even a unique exact match requires selection.
 
 ## Recognising a pasted URL
 

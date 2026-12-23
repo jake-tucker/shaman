@@ -856,7 +856,7 @@ fn a_panel_title_reads_where_the_themes_border_melts_into_the_panel() {
         Color::Rgb(248, 248, 242),
         "the title takes the theme's text colour"
     );
-    let rule = autocomplete.cell((title.0 + 12, title.1)).unwrap();
+    let rule = autocomplete.cell((title.0 + 20, title.1)).unwrap();
     assert_eq!(rule.symbol(), "─");
     assert_eq!(
         rule.fg, rule.bg,

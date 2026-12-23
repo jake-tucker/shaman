@@ -409,7 +409,7 @@ impl PullRequestWork {
                         .entries
                         .into_iter()
                         .filter(|entry| entry.matches_destination())
-                        .take(crate::completion::AUTOCOMPLETE_LIMIT)
+                        .take(shaman_protocol::MOST_REFERENCE_SUGGESTIONS)
                         .map(|mut entry| {
                             use crate::issues::plain::one_line_within;
                             entry.title = entry.title.as_deref().map(|s| one_line_within(s, 512));

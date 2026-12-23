@@ -1,9 +1,6 @@
 //! Combine the model catalogs the client can read into one set of suggestions.
 use super::PREFIX;
-use crate::{
-    client::ClientModel, completion::AUTOCOMPLETE_LIMIT, matching::fuzzy_score,
-    model_picker::ModelKey,
-};
+use crate::{client::ClientModel, matching::fuzzy_score, model_picker::ModelKey};
 use shaman_protocol::{
     ModelAvailability, ModelId, Outlook, ProviderCatalogStatus, ProviderId, RemoteStatus,
 };
@@ -178,19 +175,11 @@ impl ClientModel {
             .filter(|row| row.score.is_some())
             .collect();
         ranked.sort_by(|left, right| left.order().cmp(&right.order()));
-        let mut selected = ranked
+        let selected = ranked
             .iter()
             .position(|row| Some(&row.candidate.key) == highlighted)
             .unwrap_or(0);
-        if selected >= AUTOCOMPLETE_LIMIT {
-            ranked.swap(selected, AUTOCOMPLETE_LIMIT - 1);
-            selected = AUTOCOMPLETE_LIMIT - 1;
-        }
-        let offered = ranked
-            .into_iter()
-            .take(AUTOCOMPLETE_LIMIT)
-            .map(|row| row.candidate)
-            .collect();
+        let offered = ranked.into_iter().map(|row| row.candidate).collect();
         MentionMatches { offered, selected }
     }
 }

@@ -3475,6 +3475,15 @@ impl TuiState {
         ) {
             return;
         }
+        // Over the completion list the wheel moves the list, and never the
+        // Transcript it stands over.
+        if self.pointer_list() == Some(PointerList::Completions)
+            && self
+                .composer_completion
+                .wheel_at(position, direction, WHEEL_SCROLL_ROWS)
+        {
+            return;
+        }
         // Over the Aside the wheel moves its Sections, and never the
         // Transcript beside them.
         if self.aside_is_present()
