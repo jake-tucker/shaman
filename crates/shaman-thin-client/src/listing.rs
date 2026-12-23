@@ -48,6 +48,7 @@ use shaman_client::{
     SessionCommands, Transport as _, TryNow,
 };
 use shaman_client_model::{
+    landing::place::repository_of,
     remote_access::RemoteAccess,
     remotes::speaks_with,
     repository_address::RepositoryAddress,
@@ -633,6 +634,16 @@ impl Answered {
             RemoteAccess::new(self.name.as_str(), grant)
         } else {
             RemoteAccess::unnamed(grant)
+        }
+    }
+
+    /// How it stands with this phone while its Pairing does, as far as it last
+    /// said.
+    fn status(&self) -> RemoteStatus {
+        match (self.behind, self.unreached) {
+            (Some(behind), _) => behind.status(),
+            (None, Some(_)) => RemoteStatus::Unavailable,
+            (None, None) => RemoteStatus::Available,
         }
     }
 
@@ -1927,14 +1938,14 @@ impl Listings {
         if self.pairing_ended(fingerprint) {
             return RemoteStatus::Revoked;
         }
-        match self.machine(fingerprint) {
-            Some(machine) if machine.answers() => RemoteStatus::Available,
-            Some(machine) => machine
-                .answered
-                .behind
-                .map_or(RemoteStatus::Unavailable, Behind::status),
-            None => RemoteStatus::Unavailable,
-        }
+        self.shared
+            .lock()
+            .remotes
+            .iter()
+            .find(|followed| followed.answered.fingerprint == fingerprint)
+            .map_or(RemoteStatus::Unavailable, |followed| {
+                followed.answered.status()
+            })
     }
 
     /// Asks the Remote whose key's fingerprint is `fingerprint`, one side
@@ -1983,14 +1994,18 @@ impl Listings {
         fingerprint: &str,
         workspace: &LandingPlace,
     ) -> Option<RepositoryAddress> {
-        let answered = self.machine(fingerprint)?.answered;
-        answered
-            .resolved
-            .iter()
-            .map(|(_, resolved)| &resolved.workspace)
-            .chain(answered.offered_workspaces())
-            .filter(|known| known.id == workspace.id)
-            .find_map(RepositoryAddress::of)
+        let known = self.machine(fingerprint).map(|machine| {
+            let answered = machine.answered;
+            answered
+                .resolved
+                .iter()
+                .map(|(_, resolved)| &resolved.workspace)
+                .chain(answered.offered_workspaces())
+                .filter(|known| RepositoryAddress::of(known).is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        repository_of(&workspace.workspace(), known.as_deref())
     }
 
     /// The Remotes a Landing standing at the one whose key's fingerprint is
@@ -2002,7 +2017,9 @@ impl Listings {
         asking: Option<&str>,
     ) -> Option<crate::beginning::LandingRemotes> {
         let answered = self.shared.answered();
-        let speaks = |remote: &Answered| speaks_with(self.status(&remote.fingerprint));
+        let speaks = |remote: &Answered| {
+            !self.pairing_ended(&remote.fingerprint) && speaks_with(remote.status())
+        };
         let at = answered
             .iter()
             .find(|remote| Some(remote.fingerprint.as_str()) == standing);

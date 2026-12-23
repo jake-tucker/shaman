@@ -31,7 +31,7 @@ use shaman_client_model::{
     landing::place::Way, remote_access::RemoteAccess, repository_address::RepositoryAddress,
 };
 use shaman_pairing::{Redeemer, StoredRemote};
-use shaman_protocol::{AgentSelection, WorkspaceId};
+use shaman_protocol::{AgentSelection, Workspace, WorkspaceId};
 use tokio::sync::watch;
 
 use crate::remotes;
@@ -127,6 +127,16 @@ pub(crate) struct LandingPlace {
     pub path: PathBuf,
     /// Its name, as the Remote names it.
     pub name: String,
+}
+
+impl LandingPlace {
+    /// It as the Workspace a Remote would list, as far as it says.
+    pub fn workspace(&self) -> Workspace {
+        Workspace {
+            id: self.id.clone(),
+            ..Workspace::directory(self.path.clone())
+        }
+    }
 }
 
 /// What the phone remembers of where a Landing was last stood, by any window,
