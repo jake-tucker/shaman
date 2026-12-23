@@ -170,7 +170,7 @@ pub enum ModelListSelection {
 
 /// What a Server makes of an Agent Selection, as its catalog says.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ModelOffer {
+pub enum ModelOffer {
     /// Its catalog has not said which Models the Provider has.
     NotKnown,
     /// It has the Model, and offers the selection as this: without the options
@@ -178,6 +178,39 @@ pub(crate) enum ModelOffer {
     Offered(AgentSelection),
     /// The Provider is not hosted or not enabled there, or lists no such Model.
     NotOffered,
+}
+
+impl ModelOffer {
+    /// What a Server whose catalog is in hand makes of `selection`, wherever
+    /// it was chosen, letting this side do what `access` says: `hosted` is how
+    /// the Provider of `selection` stands in that catalog and the Models it
+    /// lists, where it hosts it. An option its Model does not have there, or
+    /// that this side may not set, is left out and the Model kept.
+    pub fn of(
+        selection: &AgentSelection,
+        hosted: Option<(&ProviderCatalogStatus, &[ModelDescriptor])>,
+        access: &RemoteAccess,
+    ) -> Self {
+        let Some((status, models)) = hosted else {
+            return Self::NotOffered;
+        };
+        if is_disabled(status) {
+            return Self::NotOffered;
+        }
+        if models.is_empty() && still_to_be_listed(status) {
+            return Self::NotKnown;
+        }
+        let Some(model) = models.iter().find(|model| model.id == selection.model) else {
+            return Self::NotOffered;
+        };
+        let mut held = selection.clone();
+        held.options.retain(|chosen| {
+            model.options.iter().any(|option| {
+                option.id == chosen.id && option_value_is_available(option, &chosen.value)
+            })
+        });
+        Self::Offered(access.without_refused_modes(held, model))
+    }
 }
 
 /// One Provider as a normalized catalog lists it.
@@ -1704,39 +1737,11 @@ impl ModelPicker {
         let Some(catalog) = self.cached_providers.get(origin) else {
             return ModelOffer::NotKnown;
         };
-        let Some(provider) = catalog
+        let hosted = catalog
             .iter()
-            .find(|provider| provider.provider == selection.provider)
-        else {
-            return ModelOffer::NotOffered;
-        };
-        if is_disabled(&provider.status) {
-            return ModelOffer::NotOffered;
-        }
-        if provider.models.is_empty() && still_to_be_listed(&provider.status) {
-            return ModelOffer::NotKnown;
-        }
-        provider
-            .models
-            .iter()
-            .find(|model| model.id == selection.model)
-            .map_or(ModelOffer::NotOffered, |model| {
-                let held = AgentSelection {
-                    options: selection
-                        .options
-                        .iter()
-                        .filter(|chosen| {
-                            model.options.iter().any(|option| {
-                                option.id == chosen.id
-                                    && option_value_is_available(option, &chosen.value)
-                            })
-                        })
-                        .cloned()
-                        .collect(),
-                    ..selection.clone()
-                };
-                ModelOffer::Offered(self.access.on(origin).without_refused_modes(held, model))
-            })
+            .find(|hosted| hosted.provider == selection.provider)
+            .map(|hosted| (&hosted.status, hosted.models.as_slice()));
+        ModelOffer::of(selection, hosted, self.access.on(origin))
     }
 
     /// Why it is not known whether `origin`'s Server offers `selection`, where

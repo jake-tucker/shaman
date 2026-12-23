@@ -498,6 +498,34 @@ fn what_was_chosen_and_is_no_longer_offered_gives_way_to_the_servers_own() {
 }
 
 #[test]
+fn a_model_chosen_elsewhere_is_kept_without_the_options_it_does_not_have_here() {
+    let offer = offer();
+    let elsewhere = selection(
+        "codex",
+        "gpt",
+        json!([
+            {"id": "effort", "value": {"type": "select", "choice": "high"}},
+            {"id": "fast", "value": {"type": "toggle", "enabled": true}}
+        ]),
+    );
+    assert_eq!(offer.named(Some(&elsewhere)), Some(codex("high")));
+    assert_eq!(offer.standing(Some(&elsewhere)), codex("high"));
+    assert_eq!(
+        tiles(&offer.selector(choosing(Some(&elsewhere), &[]))),
+        [
+            ("Fable 5.2", "Claude · high · default", false),
+            ("GPT-5.2 Codex", "Codex · high", true),
+        ],
+        "what stands is what begins"
+    );
+    // A choice it has but does not offer now leaves the Model its own.
+    assert_eq!(
+        offer.named(Some(&codex("max"))),
+        Some(selection("codex", "gpt", json!([])))
+    );
+}
+
+#[test]
 fn a_combination_begun_with_stands_first_among_those_kept_once() {
     let offer = offer();
     let mut kept = vec![haiku(), codex("high")];

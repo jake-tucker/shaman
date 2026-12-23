@@ -29,7 +29,7 @@
 //! while a mode was allowed, which names it again once it is allowed again.
 
 use shaman_client_model::{
-    model_picker::{compact_count, in_picker_order, price_glyph},
+    model_picker::{ModelOffer, compact_count, in_picker_order, price_glyph},
     remote_access::RemoteAccess,
 };
 use shaman_protocol::{
@@ -254,23 +254,33 @@ impl Offer {
             .model(&selection.provider, &selection.model)
     }
 
-    /// The Model of `selection`, where the catalog still offers the whole
-    /// combination to be chosen.
-    fn offered(&self, selection: &AgentSelection) -> Option<&ModelDescriptor> {
+    /// What the Remote makes of `selection`, wherever it was chosen, by the
+    /// rule every Client shares; and one whose Model cannot be used there now,
+    /// which the sheet says why of, is not offered.
+    fn judged(&self, selection: &AgentSelection) -> ModelOffer {
         let hosted = self
             .sections()
             .iter()
-            .find(|hosted| hosted.provider == selection.provider)?;
-        let model = self.model(selection)?;
-        (unavailable(hosted, model).is_none()
-            && selection.options.iter().all(|chosen| {
-                model
-                    .options
-                    .iter()
-                    .find(|option| option.id == chosen.id)
-                    .is_some_and(|option| takes(option, &chosen.value))
-            }))
-        .then_some(model)
+            .find(|hosted| hosted.provider == selection.provider);
+        let of_catalog = hosted.map(|hosted| (&hosted.status, hosted.models.as_slice()));
+        match ModelOffer::of(selection, of_catalog, &self.access) {
+            ModelOffer::Offered(_)
+                if hosted
+                    .zip(self.model(selection))
+                    .is_none_or(|(hosted, model)| unavailable(hosted, model).is_some()) =>
+            {
+                ModelOffer::NotOffered
+            }
+            judged => judged,
+        }
+    }
+
+    /// `recent`, a combination kept, as the Remote takes it now, where it
+    /// still offers the whole of it but a mode this phone may not set.
+    fn whole(&self, recent: &AgentSelection) -> Option<AgentSelection> {
+        let allowed = self.allowed(recent);
+        matches!(self.judged(&allowed), ModelOffer::Offered(offered) if offered == allowed)
+            .then_some(allowed)
     }
 
     /// Which combination `selection` is, however it spells it: its Model
@@ -293,14 +303,16 @@ impl Offer {
         key
     }
 
-    /// `chosen` as its Remote takes it now, where the catalog still offers
-    /// it: what a Session begun now names as its Agent, none leaving it to
-    /// its Server. One told from the Server's own by nothing but a mode the
-    /// Remote does not take is the Server's own.
+    /// `chosen` as its Remote takes it now, without the options its Model
+    /// does not have there, where the catalog still offers that Model: what a
+    /// Session begun now names as its Agent, none leaving it to its Server.
+    /// One told from the Server's own by nothing but what is left out is the
+    /// Server's own.
     pub fn named(&self, chosen: Option<&AgentSelection>) -> Option<AgentSelection> {
-        let allowed = self.allowed(chosen?);
-        self.offered(&allowed)?;
-        self.choice(allowed)
+        match self.judged(chosen?) {
+            ModelOffer::Offered(offered) => self.choice(offered),
+            ModelOffer::NotOffered | ModelOffer::NotKnown => None,
+        }
     }
 
     /// The combination a Session begun now begins with: `chosen`, where
@@ -334,8 +346,7 @@ impl Offer {
         let kept = choosing
             .recents
             .iter()
-            .map(|recent| self.allowed(recent))
-            .filter(|recent| self.offered(recent).is_some());
+            .filter_map(|recent| self.whole(recent));
         for selection in std::iter::once(self.default.clone()).chain(kept) {
             let key = self.key(&selection);
             if !keys.contains(&key) {
@@ -653,19 +664,6 @@ fn value(option: &ModelOptionDescriptor, selection: &AgentSelection) -> Option<M
         })
         .or_else(|| Some(option.default_selection().value))
         .filter(|value| *value != ModelOptionValue::Unknown)
-}
-
-/// Whether `option` can be set to `value` now.
-fn takes(option: &ModelOptionDescriptor, value: &ModelOptionValue) -> bool {
-    match (&option.kind, value) {
-        (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { .. }) => true,
-        (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => {
-            choices.iter().any(|offered| {
-                offered.id == *choice && offered.availability == ModelAvailability::Available
-            })
-        }
-        _ => false,
-    }
 }
 
 /// Why `model` cannot be chosen, where it cannot: what its Provider's
