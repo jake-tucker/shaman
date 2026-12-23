@@ -159,7 +159,7 @@ final class WorkspacePickerTests: XCTestCase {
     assistant.tap()
     let line = element("landing.unreachable", in: app)
     XCTAssertTrue(line.waitForExistence(timeout: 5), "turned toward it, where nothing begins until it answers")
-    XCTAssertEqual(element("landing.agent", in: app).label, "Agent unavailable", "what the home lab says, read anew")
+    XCTAssertFalse(element("landing.agent", in: app).exists, "nothing is claimed of an agent that cannot be known")
   }
 
   @MainActor
