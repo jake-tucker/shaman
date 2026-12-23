@@ -2167,6 +2167,7 @@ impl Listings {
                 .as_ref()
                 .map(|agent| crate::beginning::agent_words(agent, &remote.providers, &access)),
             offer: crate::models::Offer::of(remote.agent.as_ref(), &remote.providers, &access),
+            unread: remote.why_unreadable(origin_named),
             access,
             worktrees: crate::beginning::worktrees(
                 listed,

@@ -1,4 +1,5 @@
 import XCTest
+import notify
 
 /// Beginning a Session over the fake: the compose button pushes the new-session screen where the Landing stands, and
 /// a first Prompt turns it into the Provisional Session and then the Session the fake's Server made, which back leaves
@@ -198,6 +199,43 @@ final class NewSessionTests: XCTestCase {
   }
 
   @MainActor
+  func testNothingBeginsWithAnotherModelWhileTheOneLastChosenIsStillLoading() {
+    let app = launched("modelsLoading")
+    compose(app)
+    let waits = element("landing.waits", in: app)
+    XCTAssertTrue(waits.waitForExistence(timeout: 5))
+    XCTAssertEqual(waits.label, "The models are still loading. A session can begin once they have.")
+    XCTAssertFalse(app.buttons["landing.waits.own"].exists)
+    write("Tidy the build", in: app)
+    XCTAssertFalse(app.buttons["landing.send"].isEnabled)
+    attach("The models still loading")
+
+    notify_post("com.jaketucker.shaman.fake.modelsRead")
+    XCTAssertTrue(waits.waitForNonExistence(timeout: 10))
+    let chosen = app.buttons.matching(identifier: "landing.models.tile").matching(
+      NSPredicate(format: "label CONTAINS %@ AND isSelected == true", "GPT-5.2 Codex"))
+    XCTAssertTrue(chosen.firstMatch.waitForExistence(timeout: 5), "the one last chosen, once it is offered")
+    XCTAssertTrue(app.buttons["landing.send"].isEnabled)
+  }
+
+  @MainActor
+  func testWhereTheModelsCannotBeReadTheServersOwnMayBeTakenInstead() {
+    let app = launched("modelsUnread")
+    compose(app)
+    let waits = element("landing.waits", in: app)
+    XCTAssertTrue(waits.waitForExistence(timeout: 5))
+    XCTAssertEqual(waits.label, "Could not load the models here: Codex did not answer in time.")
+    write("Tidy the build", in: app)
+    XCTAssertFalse(app.buttons["landing.send"].isEnabled)
+    attach("The models that could not be read")
+
+    app.buttons["landing.waits.own"].tap()
+    XCTAssertTrue(waits.waitForNonExistence(timeout: 5))
+    XCTAssertEqual(element("landing.agent", in: app).label, "Claude · Fable 5.2 · high", "what the server gives")
+    XCTAssertTrue(app.buttons["landing.send"].isEnabled)
+  }
+
+  @MainActor
   func testWhereNoWorkspaceIsFoundTheScreenAsksForOneAndSendIsDisabled() {
     let app = launched("emptyServer")
     compose(app)
@@ -221,8 +259,7 @@ final class NewSessionTests: XCTestCase {
     let line = element("landing.unreachable", in: app)
     XCTAssertTrue(line.exists)
     XCTAssertEqual(line.label, "homelab is unreachable. Nothing begins there until it answers.")
-    XCTAssertEqual(
-      element("landing.agent", in: app).label, "Agent unavailable", "where its Server says none would serve")
+    XCTAssertFalse(element("landing.agent", in: app).exists, "which agent it would give can't be known")
     write("Upgrade the add-ons", in: app)
     XCTAssertEqual(element("landing.composer", in: app).value as? String, "Upgrade the add-ons", "it takes a draft")
     XCTAssertFalse(app.buttons["landing.send"].isEnabled)

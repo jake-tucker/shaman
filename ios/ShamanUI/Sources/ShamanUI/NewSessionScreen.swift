@@ -11,7 +11,8 @@ import SwiftUI
 /// pushes the Workspace Picker over it, and where the Workspace is a Repository the Worktree choice offers its main
 /// Worktree, chosen as the screen opens, or a new one. Where there is another Remote to begin on, the middle says which
 /// it stands on by a menu of them. Where its Server names the Agent a Session would get and lists its Models, the model
-/// selector chooses another, the one last chosen standing as the screen opens. Where nothing can begin, as on an
+/// selector chooses another, the one last chosen standing as the screen opens; and while it isn't known whether that
+/// Server offers the one last chosen, a line says so and nothing begins with another. Where nothing can begin, as on an
 /// Unreachable Remote, a bare Repository or where it stands in no Workspace, the composer takes a draft and send is
 /// disabled; and where the Remote does not let this phone begin one, a line in the composer's place
 /// says why, what it held kept.
@@ -229,6 +230,10 @@ private struct LandingMiddle: View {
         ModelTiles(models: models, model: model, other: otherModel)
           .padding(.top, 8)
       }
+      if let waits = landing.waits {
+        ModelsWaitedOn(waits: waits) { model.leaveModelToServer() }
+          .padding(.top, 8)
+      }
       agentLine
     }
   }
@@ -307,6 +312,37 @@ private struct RemoteMenu: View {
       .accessibilityLabel(Text(verbatim: remotes.label))
       .accessibilityValue(Text(verbatim: remotes.value))
       .accessibilityIdentifier("landing.remote")
+    }
+  }
+}
+
+/// Why nothing begins with the Agent last chosen yet, over the offer of the Server's own where that is the way past it.
+private struct ModelsWaitedOn: View {
+  let waits: LandingWaits
+  /// Told as the Server's own is taken instead.
+  let takeOwn: () -> Void
+
+  var body: some View {
+    VStack(spacing: 8) {
+      Label {
+        Text(verbatim: waits.words)
+      } icon: {
+        Image(systemName: "hourglass")
+      }
+      .font(.footnote)
+      .foregroundStyle(.secondary)
+      .fixedSize(horizontal: false, vertical: true)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("landing.waits")
+      if let own = waits.own {
+        Button(action: takeOwn) {
+          Text(verbatim: own)
+            .font(.footnote)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .accessibilityIdentifier("landing.waits.own")
+      }
     }
   }
 }
@@ -521,6 +557,12 @@ final class NewSessionModel {
   /// Turns a Model Option of the Model chosen on or off.
   func toggleOption(_ option: String, on: Bool) {
     choosing { core throws(ActError) in try core.toggleModelOption(option, on: on) }
+  }
+
+  /// Leaves the Agent of the Session begun next to its Server.
+  func leaveModelToServer() {
+    refusedModel = nil
+    core.leaveModelToServer()
   }
 
   /// Searches the selector's sheet.

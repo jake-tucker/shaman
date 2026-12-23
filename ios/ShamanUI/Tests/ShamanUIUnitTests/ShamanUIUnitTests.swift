@@ -3259,6 +3259,36 @@ private final class HeldTime: BackgroundTasks {
     }
   }
 
+  @Test func whileTheModelLastChosenIsNotKnownToBeOfferedNothingBeginsWithAnother() async throws {
+    let fake = FakeCore(.modelsLoading)
+    let core = FakeWindow(over: fake)
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    try await until(model) { $0.landing?.waits != nil }
+    #expect(model.landing?.canSend == false)
+    #expect(model.landing?.agent == nil, "not the server's own, which it would not be")
+    model.text = "Tidy the build"
+    model.send()
+    #expect(model.begun == nil)
+    #expect(throws: ActError.self) { try core.beginSession("Tidy the build", newWorktree: false) }
+
+    fake.readModels()
+    try await until(model) { $0.landing?.canSend == true }
+    #expect(model.landing?.models?.tiles.first { $0.chosen }?.name == "GPT-5.2 Codex")
+
+    // Taking the server's own is for this landing: another window goes on with what the phone remembers.
+    let unread = FakeCore(.modelsUnread)
+    let (first, second) = (FakeWindow(over: unread), FakeWindow(over: unread))
+    let left = NewSessionModel(core: first)
+    let followingLeft = Task { await left.follow() }
+    defer { followingLeft.cancel() }
+    try await until(left) { $0.landing?.waits?.own != nil }
+    left.leaveModelToServer()
+    try await until(left) { $0.landing?.canSend == true }
+    #expect(throws: ActError.self) { try second.beginSession("Tidy the build", newWorktree: false) }
+  }
+
   @Test func whereNothingCanBeginSendDoesNothing() async throws {
     let model = NewSessionModel(core: FakeWindow(.emptyServer))
     let following = Task { await model.follow() }

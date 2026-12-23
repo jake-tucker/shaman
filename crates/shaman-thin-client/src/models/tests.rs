@@ -138,38 +138,78 @@ fn tiles(selector: &ModelSelector) -> Vec<(&str, &str, bool)> {
 }
 
 #[test]
-fn no_agent_is_chosen_where_the_server_names_none_or_its_catalog_is_not_in_hand() {
+fn with_nothing_chosen_nothing_stands_where_the_server_names_no_agent_or_its_catalog_is_not_in_hand()
+ {
     let models = Providers::of(catalog());
+    let opus = NewSessionAgent::Agent(selection("claude", "opus", json!([])));
+    for (agent, why) in [
+        (None, "it has yet to say"),
+        (Some(&NewSessionAgent::NoAgent), "it names none"),
+        (Some(&opus), "its catalog does not list its own Model"),
+    ] {
+        let offer = Offer::of(agent, &models, &unlimited()).expect("a catalog");
+        assert_eq!(offer.selector(choosing(None, &[haiku()])), None, "{why}");
+        assert_eq!(offer.standing(None), None, "{why}");
+        // What was chosen elsewhere and is offered here is begun with all the
+        // same, and so it stands.
+        let selector = offer
+            .selector(choosing(Some(&haiku()), &[]))
+            .expect("a selector");
+        assert_eq!(tiles(&selector), [("Haiku 5.5", "Claude", true)], "{why}");
+        assert_eq!(offer.named(Some(&haiku())), Some(haiku()));
+    }
+    let own = NewSessionAgent::Agent(fable("high", false));
     assert_eq!(
-        Offer::of(None, &models, &unlimited()),
-        None,
-        "it has yet to say"
-    );
-    assert_eq!(
-        Offer::of(Some(&NewSessionAgent::NoAgent), &models, &unlimited()),
-        None
-    );
-    assert_eq!(
-        Offer::of(
-            Some(&NewSessionAgent::Agent(fable("high", false))),
-            &UNCATALOGUED,
-            &unlimited()
-        ),
+        Offer::of(Some(&own), &UNCATALOGUED, &unlimited()),
         None,
         "no catalog names what there is to choose"
     );
+}
+
+/// What a Server offers whose Provider of the Model chosen has yet to list
+/// its Models, standing as `status` says.
+fn unlisted(status: serde_json::Value, own: Option<AgentSelection>) -> Offer {
+    let mut catalog = serde_json::to_value(catalog()).unwrap();
+    catalog["providers"][1]["models"] = json!([]);
+    catalog["providers"][1]["status"] = status;
+    Offer::of(
+        own.map(NewSessionAgent::Agent).as_ref(),
+        &Providers::of(serde_json::from_value(catalog).unwrap()),
+        &unlimited(),
+    )
+    .expect("a catalog")
+}
+
+#[test]
+fn a_model_not_known_to_be_offered_waits_and_gives_way_to_none_in_silence() {
+    let chosen = codex("high");
+    for own in [Some(fable("high", false)), None] {
+        for (status, waits) in [
+            (json!({"state": "refreshing"}), Waits::Loading),
+            (
+                json!({"state": "failed", "message": "Codex did not answer"}),
+                Waits::Unread("Codex did not answer".to_owned()),
+            ),
+        ] {
+            let offer = unlisted(status, own.clone());
+            assert_eq!(super::waits(Some(&chosen), Some(&offer), None), Some(waits));
+            assert_eq!(super::waits(None, Some(&offer), None), None);
+            assert_eq!(offer.standing(Some(&chosen)), None);
+            let selector = offer
+                .selector(choosing(Some(&chosen), &[haiku()]))
+                .expect("another can be chosen");
+            assert!(tiles(&selector).iter().all(|tile| !tile.2), "none stands");
+            assert_eq!(selector.tiles.len(), 1 + usize::from(own.is_some()));
+            let another = offer.choosing_model("claude/haiku", Some(&chosen));
+            assert_eq!(another.expect("chosen"), Some(haiku()));
+        }
+    }
+    let disabled = unlisted(json!({"state": "disabled"}), Some(fable("high", false)));
+    assert_eq!(super::waits(Some(&chosen), Some(&disabled), None), None);
     assert_eq!(
-        Offer::of(
-            Some(&NewSessionAgent::Agent(selection(
-                "claude",
-                "opus",
-                json!([])
-            ))),
-            &models,
-            &unlimited()
-        ),
-        None,
-        "the catalog does not list the Server's own Model"
+        disabled.standing(Some(&chosen)),
+        Some(fable("high", false)),
+        "known not to be offered"
     );
 }
 
@@ -181,7 +221,9 @@ fn the_servers_own_agent_stands_first_and_chosen_then_the_ones_most_recently_beg
         haiku(),
         codex("medium"),
     ];
-    let selector = offer().selector(choosing(None, &recents));
+    let selector = offer()
+        .selector(choosing(None, &recents))
+        .expect("a selector");
     assert_eq!(
         tiles(&selector),
         [
@@ -209,7 +251,11 @@ fn a_recent_the_catalog_no_longer_offers_stands_as_no_tile() {
         haiku(),
     ];
     assert_eq!(
-        tiles(&offer().selector(choosing(None, &recents))),
+        tiles(
+            &offer()
+                .selector(choosing(None, &recents))
+                .expect("a selector")
+        ),
         [
             ("Fable 5.2", "Claude · high · default", true),
             ("Haiku 5.5", "Claude", false),
@@ -221,7 +267,9 @@ fn a_recent_the_catalog_no_longer_offers_stands_as_no_tile() {
 fn a_tile_chooses_its_model_and_its_options_together_and_the_servers_own_names_none() {
     let offer = offer();
     let recents = [fable("medium", true)];
-    let selector = offer.selector(choosing(None, &recents));
+    let selector = offer
+        .selector(choosing(None, &recents))
+        .expect("a selector");
     assert_eq!(
         tiles(&selector)[1],
         ("Fable 5.2", "Claude · Fast · medium", false)
@@ -231,7 +279,9 @@ fn a_tile_chooses_its_model_and_its_options_together_and_the_servers_own_names_n
         .tile(&selector.tiles[1].id, choosing(None, &recents))
         .expect("chosen");
     assert_eq!(chosen, Some(fable("medium", true)));
-    let selector = offer.selector(choosing(chosen.as_ref(), &recents));
+    let selector = offer
+        .selector(choosing(chosen.as_ref(), &recents))
+        .expect("a selector");
     assert_eq!(
         tiles(&selector)
             .iter()
@@ -262,7 +312,9 @@ fn a_model_chosen_in_the_sheet_stands_second_among_the_tiles_at_once_with_its_ow
         .expect("chosen")
         .expect("another than the Server's own");
     assert_eq!(chosen, codex("medium"), "each option at its own value");
-    let selector = offer.selector(choosing(Some(&chosen), &recents));
+    let selector = offer
+        .selector(choosing(Some(&chosen), &recents))
+        .expect("a selector");
     assert_eq!(
         tiles(&selector),
         [
@@ -310,7 +362,10 @@ fn a_model_that_cannot_be_chosen_is_refused_saying_why() {
 
 #[test]
 fn the_sheet_lists_every_providers_models_with_what_the_catalog_says_of_each() {
-    let sheet = offer().selector(choosing(Some(&haiku()), &[])).sheet;
+    let sheet = offer()
+        .selector(choosing(Some(&haiku()), &[]))
+        .expect("a selector")
+        .sheet;
     assert_eq!(
         sheet
             .providers
@@ -384,6 +439,7 @@ fn the_sheet_is_searched_by_the_name_of_a_model_or_of_its_provider() {
                 query,
                 ..Choosing::default()
             })
+            .expect("a selector")
             .sheet;
         (
             sheet
@@ -415,7 +471,11 @@ fn the_options_of_the_model_chosen_stand_at_the_sheets_foot_but_those_of_a_kind_
         available,
     };
     assert_eq!(
-        offer.selector(Choosing::default()).sheet.options,
+        offer
+            .selector(Choosing::default())
+            .expect("a selector")
+            .sheet
+            .options,
         [
             ModelOptionRow {
                 id: "effort".to_owned(),
@@ -440,7 +500,11 @@ fn the_options_of_the_model_chosen_stand_at_the_sheets_foot_but_those_of_a_kind_
         "in the order every option picker lists them"
     );
     assert_eq!(
-        offer.selector(choosing(Some(&haiku()), &[])).sheet.options,
+        offer
+            .selector(choosing(Some(&haiku()), &[]))
+            .expect("a selector")
+            .sheet
+            .options,
         []
     );
 }
@@ -459,7 +523,11 @@ fn an_option_set_changes_what_is_chosen_and_one_not_offered_is_refused() {
         .expect("another than the Server's own");
     assert_eq!(medium, fable("medium", true));
     assert_eq!(
-        tiles(&offer.selector(choosing(Some(&medium), &[]))),
+        tiles(
+            &offer
+                .selector(choosing(Some(&medium), &[]))
+                .expect("a selector")
+        ),
         [
             ("Fable 5.2", "Claude · high · default", false),
             ("Fable 5.2", "Claude · Fast · medium", true),
@@ -472,7 +540,11 @@ fn an_option_set_changes_what_is_chosen_and_one_not_offered_is_refused() {
         .expect("turned off");
     assert_eq!(back, None);
     assert_eq!(
-        tiles(&offer.selector(choosing(back.as_ref(), &[]))),
+        tiles(
+            &offer
+                .selector(choosing(back.as_ref(), &[]))
+                .expect("a selector")
+        ),
         [("Fable 5.2", "Claude · high · default", true)]
     );
 
@@ -492,7 +564,7 @@ fn what_was_chosen_and_is_no_longer_offered_gives_way_to_the_servers_own() {
     let offer = offer();
     let gone = selection("claude", "opus", json!([]));
     assert_eq!(offer.named(Some(&gone)), None);
-    assert_eq!(offer.standing(Some(&gone)), fable("high", false));
+    assert_eq!(offer.standing(Some(&gone)), Some(fable("high", false)));
     assert_eq!(offer.named(Some(&haiku())), Some(haiku()));
     assert_eq!(offer.named(None), None, "nothing chosen names nothing");
 }
@@ -509,9 +581,13 @@ fn a_model_chosen_elsewhere_is_kept_without_the_options_it_does_not_have_here() 
         ]),
     );
     assert_eq!(offer.named(Some(&elsewhere)), Some(codex("high")));
-    assert_eq!(offer.standing(Some(&elsewhere)), codex("high"));
+    assert_eq!(offer.standing(Some(&elsewhere)), Some(codex("high")));
     assert_eq!(
-        tiles(&offer.selector(choosing(Some(&elsewhere), &[]))),
+        tiles(
+            &offer
+                .selector(choosing(Some(&elsewhere), &[]))
+                .expect("a selector")
+        ),
         [
             ("Fable 5.2", "Claude · high · default", false),
             ("GPT-5.2 Codex", "Codex · high", true),
@@ -570,7 +646,11 @@ fn an_option_set_takes_where_the_servers_own_names_one_of_a_kind_not_known() {
         "it stands, the option not known left to the Server"
     );
     assert_eq!(
-        tiles(&offer.selector(choosing(Some(&fast), &[]))),
+        tiles(
+            &offer
+                .selector(choosing(Some(&fast), &[]))
+                .expect("a selector")
+        ),
         [
             ("Fable 5.2", "Claude · high · default", false),
             ("Fable 5.2", "Claude · Fast · high", true),
@@ -676,7 +756,9 @@ fn below_unrestricted_nothing_that_stands_is_chosen_or_is_begun_with_names_a_mod
     ] {
         let offer = acp_offer(yolo("medium"), held_to(ceiling));
         let recents = [yolo("high"), modeless("high"), yolo("medium")];
-        let selector = offer.selector(choosing(None, &recents));
+        let selector = offer
+            .selector(choosing(None, &recents))
+            .expect("a selector");
         assert_eq!(
             tiles(&selector),
             [
@@ -692,13 +774,13 @@ fn below_unrestricted_nothing_that_stands_is_chosen_or_is_begun_with_names_a_mod
 
         // Chosen while a mode was allowed, it is judged as it is used.
         assert_eq!(offer.named(Some(&yolo("high"))), Some(modeless("high")));
-        assert_eq!(offer.standing(Some(&yolo("high"))), modeless("high"));
+        assert_eq!(offer.standing(Some(&yolo("high"))), Some(modeless("high")));
         assert_eq!(
             offer.named(Some(&yolo("medium"))),
             None,
             "told from the Server's own by its mode alone, it is left to the Server"
         );
-        assert_eq!(offer.standing(None), modeless("medium"));
+        assert_eq!(offer.standing(None), Some(modeless("medium")));
         let high = offer.setting(Some(&yolo("medium")), "effort", OptionSet::Choice("high"));
         assert_eq!(high.expect("set"), Some(modeless("high")));
         let row = offer.choosing_model("gemini/pro", Some(&yolo("high")));
@@ -711,7 +793,11 @@ fn below_unrestricted_nothing_that_stands_is_chosen_or_is_begun_with_names_a_mod
 #[test]
 fn a_mode_below_unrestricted_stands_at_its_own_value_disabled_saying_why() {
     let offer = acp_offer(yolo("medium"), PeerGrantPreset::Operate.grant());
-    let options = offer.selector(choosing(None, &[])).sheet.options;
+    let options = offer
+        .selector(choosing(None, &[]))
+        .expect("a selector")
+        .sheet
+        .options;
     let message = "Requires unrestricted access on desk".to_owned();
     let why = Some(message.clone());
     assert_eq!(
@@ -754,7 +840,9 @@ fn a_remote_that_limits_nothing_or_is_too_old_to_say_takes_modes_as_any_option()
         let own = NewSessionAgent::Agent(yolo("medium"));
         let offer = Offer::of(Some(&own), &acp(), &access).expect("an Agent to choose");
         let recents = [yolo("high")];
-        let selector = offer.selector(choosing(None, &recents));
+        let selector = offer
+            .selector(choosing(None, &recents))
+            .expect("a selector");
         assert_eq!(
             tiles(&selector),
             [
@@ -787,11 +875,24 @@ fn a_remote_that_limits_nothing_or_is_too_old_to_say_takes_modes_as_any_option()
 fn a_mode_kept_while_it_was_allowed_is_kept_and_stands_again_once_it_is() {
     let limited = acp_offer(modeless("medium"), PeerGrantPreset::Operate.grant());
     let mut kept = vec![yolo("high")];
-    limited.used(&mut kept, limited.standing(Some(&yolo("high"))));
+    limited.used(&mut kept, limited.standing(Some(&yolo("high"))).unwrap());
     assert_eq!(kept, [modeless("high"), yolo("high")]);
-    assert_eq!(limited.selector(choosing(None, &kept)).tiles.len(), 2);
+    assert_eq!(
+        limited
+            .selector(choosing(None, &kept))
+            .expect("a selector")
+            .tiles
+            .len(),
+        2
+    );
     let full = acp_offer(modeless("medium"), PeerGrantPreset::Full.grant());
-    assert_eq!(full.selector(choosing(None, &kept)).tiles.len(), 3);
+    assert_eq!(
+        full.selector(choosing(None, &kept))
+            .expect("a selector")
+            .tiles
+            .len(),
+        3
+    );
 }
 
 #[test]

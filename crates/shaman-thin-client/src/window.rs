@@ -92,6 +92,17 @@ impl ThinClientWindow {
     }
 }
 
+#[cfg(test)]
+impl ThinClientWindow {
+    pub(crate) fn window(&self) -> &Window {
+        &self.window
+    }
+
+    pub(crate) fn landing(&self) -> &WindowLanding {
+        &self.window.landing
+    }
+}
+
 impl ThinClientWindow {
     /// What this window's model selector chooses among; gone where its
     /// Landing stands none.
@@ -110,10 +121,10 @@ impl ThinClientWindow {
     /// another.
     fn choose(&self, among: &ModelsChosenAmong, chosen: Option<AgentSelection>) {
         let inner = self.device.inner.clone();
-        inner.landings.choose_agent(
-            &self.window.landing,
-            chosen.unwrap_or_else(|| among.offer.standing(None)),
-        );
+        let Some(chosen) = chosen.or_else(|| among.offer.standing(None)) else {
+            return;
+        };
+        inner.landings.choose_agent(&self.window.landing, chosen);
         self.device
             .runtime()
             .spawn(async move { inner.remember_landings().await });
@@ -352,6 +363,16 @@ impl ThinClientWindow {
         self.set_option(&option, OptionSet::Toggle(on))
     }
 
+    /// Has the next Session begun from this window's Landing name no Agent, so
+    /// that its Server gives it its own, as [`LandingWaits::own`] offers where
+    /// its Models can't be read. The phone goes on remembering what was chosen
+    /// for the windows made after.
+    ///
+    /// [`LandingWaits::own`]: crate::LandingWaits::own
+    pub fn leave_model_to_server(&self) {
+        self.device.inner.landings.leave_agent(&self.window.landing);
+    }
+
     /// Searches the model selector's sheet by name, of Model or Provider,
     /// for `text`, until another new-session screen follows the Landing; an
     /// empty one searches for nothing.
@@ -502,6 +523,13 @@ impl ThinClientWindow {
                 message: working_copy,
             });
         }
+        // Asked apart from what the Landing shows, which says a nearer reason
+        // first: another Agent is begun with in silence for none.
+        if let Some(waits) = inner.waits(&self.window) {
+            return Err(ActError::Invalid {
+                message: waits.words,
+            });
+        }
         if new_worktree && landing.worktree.is_none() {
             return Err(ActError::Invalid {
                 message: "No new worktree can be made in this workspace".to_owned(),
@@ -531,33 +559,33 @@ impl ThinClientWindow {
                 // kept among the Remote's latest, which its tiles stand from
                 // then on: a beginning refused, or never answered, keeps
                 // nothing.
-                let used = among.offer.standing(among.chosen.as_ref());
-                let (keeping, remote, offer) = (
-                    Arc::downgrade(inner),
-                    among.remote.clone(),
-                    among.offer.clone(),
-                );
-                let runtime = self.device.runtime().handle().clone();
-                provisional
-                    .on(among.offer.named(among.chosen.as_ref()))
-                    .keeping(used, move |used| {
-                        let Some(keeping) = keeping.upgrade() else {
-                            return;
-                        };
-                        let (remote, offer) = (remote.clone(), offer.clone());
-                        runtime.spawn(async move {
-                            if let Err(error) = keeping
-                                .change_record(move |record| {
-                                    record.began_with(&remote, used, &offer);
-                                })
-                                .await
-                            {
-                                tracing::warn!(
-                                    "the agent a session began with was not kept: {error}"
-                                );
-                            }
-                        });
-                    })
+                let provisional = provisional.on(among.offer.named(among.chosen.as_ref()));
+                match among.offer.standing(among.chosen.as_ref()) {
+                    Some(used) => {
+                        let keeping = Arc::downgrade(inner);
+                        let runtime = self.device.runtime().handle().clone();
+                        let (remote, offer) = (among.remote, among.offer);
+                        provisional.keeping(used, move |used| {
+                            let Some(keeping) = keeping.upgrade() else {
+                                return;
+                            };
+                            let (remote, offer) = (remote.clone(), offer.clone());
+                            runtime.spawn(async move {
+                                if let Err(error) = keeping
+                                    .change_record(move |record| {
+                                        record.began_with(&remote, used, &offer);
+                                    })
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        "the agent a session began with was not kept: {error}"
+                                    );
+                                }
+                            });
+                        })
+                    }
+                    None => provisional,
+                }
             }
             None => provisional,
         };

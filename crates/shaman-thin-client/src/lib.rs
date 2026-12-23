@@ -69,7 +69,9 @@ mod window;
 mod work;
 
 pub use answers::{HalfAnswered, HalfAnsweredPage};
-pub use beginning::{Landing, LandingRemote, LandingRemotes, LandingWorkspace, WorktreeChoice};
+pub use beginning::{
+    Landing, LandingRemote, LandingRemotes, LandingWaits, LandingWorkspace, WorktreeChoice,
+};
 pub use blocks::{AgentBlock, AgentBlockKind, agent_blocks};
 pub use conversation::{
     ConversationItem, ItemKind, Tone, TurnCard, TurnOutcome, agent_message_items,
@@ -2268,6 +2270,14 @@ impl Inner {
         )
     }
 
+    /// Why nothing can be begun from `window`'s Landing with the Agent chosen
+    /// yet, where it is not known whether its Remote offers it.
+    fn waits(&self, window: &window::Window) -> Option<LandingWaits> {
+        let remote = self.landings.standing(&window.landing)?.remote;
+        let known = self.listing.landing(&remote, None);
+        beginning::waits(window.landing.agent().borrow().as_ref(), &known)
+    }
+
     /// What `window`'s model selector chooses among, where its Landing
     /// stands one: the Remote it stands at, what that Remote offers, what is
     /// chosen, and the combinations kept for it.
@@ -3222,6 +3232,39 @@ mod tests {
         let asked = window.ask("lab-key");
         window.stop_asking();
         assert!(!window.asked(asked), "the reader left");
+    }
+
+    #[test]
+    fn nothing_begins_with_another_agent_while_the_one_chosen_is_not_known_to_be_offered() {
+        let directory = tempfile::tempdir().unwrap();
+        let hw = TestPhoneHardware::new();
+        let core = opened(directory.path(), &hw);
+        hold(&core, &["desk"]);
+        let landings = &core.inner.landings;
+        let first = core.clone().window(None);
+        landings.choose_workspace(first.landing(), "desk-key", workspace("shaman"));
+        landings.choose_agent(
+            first.landing(),
+            serde_json::from_value(serde_json::json!({
+                "provider": "claude", "model": "fable", "options": []
+            }))
+            .unwrap(),
+        );
+
+        let begun = first.begin_session("Tidy up".to_owned(), false);
+        let Err(ActError::Invalid { message }) = begun else {
+            panic!("begun with another");
+        };
+        assert_eq!(
+            message,
+            "The models are still loading. A session can begin once they have."
+        );
+        // The server's own taken, it is waited on for nothing, and another
+        // window still begins with what the phone remembers.
+        first.leave_model_to_server();
+        assert_eq!(core.inner.waits(first.window()), None);
+        let later = core.clone().window(None);
+        assert!(core.inner.waits(later.window()).is_some());
     }
 
     #[test]

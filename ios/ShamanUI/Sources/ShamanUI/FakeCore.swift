@@ -45,6 +45,11 @@
       /// The `paired` phone, which last chose the workstation's `shaman` Workspace, so the Landing offers send there. A
       /// Prompt holding "refuse" is refused the first time it is asked.
       case composing
+      /// The `composing` phone, which last chose another Agent than the workstation's own, while the workstation has
+      /// yet to list its Models, until `modelsRead` is posted.
+      case modelsLoading
+      /// The `modelsLoading` phone whose workstation's Models can't be read, so its own is offered instead.
+      case modelsUnread
       /// The `composing` phone whose workstation runs its Agents on an ACP Provider, Gemini CLI, which takes no steer:
       /// the Landing names it led by the plug, and while a Turn of `/1` works, send queues what is written behind it
       /// and a Prompt queued offers no "Steer now".
@@ -134,6 +139,8 @@
     /// Darwin notification on the simulator: by a UI test, at the moment it chooses, or by `notifyutil -p`.
     static let pause = "com.jaketucker.shaman.fake.pause"
     static let resume = "com.jaketucker.shaman.fake.resume"
+    /// What has the workstation of `modelsLoading` list its Models, posted likewise.
+    static let modelsRead = "com.jaketucker.shaman.fake.modelsRead"
     /// Darwin notifications driving live network map transitions in the `networkMap` scenario.
     public static let mapHandoff = "com.jaketucker.shaman.fake.mapHandoff"
     public static let mapReplace = "com.jaketucker.shaman.fake.mapReplace"
@@ -230,6 +237,8 @@
     private let behind: [String: UnreachableHint]
     /// That a Remote is newer than the app, which every window says, a window made later included.
     let newer: Notice?
+    /// How far the workstation's Models have been read.
+    private let modelsStand: Mutex<FakeModels.Standing>
     /// How long trying a Remote again takes to answer.
     private let tryingTakes = Duration.milliseconds(400)
 
@@ -317,7 +326,8 @@
         switch scenario {
         case .fresh, .named, .pairAgain: []
         case .paired, .offline, .unreadTree, .unreadableTree, .subagentStopRefused, .subagentWaits, .subagentsWait,
-          .longSubagentName, .composing, .acpProvider, .acpLimited, .relayLogin, .relayed, .loginNeeded, .otherAccount,
+          .longSubagentName, .composing, .modelsLoading, .modelsUnread, .acpProvider, .acpLimited, .relayLogin,
+          .relayed, .loginNeeded, .otherAccount,
           .relayTurnedOn,
           .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere, .mermaid, .visuals:
           [Self.workstation(named: "workstation")]
@@ -357,6 +367,9 @@
         default: FakeModels.recents
         }
       recentModels = Mutex(recents)
+      modelsStand = Mutex(
+        scenario == .modelsLoading
+          ? .loading : scenario == .modelsUnread ? .unread("Codex did not answer in time") : .read)
       held = Mutex(remotes)
       unanswered = scenario == .reaching ? ["homelab"] : []
       let unreachable: [String: UnreachableHint] =
@@ -433,8 +446,17 @@
           }
         }
       }
-      if [.composing, .acpProvider, .acpLimited, .pausedThere, .limited].contains(scenario) {
+      if [.composing, .modelsLoading, .modelsUnread, .acpProvider, .acpLimited, .pausedThere, .limited]
+        .contains(scenario)
+      {
         choose("workstation", workspace: "shaman")
+      }
+      if scenario == .modelsLoading || scenario == .modelsUnread {
+        choose(FakeModels.recents[1])
+      }
+      if scenario == .modelsLoading {
+        var token: Int32 = 0
+        notify_register_dispatch(Self.modelsRead, &token, .main) { [weak self] _ in self?.readModels() }
       }
       if sidekick {
         sessions.withLock { $0 = FakeSidekick.listed + $0 }
@@ -456,6 +478,12 @@
           self?.workstationServesThroughRelay(on)
         }
       }
+    }
+
+    /// The workstation lists its Models, as the core follows its catalog.
+    func readModels() {
+      modelsStand.withLock { $0 = .read }
+      tellWindows { $0.tellLanding() }
     }
 
     /// What the Remote `name` lets the phone do now.
@@ -594,7 +622,9 @@
     func models(on remote: String) -> FakeModels.Choosing? {
       let named = held.withLock { $0.count > 1 } ? remote : "the server"
       let access = access(of: remote)
-      guard remote == "workstation", access.withheld(named) == nil else { return nil }
+      guard remote == "workstation", access.withheld(named) == nil, modelsStand.withLock({ $0.waits == nil }) else {
+        return nil
+      }
       return FakeModels.Choosing(
         catalog: onAnAcpProvider ? FakeModels.acp : FakeModels.native, recents: recentModels.withLock { $0 },
         whyNoModes: access.whyModesNotAllowed(named))
@@ -612,11 +642,11 @@
     }
 
     /// The Landing of a window that stands at `remote`, in `workspace` where it stands in one and `finding` it where it
-    /// has yet to, offering `remotes` to begin on, saying `note`, its model selector as `models` stands, as the core
-    /// would show it: naming the Remote only beside others, and not where `remotes` does.
+    /// has yet to, offering `remotes` to begin on, saying `note`, its model selector as `models` stands, with `chosen`
+    /// chosen, as the core would show it: naming the Remote only beside others, and not where `remotes` does.
     func landing(
       on remote: String, in workspace: String?, finding: Bool, remotes: LandingRemotes?, note: String?,
-      models: FakeModels.Choosing?
+      models: FakeModels.Choosing?, chosen: FakeModels.Combination?
     ) -> Landing {
       let named = held.withLock { $0.count > 1 }
       let listed = workspace.flatMap { FakeWorkspace.find(remote, $0) }
@@ -624,6 +654,11 @@
       let access = access(of: remote)
       let withheld = access.withheld(named ? remote : "the server")
       let workingCopy = workspace != nil && listed.map({ if case .bare = $0.source { true } else { false } }) == true
+      let beginsThere = workspace != nil && !cut && !workingCopy && behind[remote] == nil && withheld == nil
+      let waits =
+        beginsThere && chosen != nil && remote == "workstation" ? modelsStand.withLock { $0.waits } : nil
+      // The selector says the Agent where it stands, and what a Server would give isn't known while it is apart.
+      let agent = models == nil && waits == nil && !cut && behind[remote] == nil ? self.agent(on: remote) : nil
       return Landing(
         title: "New session",
         place: ((named && remotes == nil ? [remote] : []) + [workspace].compactMap { $0 }).joined(separator: " · "),
@@ -640,9 +675,9 @@
         worktree: workspace == nil ? nil : listed?.worktree,
         workingCopy: workingCopy ? FakeWorkspace.workingCopy : nil,
         models: models?.selector,
-        // The selector says the Agent where it stands.
-        agent: models == nil ? agent(on: remote)?.words : nil,
-        providerGlyph: models == nil ? agent(on: remote)?.glyph : nil,
+        agent: agent?.words,
+        waits: waits,
+        providerGlyph: agent?.glyph,
         unreachable: cut
           ? "\(named ? remote : "The server") is unreachable. Nothing begins there until it answers."
           : behind[remote].map { apart in
@@ -654,7 +689,7 @@
                 + "until then."
           },
         note: note, tag: access.tag, withheld: withheld, placeholder: "Message",
-        canSend: workspace != nil && !cut && !workingCopy && behind[remote] == nil && withheld == nil,
+        canSend: beginsThere && waits == nil,
         draft: FakeOpenedSession.landingDraft)
     }
 

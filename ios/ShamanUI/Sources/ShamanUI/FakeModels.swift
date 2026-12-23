@@ -4,6 +4,25 @@
   /// The Model Catalog the fake's workstation offers, and the Landing's model selector over it, as the core would
   /// write it: the tiles, the sheet behind "Other model" and the Model Options of the Model chosen.
   enum FakeModels {
+    /// How far the workstation's Models have been read.
+    enum Standing: Sendable {
+      case read
+      case loading
+      /// They can't be, for this.
+      case unread(String)
+
+      /// What the Landing says while the Agent last chosen is not known to be offered.
+      var waits: LandingWaits? {
+        switch self {
+        case .read: nil
+        case .loading:
+          LandingWaits(words: "The models are still loading. A session can begin once they have.", own: nil)
+        case .unread(let why):
+          LandingWaits(words: "Could not load the models here: \(why).", own: "Use the server's own model")
+        }
+      }
+    }
+
     /// A Model Option: one of several, or on or off.
     struct Option: Sendable {
       enum Kind: Sendable {

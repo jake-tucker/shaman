@@ -243,6 +243,10 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Turns the Model Option `option` of the Model chosen on or off.
   func toggleModelOption(_ option: String, on: Bool) throws(ActError)
 
+  /// Has the Session begun next take whichever Agent its Server gives, as the Landing offers where the Models of the
+  /// one last chosen can't be read. The phone goes on remembering that one for the windows made after.
+  func leaveModelToServer()
+
   /// Searches the model selector's sheet by the name of a Model or of its Provider; an empty text searches for
   /// nothing.
   func searchModels(_ text: String)

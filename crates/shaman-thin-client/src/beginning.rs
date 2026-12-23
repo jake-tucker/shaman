@@ -49,7 +49,7 @@ use crate::{
     behind::Behind,
     landing::Stands,
     listing::Answered,
-    models::{Choosing, ModelSelector, Offer, as_allowed},
+    models::{self, Choosing, ModelSelector, Offer, Waits, as_allowed},
     providers::{Named, Providers},
 };
 
@@ -96,15 +96,19 @@ pub struct Landing {
     /// Worktree to begin on: send is not offered.
     pub working_copy: Option<String>,
     /// The model selector, by which the Agent a Session begun here gets is
-    /// chosen: where its Server names one, lets this phone begin a Session,
-    /// and its Model Catalog is in hand. It opens on the Agent last chosen on
-    /// any Landing, where its Server offers that.
+    /// chosen: where its Server names one or offers the one last chosen, lets
+    /// this phone begin a Session, and its Model Catalog is in hand. It opens
+    /// on the Agent last chosen on any Landing, where its Server offers that.
     pub models: Option<ModelSelector>,
     /// The Agent a Session begun here would get, shown and not chosen, where
     /// no selector stands, as its Server's health last said: "Agent
-    /// unavailable" where it says none, and none where it has yet to say, or
-    /// is too old to.
+    /// unavailable" where it says none, and none where it has yet to say, is
+    /// too old to, or can't be asked now.
     pub agent: Option<String>,
+    /// Said where the Agent last chosen is what a Session would begin with and
+    /// it is not known yet whether the Remote offers it: send is not offered,
+    /// rather than beginning with another in silence.
+    pub waits: Option<LandingWaits>,
     /// The glyph leading `agent`, its Provider's: a Native Provider's own,
     /// or the plug every ACP Provider shares. None where that Provider has
     /// none, which Swift leads with a sparkle.
@@ -126,12 +130,22 @@ pub struct Landing {
     pub withheld: Option<String>,
     /// What the empty composer says.
     pub placeholder: String,
-    /// Whether send is offered: only where it stands in a Workspace and its
-    /// Remote answers and works with the phone.
+    /// Whether send is offered: only where it stands in a Workspace, its
+    /// Remote answers and works with the phone, and which Agent a Session
+    /// would begin with is known.
     pub can_send: bool,
     /// The key the composer's draft is kept under, as Swift hands it back to
     /// read and write the draft.
     pub draft: String,
+}
+
+/// Why nothing begins with the Agent last chosen yet, and the way past it.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LandingWaits {
+    pub words: String,
+    /// The offer to begin with the Server's own instead, where the Models
+    /// could not be read and no tile chooses it.
+    pub own: Option<String>,
 }
 
 /// The two Worktrees a Session begun from the Landing may begin on, as the
@@ -241,9 +255,11 @@ pub(crate) struct Known {
     pub origin_named: bool,
     /// The Agent a Session begun there would get, as the Landing shows it.
     pub agent: Option<AgentShown>,
-    /// What its Remote offers a Session begun there to run on, where an
-    /// Agent can be chosen for it.
+    /// What its Remote offers a Session begun there to run on, where it lets
+    /// this phone begin one and its Model Catalog is in hand.
     pub offer: Option<Offer>,
+    /// Why its Models can't be read, where nothing of it can.
+    pub unread: Option<String>,
     /// What it may begin on there.
     pub worktrees: Worktrees,
 }
@@ -260,6 +276,7 @@ impl Default for Known {
             origin_named: false,
             agent: None,
             offer: None,
+            unread: None,
             worktrees: Worktrees::default(),
         }
     }
@@ -408,6 +425,7 @@ pub(crate) fn landing(
             working_copy: None,
             models: None,
             agent: None,
+            waits: None,
             provider_glyph: None,
             unreachable: None,
             note,
@@ -455,8 +473,24 @@ pub(crate) fn landing(
         ),
         (Some(_), Worktrees::Bare) => (None, Some(WORKING_COPY.to_owned())),
     };
-    // The selector says the Agent where it stands.
-    let shown = known.agent.as_ref().filter(|_| known.offer.is_none());
+    let begins_there = workspace.is_some()
+        && unreachable.is_none()
+        && withheld.is_none()
+        && working_copy.is_none();
+    let models = known
+        .offer
+        .as_ref()
+        .and_then(|offer| offer.selector(choosing));
+    // What keeps the Remote apart, or the Workspace from being begun in, is
+    // the nearer reason.
+    let waits = begins_there
+        .then(|| waits(choosing.chosen, known))
+        .flatten();
+    // The selector says the Agent where it stands; and what a Server would
+    // give is not known while it is out of reach.
+    let shown = known.agent.as_ref().filter(|_| {
+        models.is_none() && waits.is_none() && !known.unreachable && known.behind.is_none()
+    });
     Landing {
         title: TITLE.to_owned(),
         place,
@@ -471,13 +505,11 @@ pub(crate) fn landing(
             .then(|| FINDING.to_owned()),
         remotes,
         elsewhere: Some(ELSEWHERE.to_owned()),
-        models: known.offer.as_ref().map(|offer| offer.selector(choosing)),
+        models,
         agent: shown.map(|agent| agent.words.clone()),
         provider_glyph: shown.and_then(|agent| agent.glyph.clone()),
-        can_send: workspace.is_some()
-            && unreachable.is_none()
-            && withheld.is_none()
-            && working_copy.is_none(),
+        can_send: begins_there && waits.is_none(),
+        waits,
         worktree,
         working_copy,
         unreachable,
@@ -487,6 +519,34 @@ pub(crate) fn landing(
         placeholder: PLACEHOLDER.to_owned(),
         draft: LANDING_DRAFT.to_owned(),
     }
+}
+
+/// Why nothing begins with `chosen` yet on the Remote `known` is of, where it
+/// is not known whether that offers it.
+pub(crate) fn waits(chosen: Option<&AgentSelection>, known: &Known) -> Option<LandingWaits> {
+    let offer = known.offer.as_ref();
+    Some(
+        match models::waits(chosen, offer, known.unread.as_deref())? {
+            Waits::Loading => LandingWaits {
+                words: "The models are still loading. A session can begin once they have."
+                    .to_owned(),
+                own: None,
+            },
+            Waits::Unread(why) => LandingWaits {
+                words: format!(
+                    "Could not load the models here: {}.{}",
+                    why.trim_end_matches('.'),
+                    if offer.is_some_and(Offer::has_a_model) {
+                        " Choose another to begin a session."
+                    } else {
+                        ""
+                    }
+                ),
+                own: (!offer.is_some_and(Offer::stands_the_servers_own))
+                    .then(|| "Use the server's own model".to_owned()),
+            },
+        },
+    )
 }
 
 /// What the Landing says where it stands in no Workspace of its Remote, naming
@@ -972,6 +1032,7 @@ mod tests {
             origin_named: true,
             agent: None,
             offer: None,
+            unread: None,
             worktrees: Worktrees::Directory,
         };
         let landing = landing(Some(("desk", Some(&workspace))), &known, None);
@@ -1678,6 +1739,102 @@ mod tests {
         );
         assert_eq!(landing.models, None);
         assert_eq!(landing.agent.as_deref(), Some("Claude · claude-fable-5-2"));
+    }
+
+    #[test]
+    fn while_it_is_not_known_whether_the_agent_chosen_is_offered_nothing_begins() {
+        let at = remembered("shaman");
+        let shown = |known: &Known, chosen: Option<&AgentSelection>| {
+            super::landing(
+                Some(&stands("desk", Some(&at))),
+                None,
+                known,
+                None,
+                Choosing {
+                    chosen,
+                    ..Choosing::default()
+                },
+            )
+        };
+        let agent = NewSessionAgent::Agent(fable("medium"));
+        let unheard = Known {
+            agent: Some(agent_words(&agent, &UNCATALOGUED, &unlimited())),
+            ..Known::default()
+        };
+        let chosen = fable("high");
+
+        let landing = shown(&unheard, Some(&chosen));
+        assert!(!landing.can_send);
+        let waits = landing.waits.expect("why");
+        assert_eq!(
+            waits.words,
+            "The models are still loading. A session can begin once they have."
+        );
+        assert_eq!(waits.own, None);
+        assert_eq!(landing.agent, None, "not the server's, which it is not");
+
+        // Nothing chosen, the server gives its own and there is nothing to wait on.
+        let landing = shown(&unheard, None);
+        assert!(landing.can_send);
+        assert_eq!(landing.waits, None);
+
+        // What can't be read is said, and the server's own may be taken.
+        let landing = shown(
+            &Known {
+                unread: Some("its sessions may not be read".to_owned()),
+                ..Known::default()
+            },
+            Some(&chosen),
+        );
+        assert!(!landing.can_send);
+        let waits = landing.waits.expect("why");
+        assert_eq!(
+            waits.words,
+            "Could not load the models here: its sessions may not be read."
+        );
+        assert_eq!(waits.own.as_deref(), Some("Use the server's own model"));
+
+        // Out of reach is the nearer reason.
+        let landing = shown(
+            &Known {
+                unreachable: true,
+                ..unheard.clone()
+            },
+            Some(&chosen),
+        );
+        assert_eq!(landing.waits, None);
+        assert!(landing.unreachable.is_some() && !landing.can_send);
+    }
+
+    #[test]
+    fn nothing_is_claimed_of_the_agent_of_a_remote_out_of_reach() {
+        let at = remembered("shaman");
+        let known = Known {
+            agent: Some(agent_words(
+                &NewSessionAgent::NoAgent,
+                &UNCATALOGUED,
+                &unlimited(),
+            )),
+            ..Known::default()
+        };
+        assert_eq!(
+            landing(Some(("desk", Some(&at))), &known, None)
+                .agent
+                .as_deref(),
+            Some("Agent unavailable")
+        );
+        for apart in [
+            Known {
+                unreachable: true,
+                ..known.clone()
+            },
+            Known {
+                behind: Some(Behind::Server),
+                ..known
+            },
+        ] {
+            assert_eq!(landing(Some(("desk", Some(&at))), &apart, None).agent, None);
+        }
     }
 
     fn health(protocol_version: u32) -> Health {

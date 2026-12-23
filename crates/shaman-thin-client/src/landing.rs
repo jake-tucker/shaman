@@ -496,6 +496,12 @@ impl Landings {
         window.agent.send_replace(Some(agent));
     }
 
+    /// Has `window`'s Landing begin Sessions with whichever Agent the Server
+    /// gives, what the phone remembers standing.
+    pub fn leave_agent(&self, window: &WindowLanding) {
+        window.agent.send_replace(None);
+    }
+
     /// Forgets the Remote `remote`, whose Pairing ended: each Landing that
     /// stood there goes to the Remote last chosen that is still held, or to
     /// none, and no other moves.

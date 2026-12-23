@@ -289,6 +289,11 @@
       try choose { models throws(ActError) in try models.setting(option, to: on ? "on" : "off") }
     }
 
+    public func leaveModelToServer() {
+      chosenModel.withLock { $0 = nil }
+      tellLanding()
+    }
+
     public func searchModels(_ text: String) {
       modelQuery.withLock { $0 = text }
       tellLanding()
@@ -311,6 +316,9 @@
       }
       if let workingCopy = landing.workingCopy {
         throw .Invalid(message: workingCopy)
+      }
+      if let waits = landing.waits {
+        throw .Invalid(message: waits.words)
       }
       if newWorktree && landing.worktree == nil {
         throw .Invalid(message: "No new worktree can be made in this workspace")
@@ -357,7 +365,7 @@
           asks: remotes == nil
             ? "Pair with a server to begin a session there" : "Choose a server or a workspace to begin in.",
           elsewhere: remotes == nil ? nil : "Begin somewhere else", worktree: nil, workingCopy: nil, models: nil,
-          agent: nil, providerGlyph: nil,
+          agent: nil, waits: nil, providerGlyph: nil,
           unreachable: nil,
           note: note, tag: nil, withheld: nil,
           placeholder: "Message", canSend: false,
@@ -365,7 +373,7 @@
       }
       return fake.landing(
         on: remote, in: place.workspace, finding: place.finding != nil, remotes: remotes, note: note,
-        models: currentModels())
+        models: currentModels(), chosen: chosenModel.withLock { $0 })
     }
 
     // MARK: The Workspace Picker

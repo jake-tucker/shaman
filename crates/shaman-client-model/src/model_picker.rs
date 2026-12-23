@@ -1752,11 +1752,7 @@ impl ModelPicker {
         selection: &AgentSelection,
     ) -> Option<&str> {
         match self.status_for(origin, &selection.provider) {
-            Some(
-                ProviderCatalogStatus::Failed { message }
-                | ProviderCatalogStatus::Stale { message },
-            ) => Some(message),
-            Some(_) => None,
+            Some(status) => why_unread(status),
             None => self.unread.get(origin).map(String::as_str),
         }
     }
@@ -3090,6 +3086,17 @@ fn still_to_be_listed(status: &ProviderCatalogStatus) -> bool {
             | ProviderCatalogStatus::Failed { .. }
             | ProviderCatalogStatus::Unknown
     )
+}
+
+/// Why a Provider's Models could not be read as they stand now, where that is
+/// how it stands.
+pub fn why_unread(status: &ProviderCatalogStatus) -> Option<&str> {
+    match status {
+        ProviderCatalogStatus::Failed { message } | ProviderCatalogStatus::Stale { message } => {
+            Some(message)
+        }
+        _ => None,
+    }
 }
 
 fn is_disabled(status: &ProviderCatalogStatus) -> bool {

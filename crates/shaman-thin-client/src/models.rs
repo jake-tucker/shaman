@@ -16,10 +16,13 @@
 //!
 //! What is chosen on a window's Landing stands there until it is changed, on
 //! whichever Remote offers it, and the phone remembers it for the windows made
-//! after; where the Remote does not offer it, the Server's own stands. Nothing is chosen where the Server names
-//! no Agent, has yet to say, or is too old to say, or before its catalog is
-//! in hand: the Landing shows what it says, or nothing, as it did. Nor is
-//! anything chosen where the Server lets this phone begin no Session.
+//! after; where the Remote does not offer it, the Server's own stands. While
+//! it is not known whether the Remote offers it, neither stands and nothing
+//! begins ([`Waits`]), so that what is shown is what a Session begins with.
+//! With nothing chosen, nothing stands to be chosen where the Server names no
+//! Agent, has yet to say, or is too old to say, or before its catalog is in
+//! hand: the Landing shows what it says, or nothing. Nor is anything chosen
+//! where the Server lets this phone begin no Session.
 //!
 //! Where the Server holds this phone's work to a limit, it takes none of the
 //! modes an ACP Provider's Model may offer (ADR-0107). The mode stands at the
@@ -29,7 +32,7 @@
 //! while a mode was allowed, which names it again once it is allowed again.
 
 use shaman_client_model::{
-    model_picker::{ModelOffer, compact_count, in_picker_order, price_glyph},
+    model_picker::{ModelOffer, compact_count, in_picker_order, price_glyph, why_unread},
     remote_access::RemoteAccess,
 };
 use shaman_protocol::{
@@ -203,12 +206,47 @@ pub(crate) fn as_allowed(
     }
 }
 
+/// Why a Session is not begun yet with the combination chosen: it is not
+/// known whether the Remote offers it, and it gives way to no other in
+/// silence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Waits {
+    /// Its Models are still to be read.
+    Loading,
+    /// They could not be, as this says.
+    Unread(String),
+}
+
+impl Waits {
+    /// Of Models that could not be read for `unread`, or are still to be.
+    fn of(unread: Option<&str>) -> Self {
+        unread.map_or(Self::Loading, |why| Self::Unread(why.to_owned()))
+    }
+}
+
+/// Why nothing can be begun with `chosen` yet on a Remote that offers `offer`,
+/// or whose catalog is not in hand, as it can't be read where `unread` says
+/// why. None where nothing is chosen, which its Server gives its own.
+pub(crate) fn waits(
+    chosen: Option<&AgentSelection>,
+    offer: Option<&Offer>,
+    unread: Option<&str>,
+) -> Option<Waits> {
+    let chosen = chosen?;
+    match offer {
+        Some(offer) => offer.waits(chosen),
+        None => Some(Waits::of(unread)),
+    }
+}
+
 /// What a Remote offers a Session begun on it to run on: the Agent it would
 /// give one that names none, its Model Catalog, and what of that it lets
 /// this phone choose.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Offer {
-    default: AgentSelection,
+    /// The Agent it would give one that names none, where it says and its
+    /// catalog lists that Agent's Model.
+    default: Option<AgentSelection>,
     providers: Providers,
     access: RemoteAccess,
 }
@@ -216,22 +254,22 @@ pub(crate) struct Offer {
 impl Offer {
     /// What a Remote that says a new Session would get `agent`, whose
     /// catalog reads `providers`, and which lets this phone do what `access`
-    /// says, offers; none where it lets it begin no Session, where it names
-    /// no Agent or has yet to say, or where its catalog is not in hand or
-    /// does not list that Agent's Model.
+    /// says, offers; none where it lets it begin no Session, or where its
+    /// catalog is not in hand.
     pub fn of(
         agent: Option<&NewSessionAgent>,
         providers: &Providers,
         access: &RemoteAccess,
     ) -> Option<Self> {
-        let NewSessionAgent::Agent(default) = agent.filter(|_| access.operates())? else {
-            return None;
+        let catalog = providers.catalog().filter(|_| access.operates())?;
+        let default = match agent {
+            Some(NewSessionAgent::Agent(default)) => catalog
+                .model(&default.provider, &default.model)
+                .map(|_| as_allowed(default, providers, access)),
+            Some(NewSessionAgent::NoAgent) | None => None,
         };
-        providers
-            .catalog()?
-            .model(&default.provider, &default.model)?;
         Some(Self {
-            default: as_allowed(default, providers, access),
+            default,
             providers: providers.clone(),
             access: access.clone(),
         })
@@ -315,10 +353,36 @@ impl Offer {
         }
     }
 
-    /// The combination a Session begun now begins with: `chosen`, where
-    /// the catalog still offers it, and the Server's own otherwise.
-    pub fn standing(&self, chosen: Option<&AgentSelection>) -> AgentSelection {
-        self.named(chosen).unwrap_or_else(|| self.default.clone())
+    /// The combination a Session begun now begins with, as far as is known:
+    /// `chosen`, where the catalog still offers it, and the Server's own where
+    /// it does not or nothing is; none while it is not known whether it does.
+    pub fn standing(&self, chosen: Option<&AgentSelection>) -> Option<AgentSelection> {
+        match chosen.map(|chosen| self.judged(chosen)) {
+            Some(ModelOffer::NotKnown) => None,
+            Some(ModelOffer::Offered(offered)) => {
+                self.choice(offered).or_else(|| self.default.clone())
+            }
+            Some(ModelOffer::NotOffered) | None => self.default.clone(),
+        }
+    }
+
+    /// Why nothing can be begun with `chosen` yet, where it is not known
+    /// whether the Remote offers it.
+    fn waits(&self, chosen: &AgentSelection) -> Option<Waits> {
+        if self.judged(chosen) != ModelOffer::NotKnown {
+            return None;
+        }
+        let unread = self
+            .sections()
+            .iter()
+            .find(|hosted| hosted.provider == chosen.provider)
+            .and_then(|hosted| why_unread(&hosted.status));
+        Some(Waits::of(unread))
+    }
+
+    /// Whether the Server's own combination can be chosen among the tiles.
+    pub fn stands_the_servers_own(&self) -> bool {
+        self.default.is_some()
     }
 
     /// Holds `agent`, what a Session being begun was to name, and `used`,
@@ -347,7 +411,7 @@ impl Offer {
             .recents
             .iter()
             .filter_map(|recent| self.whole(recent));
-        for selection in std::iter::once(self.default.clone()).chain(kept) {
+        for selection in self.default.iter().cloned().chain(kept) {
             let key = self.key(&selection);
             if !keys.contains(&key) {
                 keys.push(key);
@@ -356,18 +420,37 @@ impl Offer {
         }
         tiles.truncate(TILES);
         keys.truncate(TILES);
-        let standing = self.standing(choosing.chosen);
-        if !keys.contains(&self.key(&standing)) {
-            tiles.insert(1, standing);
+        if let Some(standing) = self.standing(choosing.chosen)
+            && !keys.contains(&self.key(&standing))
+        {
+            tiles.insert(usize::from(self.default.is_some()), standing);
             tiles.truncate(TILES);
         }
         tiles
     }
 
-    /// The selector as `choosing` stands.
-    pub fn selector(&self, choosing: Choosing<'_>) -> ModelSelector {
+    /// Whether any Model it lists can be chosen now.
+    pub fn has_a_model(&self) -> bool {
+        self.sections().iter().any(|hosted| {
+            hosted
+                .models
+                .iter()
+                .any(|model| unavailable(hosted, model).is_none())
+        })
+    }
+
+    /// The selector as `choosing` stands; none where there is nothing to
+    /// choose beside: no combination stands, and it is not that what was chosen
+    /// is yet to be known of while another Model could be.
+    pub fn selector(&self, choosing: Choosing<'_>) -> Option<ModelSelector> {
         let standing = self.standing(choosing.chosen);
-        let chosen = self.key(&standing);
+        let waits = choosing
+            .chosen
+            .is_some_and(|chosen| self.waits(chosen).is_some());
+        if standing.is_none() && self.default.is_none() && !(waits && self.has_a_model()) {
+            return None;
+        }
+        let chosen = standing.as_ref().map(|standing| self.key(standing));
         let tiles = self
             .combinations(choosing)
             .into_iter()
@@ -376,13 +459,13 @@ impl Offer {
                 let parts = selection_parts(&selection, &self.providers);
                 let id = self.key(&selection);
                 ModelTile {
-                    chosen: id == chosen,
+                    chosen: Some(&id) == chosen.as_ref(),
                     id,
                     glyph: parts.provider.glyph,
                     name: parts.model,
                     detail: std::iter::once(parts.provider.name)
                         .chain(parts.choices)
-                        .chain((index == 0).then(|| DEFAULT.to_owned()))
+                        .chain((index == 0 && self.default.is_some()).then(|| DEFAULT.to_owned()))
                         .collect::<Vec<_>>()
                         .join(" · "),
                 }
@@ -412,8 +495,9 @@ impl Offer {
                                     .filter(|about| !about.is_empty())
                             }),
                             facts: facts(model),
-                            chosen: model.provider == standing.provider
-                                && model.id == standing.model,
+                            chosen: standing.as_ref().is_some_and(|standing| {
+                                model.provider == standing.provider && model.id == standing.model
+                            }),
                         }
                     })
                     .collect::<Vec<_>>();
@@ -425,7 +509,7 @@ impl Offer {
                 })
             })
             .collect::<Vec<_>>();
-        ModelSelector {
+        Some(ModelSelector {
             tiles,
             other: OTHER.to_owned(),
             sheet: ModelSheet {
@@ -433,9 +517,11 @@ impl Offer {
                 search: SEARCH.to_owned(),
                 nothing: providers.is_empty().then(|| NOTHING_MATCHES.to_owned()),
                 providers,
-                options: self.option_rows(&standing),
+                options: standing
+                    .map(|standing| self.option_rows(&standing))
+                    .unwrap_or_default(),
             },
-        }
+        })
     }
 
     /// The options of the Model of `standing` as the sheet's foot stands
@@ -518,7 +604,8 @@ impl Offer {
     /// no Agent gets.
     fn choice(&self, selection: AgentSelection) -> Option<AgentSelection> {
         let selection = self.known(selection);
-        (self.key(&selection) != self.key(&self.default)).then_some(selection)
+        let own = self.default.as_ref().map(|own| self.key(own));
+        (Some(self.key(&selection)) != own).then_some(selection)
     }
 
     /// What choosing the Model the sheet's row `id` names chooses, where
@@ -539,8 +626,10 @@ impl Offer {
         if let Some(why) = unavailable(hosted, model) {
             return Err(ActError::Invalid { message: why });
         }
-        let standing = self.standing(chosen);
-        if standing.provider == model.provider && standing.model == model.id {
+        if let Some(standing) = self.standing(chosen)
+            && standing.provider == model.provider
+            && standing.model == model.id
+        {
             return Ok(self.choice(standing));
         }
         // Which names no option only the user chooses, a mode among them.
@@ -568,7 +657,7 @@ impl Offer {
         option: &str,
         value: OptionSet<'_>,
     ) -> Result<Option<AgentSelection>, ActError> {
-        let mut selection = self.standing(chosen);
+        let mut selection = self.standing(chosen).ok_or_else(no_longer_offered)?;
         let descriptor = self
             .model(&selection)
             .and_then(|model| {
@@ -616,7 +705,7 @@ impl Offer {
     /// looked at.
     pub(crate) fn naming(default: AgentSelection) -> Self {
         Self {
-            default,
+            default: Some(default),
             providers: crate::providers::UNCATALOGUED.clone(),
             access: RemoteAccess::unnamed(None),
         }

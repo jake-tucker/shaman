@@ -276,6 +276,10 @@ final class LiveWindow: WindowCore {
     try choosing { try window.chooseModelOption(option: option, choice: choice) }
   }
 
+  public func leaveModelToServer() {
+    window.leaveModelToServer()
+  }
+
   public func toggleModelOption(_ option: String, on: Bool) throws(ActError) {
     try choosing { try window.toggleModelOption(option: option, on: on) }
   }
