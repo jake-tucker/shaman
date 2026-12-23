@@ -377,7 +377,8 @@ async fn the_remote_the_workspace_on_each_and_the_agent_chosen_are_remembered_fo
         "left where it stood"
     );
     let next = phone.another_window();
-    assert_eq!(next.landing_origin().await, stands("lab", Some("notes")));
+    next.landing_origin_until(|shown| *shown == stands("lab", Some("notes")))
+        .await;
 
     // Where the Remote offers no such Agent, its Server's own stands, and what
     // is remembered stays.
@@ -397,4 +398,29 @@ async fn the_remote_the_workspace_on_each_and_the_agent_chosen_are_remembered_fo
     desk.shutdown().await;
     lab.shutdown().await;
     attic.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_remembered_that_is_gone_is_passed_over_for_a_window_made_after() {
+    let desk = ServingServer::start("thin-landing-gone-desk").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let gone = workspace(&holder, "gone");
+    worked(&desk, &gone, "Map what goes").await;
+    worked(&desk, &workspace(&holder, "notes"), "Sort the notes").await;
+    let phone = Phone::new();
+    pair(&phone, &desk, "desk").await;
+    phone.choose_workspace("desk", "gone").await;
+    assert_eq!(phone.landing_origin().await, stands("desk", Some("gone")));
+
+    std::fs::remove_dir_all(&gone).expect("it goes");
+    let next = phone.another_window();
+    next.landing_origin_until(|shown| *shown == stands("desk", Some("notes")))
+        .await;
+    let phone = phone.relaunched();
+    phone
+        .landing_origin_until(|shown| *shown == stands("desk", Some("notes")))
+        .await;
+
+    phone.shutdown();
+    desk.shutdown().await;
 }

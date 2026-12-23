@@ -373,7 +373,7 @@ async fn narrowing_moves_no_landing_and_no_scope_is_kept() {
     phone.listing_until(|listing| listing.title == "desk").await;
     assert_eq!(phone.landing_origin().await, stands);
     let phone = phone.relaunched();
-    assert_eq!(phone.landing_origin().await, stands);
+    phone.landing_origin_until(|shown| *shown == stands).await;
     let listing = phone
         .listing_until(|listing| listing.active.len() == 3)
         .await;
@@ -428,11 +428,10 @@ async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_mo
         "{:?}",
         restored.scopes
     );
-    assert_eq!(
-        phone.landing_origin().await,
-        origin("lab", Some(WORKING)),
-        "restoring a scope moves nothing"
-    );
+    // Restoring a scope moves nothing.
+    phone
+        .landing_origin_until(|shown| *shown == origin("lab", Some(WORKING)))
+        .await;
 
     // A Remote's whole is handed back as it was kept.
     phone
@@ -523,11 +522,10 @@ async fn a_remote_paired_again_under_a_new_name_keeps_the_workspace_remembered_f
         origin("studio", Some("shaman"))
     );
     let phone = phone.relaunched();
-    assert_eq!(
-        phone.landing_origin().await,
-        origin("studio", Some("shaman")),
-        "kept under its new name"
-    );
+    // Kept under its new name.
+    phone
+        .landing_origin_until(|shown| *shown == origin("studio", Some("shaman")))
+        .await;
 
     phone.shutdown();
     desk.shutdown().await;

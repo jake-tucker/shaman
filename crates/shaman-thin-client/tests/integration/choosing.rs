@@ -691,7 +691,9 @@ async fn a_session_begun_runs_on_the_agent_chosen_which_is_kept_among_the_tiles_
     drop(reading);
     let phone = phone.relaunched();
     let landing = phone
-        .landing_until(|landing| tiles(landing).iter().any(|tile| tile.0 == chosen.0))
+        .landing_until(|landing| {
+            selects(landing) && tiles(landing).iter().any(|tile| tile.0 == chosen.0)
+        })
         .await;
     if tiles(&landing)[0].0 == own.0 {
         assert_eq!(
@@ -1051,8 +1053,9 @@ async fn the_servers_own_agent_at_another_effort_names_none_of_its_mode_below_un
     let phone = phone.relaunched();
     let landing = phone
         .landing_until(|landing| {
-            // Launched again, it may have yet to hear the limit afresh.
-            landing.tag.is_some() && selects(landing)
+            // Launched again, it may have yet to hear the limit afresh, and to
+            // find its Workspace.
+            landing.tag.is_some() && selects(landing) && landing.finding.is_none()
         })
         .await;
     assert_eq!(

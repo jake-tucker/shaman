@@ -16,7 +16,9 @@
 //! open is moved by no other's choice.
 //!
 //! A Landing brought to a Remote and to no Workspace of it finds one there
-//! itself, as [`finding`] says, and begins nothing until it has.
+//! itself, as [`finding`] says, and begins nothing until it has. So does one
+//! nobody moves there, as a new window's: what is remembered is where it
+//! looks first, and may be gone.
 
 pub(crate) mod finding;
 
@@ -219,12 +221,10 @@ impl Place {
     }
 
     /// Stands it where a Landing nobody moves begins: at the Remote `remote`,
-    /// in the Workspace `remembered` last chosen there.
-    fn stand_at_home(&mut self, remote: Option<String>, remembered: &RememberedLandings) {
-        let workspace = remote
-            .as_ref()
-            .and_then(|remote| remembered.workspaces.get(remote).cloned());
-        self.stand(remote, workspace, Way::Home);
+    /// to find a Workspace there, the last chosen first, which may be gone
+    /// since.
+    fn stand_at_home(&mut self, remote: Option<String>) {
+        self.stand(remote, None, Way::Home);
     }
 }
 
@@ -395,7 +395,7 @@ impl Landings {
         let window = {
             let remembered = locked(&self.remembered);
             let mut place = Place::default();
-            place.stand_at_home(remembered.last_chosen(&self.held()).cloned(), &remembered);
+            place.stand_at_home(remembered.last_chosen(&self.held()).cloned());
             let window = Arc::new(WindowLanding {
                 place: watch::Sender::new(place),
                 agent: watch::Sender::new(remembered.agent.clone()),
@@ -435,7 +435,7 @@ impl Landings {
             window.place.send_if_modified(|place| {
                 let nowhere = place.remote.is_none();
                 if nowhere {
-                    place.stand_at_home(Some(only.clone()), &remembered);
+                    place.stand_at_home(Some(only.clone()));
                 }
                 nowhere
             });
@@ -546,7 +546,7 @@ impl Landings {
                 }
                 let stood_there = place.remote.as_deref() == Some(remote);
                 if stood_there {
-                    place.stand_at_home(next.cloned(), &remembered);
+                    place.stand_at_home(next.cloned());
                 }
                 stood_there
             });
@@ -581,7 +581,7 @@ impl Landings {
                 Some(workspace) => {
                     place.stand(Some(kept.remote.clone()), Some(workspace), Way::Home);
                 }
-                None => place.stand_at_home(Some(kept.remote.clone()), &remembered),
+                None => place.stand_at_home(Some(kept.remote.clone())),
             });
             drop(remembered);
             self.show();

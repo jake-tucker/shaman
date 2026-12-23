@@ -194,10 +194,9 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
     );
     let phone = phone.relaunched();
     assert_eq!(listed(&phone).await, ["study", "lab"]);
-    assert_eq!(
-        standing(&phone.landing_origin().await),
-        Some(("study", "study · shaman"))
-    );
+    phone
+        .landing_origin_until(|origin| standing(origin) == Some(("study", "study · shaman")))
+        .await;
     phone
         .listing_until(|listing| places(listing).contains(&("Tidy the build", "study · shaman")))
         .await;
@@ -473,17 +472,12 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
         "its Peer was withdrawn there"
     );
     assert_eq!(listed(&phone).await, ["lab"]);
-    let origin = phone.landing_origin().await;
-    assert_eq!(
-        standing(&origin),
-        Some(("lab", "lab · notes")),
-        "at the Remote chosen before"
-    );
+    // At the Remote chosen before.
+    phone
+        .landing_origin_until(|origin| standing(origin) == Some(("lab", "lab · notes")))
+        .await;
     let notice = phone.notice_until(Option::is_some).await.expect("said");
-    assert_eq!(
-        notice.words,
-        "desk was removed. New sessions begin in lab · notes"
-    );
+    assert_eq!(notice.words, "desk was removed. New sessions begin in lab");
     let listing = phone
         .listing_until(|listing| listing.active.len() == 1)
         .await;
@@ -512,11 +506,10 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
     let phone = phone.relaunched();
     assert_eq!(listed(&phone).await, ["lab"]);
     pair(&phone, &desk, "desk").await;
-    assert_eq!(
-        standing(&phone.landing_origin().await),
-        Some(("lab", "lab · notes")),
-        "pairing again is no choice of where to begin"
-    );
+    // Pairing again is no choice of where to begin.
+    phone
+        .landing_origin_until(|origin| standing(origin) == Some(("lab", "lab · notes")))
+        .await;
     assert_eq!(phone.window.draft(on_desk).text, "");
 
     desk.shutdown().await;

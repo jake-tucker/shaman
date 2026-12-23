@@ -596,11 +596,13 @@ async fn a_session_opened_elsewhere_is_read_from_its_own_origin_and_moves_no_lan
     }
 
     let phone = phone.relaunched();
-    assert!(
-        matches!(&phone.landing_origin().await, LandingOrigin::Remote { begins_in, .. }
-            if begins_in.place == "lab · tidy"),
-        "the last choice is kept from one run to the next"
-    );
+    // The last choice is kept from one run to the next.
+    phone
+        .landing_origin_until(|origin| {
+            matches!(origin, LandingOrigin::Remote { begins_in, .. }
+                if begins_in.place == "lab · tidy")
+        })
+        .await;
 
     phone.shutdown();
     desk.shutdown().await;

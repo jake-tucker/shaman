@@ -175,13 +175,17 @@ async fn only_a_choice_of_where_to_begin_moves_a_landing_and_nothing_done_in_one
     // A window made now begins at the Remote last chosen in any window, in the
     // Workspace last chosen there, listing every Workspace.
     let third = phone.another_window();
-    assert_eq!(third.landing_origin().await, origin("lab", Some("notes")));
+    third
+        .landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
+        .await;
     assert_eq!(third.listing_until(|_| true).await.title, "All workspaces");
 
     // The phone keeps the last choice of any window.
     drop((other, third));
     let phone = phone.relaunched();
-    assert_eq!(phone.landing_origin().await, origin("lab", Some("notes")));
+    phone
+        .landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
+        .await;
 
     phone.shutdown();
     desk.shutdown().await;
@@ -528,11 +532,11 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
     // its own scope, whatever was last chosen in another.
     drop(other);
     let phone = phone.relaunched_before_a_window();
-    assert_eq!(
-        phone.another_window().landing_origin().await,
-        origin("lab", Some("notes")),
-        "a window begins where one was last chosen"
-    );
+    // A window begins where one was last chosen.
+    phone
+        .another_window()
+        .landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
+        .await;
     let here = phone.window_kept(&kept_here);
     here.window.restore_listing(scope_here);
     let there = phone.window_kept(&kept_there);
@@ -550,7 +554,9 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
     // Handed back, it is no choice: a window made now begins where one was
     // last chosen.
     let later = phone.another_window();
-    assert_eq!(later.landing_origin().await, origin("lab", Some("notes")));
+    later
+        .landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
+        .await;
     drop(later);
 
     // One whose Remote is gone falls to the Remote last chosen that is still
@@ -568,7 +574,8 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
     let phone = phone.relaunched_before_a_window();
     let here = phone.window_kept(&kept_here);
     here.window.restore_listing(shaman);
-    assert_eq!(here.landing_origin().await, origin("lab", Some("notes")));
+    here.landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
+        .await;
     assert_eq!(
         here.listing_until(|listing| !listing.active.is_empty())
             .await
@@ -578,7 +585,9 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
 
     // What this build cannot read of what the scene kept moves nothing.
     let unread = phone.window_kept("not a landing");
-    assert_eq!(unread.landing_origin().await, origin("lab", Some("notes")));
+    unread
+        .landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
+        .await;
 
     drop((here, unread));
     phone.shutdown();
@@ -770,15 +779,13 @@ async fn a_kept_landing_finds_its_remote_renamed_and_the_workspace_it_kept_or_th
         .expect("renamed");
     drop(bare);
     let phone = phone.relaunched_before_a_window();
-    assert_eq!(
-        phone.another_window().landing_origin().await,
-        origin("studio", Some("shaman"))
-    );
+    phone
+        .another_window()
+        .landing_origin_until(|shown| *shown == origin("studio", Some("shaman")))
+        .await;
     let here = phone.window_kept(&kept_bare);
-    assert_eq!(
-        here.landing_origin().await,
-        origin("studio", Some("shaman"))
-    );
+    here.landing_origin_until(|shown| *shown == origin("studio", Some("shaman")))
+        .await;
     let there = phone.window_kept(&kept_shaman);
     assert_eq!(
         there.landing_origin().await,

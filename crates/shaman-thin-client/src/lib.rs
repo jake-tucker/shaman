@@ -2089,6 +2089,14 @@ impl Inner {
         // Moved before anything is awaited, so nothing begins where the phone
         // is no longer paired.
         self.landings.leave(&stored.remote.fingerprint);
+        // Said of where each went as it went there, whatever is found there
+        // meanwhile.
+        let moved = stood_there
+            .windows
+            .iter()
+            .filter(|(_, there)| *there)
+            .map(|(window, _)| (window, Self::begins_in(window)))
+            .collect::<Vec<_>>();
         let forgotten = name.clone();
         let landings = self.landings.clone();
         let shown = self
@@ -2120,9 +2128,9 @@ impl Inner {
         {
             window.notices.say(ending.stepped_back_words(&name));
         }
-        if stood_there.windows.iter().any(|(_, there)| *there) {
-            for (window, _) in stood_there.windows.iter().filter(|(_, there)| *there) {
-                if let Some(words) = ending.words(&name, Self::begins_in(window).as_deref()) {
+        if !moved.is_empty() {
+            for (window, begins_in) in moved {
+                if let Some(words) = ending.words(&name, begins_in.as_deref()) {
                     window.notices.say(words);
                 }
             }
@@ -3146,7 +3154,11 @@ mod tests {
             "finding a workspace there"
         );
         let second = landings.window();
-        assert_eq!(stands(&core, &second).as_deref(), Some("lab · notes"));
+        assert_eq!(
+            stands(&core, &second).as_deref(),
+            Some("lab"),
+            "to look first in the Workspace last chosen there, which may be gone"
+        );
         assert!(landings.choose_workspace(&second, "desk-key", workspace("dotfiles")));
         assert_eq!(stands(&core, &first).as_deref(), Some("lab"));
         assert_eq!(
@@ -3157,7 +3169,7 @@ mod tests {
                 .begins_in()
                 .unwrap()
                 .said,
-            "New sessions begin in desk · dotfiles"
+            "New sessions begin in desk"
         );
     }
 
@@ -3196,7 +3208,7 @@ mod tests {
 
         hold(&core, &["lab", "attic", "shed"]);
         landings.leave("desk-key");
-        assert_eq!(stands(&core, &there).as_deref(), Some("lab · notes"));
+        assert_eq!(stands(&core, &there).as_deref(), Some("lab"));
         hold(&core, &["attic", "shed"]);
         landings.leave("lab-key");
         assert_eq!(stands(&core, &there), None, "none was chosen before it");
