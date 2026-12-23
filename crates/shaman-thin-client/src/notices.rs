@@ -3,11 +3,11 @@
 //! newer than the app, once a change it sent was passed over as one this
 //! build does not know (ADR-0078), which is said once for each Remote for as
 //! long as the core runs, however many more such changes that Remote sends;
-//! and that a Pairing has ended, and where the Outlook turned for it.
+//! and that a Pairing has ended, and where the Landing went for it.
 //!
 //! Each window says them for itself: a Remote found newer is said once in
 //! each window, a window made later included, and seen in one it stays to be
-//! seen in the other. A Pairing ending is said in each window whose Outlook
+//! seen in the other. A Pairing ending is said in each window whose Landing
 //! stood there; where none stood there, why it ended is said once, by one
 //! window. A window holding a screen opened from inside a tree headed on
 //! another Server than the screen's own says, once, that the screen stepped

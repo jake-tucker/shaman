@@ -11,7 +11,7 @@ final class WorkspacePickerTests: XCTestCase {
   @MainActor
   private func launched(_ scenario: String, _ arguments: [String] = []) -> XCUIApplication {
     let app = XCUIApplication()
-    // As a new scene opens, so that the Outlook is the scenario's, and not one an earlier test's scene kept.
+    // As a new scene opens, so that the Landing is the scenario's, and not one an earlier test's scene kept.
     app.launchArguments = ["--fake", scenario, "--forget-scene"] + arguments
     app.launch()
     return app

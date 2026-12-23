@@ -20,7 +20,7 @@ use shaman::{
     provider::ProviderEvent,
 };
 use shaman_thin_client::{
-    ActError, Draft, DraftListener, ItemKind, Listing, Outlook, PairingOutcome,
+    ActError, Draft, DraftListener, ItemKind, LandingOrigin, Listing, PairingOutcome,
 };
 
 /// The file the core keeps its drafts in.
@@ -400,7 +400,9 @@ async fn the_drafts_of_a_remote_no_longer_held_are_dropped_and_no_others() {
     phone.choose_remote("lab").await.expect("chosen");
     let landing = phone.landing_until(|_| true).await.draft;
     phone
-        .outlook_until(|outlook| matches!(outlook, Outlook::Remote { name, .. } if name == "lab"))
+        .landing_origin_until(
+            |origin| matches!(origin, LandingOrigin::Remote { name, .. } if name == "lab"),
+        )
         .await;
     phone
         .window

@@ -2,14 +2,14 @@
 //! a Remote renamed keeps its Pairing and everything remembered for it, and
 //! one removed is asked to withdraw this phone's Peer where it answers and
 //! is forgotten either way, with its drafts and what was remembered for it.
-//! Where the Pairing under the Outlook ends, by removal on either side, the
-//! Outlook turns to the Remote turned toward before it, saying why, or to
+//! Where the Pairing under the Landing ends, by removal on either side, the
+//! Landing goes to the Remote chosen before it, saying why, or to
 //! none.
 
 use std::time::Duration;
 
 use shaman::protocol::{Peer, Way};
-use shaman_thin_client::{ActError, Listing, Outlook, PairingOutcome, WayState};
+use shaman_thin_client::{ActError, LandingOrigin, Listing, PairingOutcome, WayState};
 
 use crate::support::{self, Gate, Phone, ServingServer};
 
@@ -42,10 +42,10 @@ fn workspace(holder: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
 
 /// The Remote the Landing stands at, by name, and where a Session begun now
 /// would begin.
-fn standing(outlook: &Outlook) -> Option<(&str, &str)> {
-    match outlook {
-        Outlook::Nowhere | Outlook::Unchosen { .. } => None,
-        Outlook::Remote {
+fn standing(origin: &LandingOrigin) -> Option<(&str, &str)> {
+    match origin {
+        LandingOrigin::Nowhere | LandingOrigin::Unchosen { .. } => None,
+        LandingOrigin::Remote {
             name, begins_in, ..
         } => Some((name.as_str(), begins_in.place.as_str())),
     }
@@ -150,9 +150,9 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
         desk_key,
         "the same Remote"
     );
-    let outlook = phone.outlook().await;
+    let origin = phone.landing_origin().await;
     assert_eq!(
-        standing(&outlook),
+        standing(&origin),
         Some(("study", "study · shaman")),
         "where the Landing stands goes with the name"
     );
@@ -195,7 +195,7 @@ async fn a_remote_renamed_keeps_its_pairing_and_what_was_remembered_for_it() {
     let phone = phone.relaunched();
     assert_eq!(listed(&phone).await, ["study", "lab"]);
     assert_eq!(
-        standing(&phone.outlook().await),
+        standing(&phone.landing_origin().await),
         Some(("study", "study · shaman"))
     );
     phone
@@ -473,9 +473,9 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
         "its Peer was withdrawn there"
     );
     assert_eq!(listed(&phone).await, ["lab"]);
-    let outlook = phone.outlook().await;
+    let origin = phone.landing_origin().await;
     assert_eq!(
-        standing(&outlook),
+        standing(&origin),
         Some(("lab", "lab · notes")),
         "at the Remote chosen before"
     );
@@ -513,7 +513,7 @@ async fn removing_a_remote_withdraws_its_peer_and_forgets_it_with_its_drafts_and
     assert_eq!(listed(&phone).await, ["lab"]);
     pair(&phone, &desk, "desk").await;
     assert_eq!(
-        standing(&phone.outlook().await),
+        standing(&phone.landing_origin().await),
         Some(("lab", "lab · notes")),
         "pairing again is no choice of where to begin"
     );
@@ -542,7 +542,11 @@ async fn a_remote_that_does_not_answer_is_forgotten_all_the_same_saying_so() {
     .expect("removed");
 
     assert!(listed(&phone).await.is_empty());
-    assert_eq!(phone.outlook().await, Outlook::Nowhere, "pairing alone");
+    assert_eq!(
+        phone.landing_origin().await,
+        LandingOrigin::Nowhere,
+        "pairing alone"
+    );
     let notice = phone.notice_until(Option::is_some).await.expect("said");
     assert_eq!(
         notice.words,
@@ -572,12 +576,12 @@ async fn the_last_remote_removed_leaves_the_landing_nowhere() {
         .await
         .expect("removed");
 
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
     assert!(desk.peers().await.is_empty());
     let listing = phone.listing_until(|_| true).await;
     assert!(listing.active.is_empty() && listing.unreachable.is_empty());
     let phone = phone.relaunched();
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
 
     desk.shutdown().await;
     phone.shutdown();
@@ -601,10 +605,10 @@ async fn a_pairing_its_server_ends_sends_the_landing_to_the_remote_chosen_before
 
     desk.remove_peer(&phone.fingerprint()).await;
 
-    let outlook = phone
-        .outlook_until(|outlook| standing(outlook).is_some_and(|(name, _)| name == "lab"))
+    let origin = phone
+        .landing_origin_until(|origin| standing(origin).is_some_and(|(name, _)| name == "lab"))
         .await;
-    assert_eq!(standing(&outlook), Some(("lab", "lab")));
+    assert_eq!(standing(&origin), Some(("lab", "lab")));
     let notice = phone.notice_until(Option::is_some).await.expect("said");
     assert_eq!(
         notice.words,
@@ -631,7 +635,7 @@ async fn a_phone_whose_one_server_ended_its_pairing_offers_pairing_alone() {
     desk.remove_peer(&phone.fingerprint()).await;
 
     phone
-        .outlook_until(|outlook| *outlook == Outlook::Nowhere)
+        .landing_origin_until(|origin| *origin == LandingOrigin::Nowhere)
         .await;
     let notice = phone.notice_until(Option::is_some).await.expect("said");
     assert_eq!(

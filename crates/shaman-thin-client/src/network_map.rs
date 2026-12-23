@@ -6,7 +6,7 @@
 //! Bonjour discovery groups, stored pairings, and access grants). Opening or
 //! watching the map never initiates probes, dials, discovery, permission
 //! prompts, recovery, or active viewing demand, and never changes any window's
-//! outlook or open session.
+//! landing or open session.
 //!
 //! Privacy invariants:
 //! - Default snapshots never include raw IP addresses, technical hostnames,

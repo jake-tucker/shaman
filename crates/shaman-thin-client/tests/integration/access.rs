@@ -20,7 +20,7 @@ use shaman::{
     provider::{ProviderActivityId, ProviderEvent},
 };
 use shaman_thin_client::{
-    ActError, ConversationItem, ItemKind, Outlook, PairingOutcome, SessionFrame,
+    ActError, ConversationItem, ItemKind, LandingOrigin, PairingOutcome, SessionFrame,
 };
 
 const READ_ONLY: &str =
@@ -93,12 +93,12 @@ async fn what_a_server_lets_the_phone_do_is_heard_as_they_pair_and_live_and_kept
     let key = phone.fingerprint();
     server.grant(&key, PeerGrantPreset::Observe.grant()).await;
     says(&phone, "Observe · ask").await;
-    let outlook = phone
-        .outlook_until(
-            |outlook| matches!(outlook, Outlook::Remote { begins_in, .. } if !begins_in.can_begin),
+    let origin = phone
+        .landing_origin_until(
+            |origin| matches!(origin, LandingOrigin::Remote { begins_in, .. } if !begins_in.can_begin),
         )
         .await;
-    let Outlook::Remote { begins_in, .. } = outlook else {
+    let LandingOrigin::Remote { begins_in, .. } = origin else {
         unreachable!("matched above");
     };
     assert_eq!(begins_in.said, "No new sessions on desk · read-only");

@@ -94,7 +94,7 @@ pub use lan_discovery::{
     NetworkUnsatisfiedReason,
 };
 use landing::Landings;
-pub use landing::{BeginsIn, Outlook};
+pub use landing::{BeginsIn, LandingOrigin};
 use listing::Listings;
 pub use listing::{
     ActiveRow, CheckoutLine, FoundRow, Listing, ScopeChoice, ScopeKind, ScopeSection,
@@ -376,7 +376,7 @@ impl ThinClient {
     /// and it says for itself every notice there is to say; or, handed `kept`,
     /// what its scene kept of its Landing, as Swift hands it back after a cold
     /// start, its Landing stands there, as
-    /// [`ThinClientWindow::kept_outlook`] says. Handed back, that is no choice
+    /// [`ThinClientWindow::kept_landing`] says. Handed back, that is no choice
     /// to remember, and one whose Remote is no longer held moves nothing, so
     /// the Landing stands at the Remote last chosen that is still held, or at
     /// none; where that Remote's Pairing ended as no window lived, the window
@@ -2191,8 +2191,8 @@ impl Inner {
     /// Where a Session begun from `window`'s Landing now begins, in words,
     /// while the phone holds a Remote.
     fn begins_in(window: &window::Window) -> Option<String> {
-        let outlook = window.landing.outlook();
-        let begins_in = outlook.borrow().begins_in()?.said.clone();
+        let origin = window.landing.origin();
+        let begins_in = origin.borrow().begins_in()?.said.clone();
         Some(begins_in)
     }
 
@@ -2383,8 +2383,8 @@ pub trait ListingListener: Send + Sync {
 
 /// Hears where a window's Landing stands, at once and on every change.
 #[uniffi::export(with_foreign)]
-pub trait OutlookListener: Send + Sync {
-    fn changed(&self, outlook: Outlook);
+pub trait LandingOriginListener: Send + Sync {
+    fn changed(&self, origin: LandingOrigin);
 }
 
 /// Hears what the Landing shows, at once and on every change.
@@ -3117,7 +3117,7 @@ mod tests {
         let core = opened(directory.path(), &hw);
         let landings = &core.inner.landings;
         let first = landings.window();
-        assert_eq!(*first.outlook().borrow(), Outlook::Nowhere);
+        assert_eq!(*first.origin().borrow(), LandingOrigin::Nowhere);
 
         // The only Remote there is, and then no other for being paired.
         hold(&core, &["desk"]);
@@ -3142,7 +3142,7 @@ mod tests {
         assert_eq!(
             landings
                 .window()
-                .outlook()
+                .origin()
                 .borrow()
                 .begins_in()
                 .unwrap()
@@ -3161,7 +3161,7 @@ mod tests {
         let window = landings.window();
         assert_eq!(stands(&core, &window), None);
         assert_eq!(
-            window.outlook().borrow().begins_in().unwrap().said,
+            window.origin().borrow().begins_in().unwrap().said,
             "New sessions begin where you choose"
         );
         landings.choose_remote(&landings.window(), "lab-key", None);

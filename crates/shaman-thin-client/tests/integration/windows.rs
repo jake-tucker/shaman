@@ -9,7 +9,7 @@ use crate::support::{self, Gate, Phone, ServingServer, Window, workspace_row};
 use shaman::protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION, Way};
 use shaman_pairing::PairingProtocol;
 use shaman_thin_client::{
-    ActError, BeginsIn, ConversationItem, Draft, DraftListener, ItemKind, Listing, Outlook,
+    ActError, BeginsIn, ConversationItem, Draft, DraftListener, ItemKind, LandingOrigin, Listing,
     PairingOutcome, ScopeChoice, WorkspacePicker,
 };
 
@@ -50,8 +50,8 @@ fn workspace(holder: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
     path
 }
 
-fn outlook(name: &str, workspace: Option<&str>) -> Outlook {
-    Outlook::Remote {
+fn origin(name: &str, workspace: Option<&str>) -> LandingOrigin {
+    LandingOrigin::Remote {
         name: name.to_owned(),
         begins_in: BeginsIn::remote(name, workspace),
     }
@@ -94,7 +94,7 @@ async fn only_a_choice_of_where_to_begin_moves_a_landing_and_nothing_done_in_one
     let other = phone.another_window();
     for window in [&*phone, &other] {
         window
-            .outlook_until(|shown| *shown == outlook("desk", Some("shaman")))
+            .landing_origin_until(|shown| *shown == origin("desk", Some("shaman")))
             .await;
     }
 
@@ -117,8 +117,8 @@ async fn only_a_choice_of_where_to_begin_moves_a_landing_and_nothing_done_in_one
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     for window in [&*phone, &other] {
         assert_eq!(
-            window.outlook().await,
-            outlook("desk", Some("shaman")),
+            window.landing_origin().await,
+            origin("desk", Some("shaman")),
             "neither moves a Landing"
         );
     }
@@ -168,20 +168,20 @@ async fn only_a_choice_of_where_to_begin_moves_a_landing_and_nothing_done_in_one
     // Choosing in a Workspace Picker moves that window's Landing alone.
     phone.window.choose_workspace(notes).await.expect("chosen");
     phone
-        .outlook_until(|shown| *shown == outlook("lab", Some("notes")))
+        .landing_origin_until(|shown| *shown == origin("lab", Some("notes")))
         .await;
-    assert_eq!(other.outlook().await, outlook("desk", Some("shaman")));
+    assert_eq!(other.landing_origin().await, origin("desk", Some("shaman")));
 
     // A window made now begins at the Remote last chosen in any window, in the
     // Workspace last chosen there, listing every Workspace.
     let third = phone.another_window();
-    assert_eq!(third.outlook().await, outlook("lab", Some("notes")));
+    assert_eq!(third.landing_origin().await, origin("lab", Some("notes")));
     assert_eq!(third.listing_until(|_| true).await.title, "All workspaces");
 
     // The phone keeps the last choice of any window.
     drop((other, third));
     let phone = phone.relaunched();
-    assert_eq!(phone.outlook().await, outlook("lab", Some("notes")));
+    assert_eq!(phone.landing_origin().await, origin("lab", Some("notes")));
 
     phone.shutdown();
     desk.shutdown().await;
@@ -221,7 +221,7 @@ async fn the_workspace_a_landing_stands_in_is_each_windows_own_while_it_lives() 
     let zsh = listed(&other, "Tidy zsh").await;
     drop(phone.open(&zsh));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(phone.outlook().await, outlook("desk", Some("shaman")));
+    assert_eq!(phone.landing_origin().await, origin("desk", Some("shaman")));
 
     phone.shutdown();
     desk.shutdown().await;
@@ -398,14 +398,14 @@ async fn pairing_moves_no_landing_but_to_the_only_remote_and_a_removal_is_said_w
     let attic = ServingServer::start("thin-windows-pairing-attic").await;
     let phone = Phone::new();
     let other = phone.another_window();
-    assert_eq!(other.outlook().await, Outlook::Nowhere);
+    assert_eq!(other.landing_origin().await, LandingOrigin::Nowhere);
 
     // The first Remote paired is where every Landing stands, there being no
     // other; pairing the next moves none.
     pair(&phone, &desk, "desk").await;
     for window in [&*phone, &other] {
         window
-            .outlook_until(|shown| *shown == outlook("desk", None))
+            .landing_origin_until(|shown| *shown == origin("desk", None))
             .await;
     }
     pair(&phone, &lab, "lab").await;
@@ -414,12 +414,12 @@ async fn pairing_moves_no_landing_but_to_the_only_remote_and_a_removal_is_said_w
         .listing_until(|listing| choice(listing, "All of attic").is_some())
         .await;
     for window in [&*phone, &other] {
-        assert_eq!(window.outlook().await, outlook("desk", None));
+        assert_eq!(window.landing_origin().await, origin("desk", None));
     }
 
     phone.choose_remote("lab").await.expect("chosen");
     phone.choose_remote("attic").await.expect("chosen");
-    assert_eq!(phone.outlook().await, outlook("attic", None));
+    assert_eq!(phone.landing_origin().await, origin("attic", None));
     let servers = phone.servers().await;
     let row = |name: &str| {
         servers
@@ -441,9 +441,9 @@ async fn pairing_moves_no_landing_but_to_the_only_remote_and_a_removal_is_said_w
     let said = phone.notice_until(Option::is_some).await.expect("said");
     assert_eq!(said.words, "attic was removed. New sessions begin in lab");
     phone
-        .outlook_until(|shown| *shown == outlook("lab", None))
+        .landing_origin_until(|shown| *shown == origin("lab", None))
         .await;
-    assert_eq!(other.outlook().await, outlook("desk", None));
+    assert_eq!(other.landing_origin().await, origin("desk", None));
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(
         other.notice_until(|_| true).await,
@@ -485,7 +485,7 @@ async fn a_pairing_ended_before_any_window_is_said_by_the_first_window_that_stan
         said.words,
         "desk removed this phone; pair with it again to reach it. New sessions begin in lab"
     );
-    assert_eq!(first.outlook().await, outlook("lab", None));
+    assert_eq!(first.landing_origin().await, origin("lab", None));
     let second = phone.another_window();
     assert_eq!(second.notice_until(|_| true).await, None, "said once");
 
@@ -518,8 +518,8 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
     let shaman = choice(&listing, "shaman").expect("offered").scope;
     phone.window.narrow_listing(shaman.clone());
     other.choose_workspace("lab", "notes").await;
-    let kept_here = phone.window.kept_outlook().expect("stands somewhere");
-    let kept_there = other.window.kept_outlook().expect("stands somewhere");
+    let kept_here = phone.window.kept_landing().expect("stands somewhere");
+    let kept_there = other.window.kept_landing().expect("stands somewhere");
     let scope_here = phone.listing_until(|_| true).await.scope;
     let scope_there = other.listing_until(|_| true).await.scope;
     assert_eq!(scope_here, shaman);
@@ -529,28 +529,28 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
     drop(other);
     let phone = phone.relaunched_before_a_window();
     assert_eq!(
-        phone.another_window().outlook().await,
-        outlook("lab", Some("notes")),
+        phone.another_window().landing_origin().await,
+        origin("lab", Some("notes")),
         "a window begins where one was last chosen"
     );
     let here = phone.window_kept(&kept_here);
     here.window.restore_listing(scope_here);
     let there = phone.window_kept(&kept_there);
     there.window.restore_listing(scope_there);
-    assert_eq!(here.outlook().await, outlook("desk", Some("shaman")));
+    assert_eq!(here.landing_origin().await, origin("desk", Some("shaman")));
     assert_eq!(
         here.listing_until(|listing| listing.title != "All workspaces")
             .await
             .scope,
         shaman
     );
-    assert_eq!(there.outlook().await, outlook("lab", Some("notes")));
+    assert_eq!(there.landing_origin().await, origin("lab", Some("notes")));
     assert_eq!(there.listing_until(|_| true).await.title, "All workspaces");
 
     // Handed back, it is no choice: a window made now begins where one was
     // last chosen.
     let later = phone.another_window();
-    assert_eq!(later.outlook().await, outlook("lab", Some("notes")));
+    assert_eq!(later.landing_origin().await, origin("lab", Some("notes")));
     drop(later);
 
     // One whose Remote is gone falls to the Remote last chosen that is still
@@ -568,7 +568,7 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
     let phone = phone.relaunched_before_a_window();
     let here = phone.window_kept(&kept_here);
     here.window.restore_listing(shaman);
-    assert_eq!(here.outlook().await, outlook("lab", Some("notes")));
+    assert_eq!(here.landing_origin().await, origin("lab", Some("notes")));
     assert_eq!(
         here.listing_until(|listing| !listing.active.is_empty())
             .await
@@ -578,7 +578,7 @@ async fn each_window_is_handed_back_its_kept_landing_and_scope_and_one_whose_rem
 
     // What this build cannot read of what the scene kept moves nothing.
     let unread = phone.window_kept("not a landing");
-    assert_eq!(unread.outlook().await, outlook("lab", Some("notes")));
+    assert_eq!(unread.landing_origin().await, origin("lab", Some("notes")));
 
     drop((here, unread));
     phone.shutdown();
@@ -612,14 +612,14 @@ async fn a_pairing_ended_there_moves_and_is_said_only_where_a_landing_stood_and_
     phone.choose_remote("lab").await.expect("chosen");
     other.choose_remote("desk").await.expect("chosen");
     other
-        .outlook_until(|shown| *shown == outlook("desk", None))
+        .landing_origin_until(|shown| *shown == origin("desk", None))
         .await;
     let lab_scope = format!("remote/{}", row(&servers, "lab"));
     phone.window.restore_listing(lab_scope.clone());
     other.window.restore_listing(lab_scope);
     phone.listing_until(|listing| listing.title == "lab").await;
     other.listing_until(|listing| listing.title == "lab").await;
-    assert_eq!(phone.outlook().await, outlook("lab", None));
+    assert_eq!(phone.landing_origin().await, origin("lab", None));
     // Both stand, as windows on screen do.
     assert_eq!(phone.notice_until(|_| true).await, None);
     assert_eq!(other.notice_until(|_| true).await, None);
@@ -634,7 +634,7 @@ async fn a_pairing_ended_there_moves_and_is_said_only_where_a_landing_stood_and_
         "lab removed this phone; pair with it again to reach it. New sessions begin in desk"
     );
     phone
-        .outlook_until(|shown| *shown == outlook("desk", None))
+        .landing_origin_until(|shown| *shown == origin("desk", None))
         .await;
     phone
         .listing_until(|listing| listing.title == "All workspaces")
@@ -648,7 +648,7 @@ async fn a_pairing_ended_there_moves_and_is_said_only_where_a_landing_stood_and_
         None,
         "said nothing there"
     );
-    assert_eq!(other.outlook().await, outlook("desk", None));
+    assert_eq!(other.landing_origin().await, origin("desk", None));
     phone.window.notice_seen(said.id);
 
     // Where no window's Landing stood, what the phone is to hear of its
@@ -669,17 +669,17 @@ async fn a_pairing_ended_there_moves_and_is_said_only_where_a_landing_stood_and_
     );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(other.notice_until(|_| true).await, None, "said once");
-    assert_eq!(phone.outlook().await, outlook("desk", None));
-    assert_eq!(other.outlook().await, outlook("desk", None));
+    assert_eq!(phone.landing_origin().await, origin("desk", None));
+    assert_eq!(other.landing_origin().await, origin("desk", None));
 
     // The last Remote going leaves pairing alone in every window.
     let desk_row = row(&phone.servers().await, "desk");
     phone.core.remove_remote(desk_row).await.expect("removed");
     phone
-        .outlook_until(|shown| *shown == Outlook::Nowhere)
+        .landing_origin_until(|shown| *shown == LandingOrigin::Nowhere)
         .await;
     other
-        .outlook_until(|shown| *shown == Outlook::Nowhere)
+        .landing_origin_until(|shown| *shown == LandingOrigin::Nowhere)
         .await;
 
     drop(other);
@@ -706,10 +706,10 @@ async fn a_pairing_ended_before_any_window_is_said_by_the_window_whose_kept_land
         other.choose_remote(name).await.expect("chosen");
     }
     other
-        .outlook_until(|shown| *shown == outlook("desk", None))
+        .landing_origin_until(|shown| *shown == origin("desk", None))
         .await;
-    let kept_attic = phone.window.kept_outlook().expect("stands somewhere");
-    let kept_desk = other.window.kept_outlook().expect("stands somewhere");
+    let kept_attic = phone.window.kept_landing().expect("stands somewhere");
+    let kept_desk = other.window.kept_landing().expect("stands somewhere");
 
     // The app is ended; the desk removes this phone; the core opens again
     // and hears of it before the app asks for any window.
@@ -735,9 +735,9 @@ async fn a_pairing_ended_before_any_window_is_said_by_the_window_whose_kept_land
         said.words,
         "desk removed this phone; pair with it again to reach it. New sessions begin in lab"
     );
-    assert_eq!(at_desk.outlook().await, outlook("lab", None));
+    assert_eq!(at_desk.landing_origin().await, origin("lab", None));
     at_attic.notice_until(Option::is_none).await;
-    assert_eq!(at_attic.outlook().await, outlook("attic", None));
+    assert_eq!(at_attic.landing_origin().await, origin("attic", None));
 
     drop((at_attic, at_desk));
     phone.shutdown();
@@ -754,12 +754,12 @@ async fn a_kept_landing_finds_its_remote_renamed_and_the_workspace_it_kept_or_th
     // Kept standing in no Workspace, the desk having none to find.
     phone.landing_until(|landing| landing.asks.is_some()).await;
     let bare = phone.another_window();
-    let kept_bare = bare.window.kept_outlook().expect("stands somewhere");
+    let kept_bare = bare.window.kept_landing().expect("stands somewhere");
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     desk.begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
     phone.choose_workspace("desk", "shaman").await;
-    let kept_shaman = phone.window.kept_outlook().expect("stands somewhere");
+    let kept_shaman = phone.window.kept_landing().expect("stands somewhere");
 
     // Renamed after it was kept, the Remote is found by its key.
     let remote = phone.servers().await.remotes[0].remote.clone();
@@ -771,13 +771,19 @@ async fn a_kept_landing_finds_its_remote_renamed_and_the_workspace_it_kept_or_th
     drop(bare);
     let phone = phone.relaunched_before_a_window();
     assert_eq!(
-        phone.another_window().outlook().await,
-        outlook("studio", Some("shaman"))
+        phone.another_window().landing_origin().await,
+        origin("studio", Some("shaman"))
     );
     let here = phone.window_kept(&kept_bare);
-    assert_eq!(here.outlook().await, outlook("studio", Some("shaman")));
+    assert_eq!(
+        here.landing_origin().await,
+        origin("studio", Some("shaman"))
+    );
     let there = phone.window_kept(&kept_shaman);
-    assert_eq!(there.outlook().await, outlook("studio", Some("shaman")));
+    assert_eq!(
+        there.landing_origin().await,
+        origin("studio", Some("shaman"))
+    );
 
     drop((here, there));
     phone.shutdown();

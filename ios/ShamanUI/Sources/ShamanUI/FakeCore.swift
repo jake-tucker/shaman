@@ -2610,7 +2610,7 @@
         guard stoodThere else { continue }
         stoodSomewhere = true
         let now: String? =
-          switch window.outlookNow() {
+          switch window.landingOriginNow() {
           case .nowhere: nil
           case .unchosen(let beginsIn), .remote(_, let beginsIn): beginsIn.said
           }

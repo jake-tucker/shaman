@@ -11,7 +11,7 @@ use std::{
 
 use shaman::protocol::Way;
 use shaman_thin_client::{
-    BeginsIn, InviteReading, Outlook, PairingOutcome, ScanWords, TryInstead, WayState,
+    BeginsIn, InviteReading, LandingOrigin, PairingOutcome, ScanWords, TryInstead, WayState,
 };
 
 use crate::support::{self, Gate, Phone, ServingServer};
@@ -51,7 +51,7 @@ async fn a_pasted_invite_is_read_for_the_confirmation_screen_dialling_nothing() 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(gate.dialled(), 0, "nothing is dialled before Pair");
     assert!(server.peers().await.is_empty());
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
     phone.shutdown();
     server.shutdown().await;
 }
@@ -161,11 +161,11 @@ async fn pairing_names_both_sides_stands_the_landing_there_and_survives_a_relaun
             name: DESK.to_owned()
         }
     );
-    let outlook = Outlook::Remote {
+    let origin = LandingOrigin::Remote {
         name: DESK.to_owned(),
         begins_in: BeginsIn::remote(DESK, None),
     };
-    assert_eq!(phone.outlook().await, outlook);
+    assert_eq!(phone.landing_origin().await, origin);
     let initial = phone.servers().await;
     assert_eq!(initial.remotes.len(), 1);
     assert_eq!(initial.remotes[0].ways[0].state, WayState::NotChecked);
@@ -210,7 +210,7 @@ async fn pairing_names_both_sides_stands_the_landing_there_and_survives_a_relaun
     );
 
     let phone = phone.relaunched();
-    assert_eq!(phone.outlook().await, outlook);
+    assert_eq!(phone.landing_origin().await, origin);
     let relaunched_initial = phone.servers().await;
     assert_eq!(
         relaunched_initial.remotes[0].ways[0].state,
@@ -360,7 +360,7 @@ async fn a_pairing_no_way_answers_fails_offering_to_try_again_and_keeps_nothing(
         "kept dialling first"
     );
     assert!(phone.servers().await.remotes.is_empty(), "nothing is kept");
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
     assert_eq!(phone.device().await.name, "iPhone", "nor the name");
     assert!(server.peers().await.is_empty());
 
@@ -489,8 +489,8 @@ async fn an_invite_from_a_server_already_held_says_so_and_replaces_its_pairing()
         "one Remote for each Server"
     );
     assert_eq!(
-        phone.outlook().await,
-        Outlook::Remote {
+        phone.landing_origin().await,
+        LandingOrigin::Remote {
             name: "studio".to_owned(),
             begins_in: BeginsIn::remote("studio", None),
         }
@@ -794,15 +794,17 @@ async fn a_slow_way_answering_late_leaves_the_landing_at_the_remote_chosen_since
         })
         .await;
     assert_eq!(
-        phone.outlook().await,
-        Outlook::Remote {
+        phone.landing_origin().await,
+        LandingOrigin::Remote {
             name: "second".to_owned(),
             begins_in: BeginsIn::remote("second", None),
         },
         "the Landing stays where it was last chosen"
     );
     let phone = phone.relaunched();
-    assert!(matches!(phone.outlook().await, Outlook::Remote { name, .. } if name == "second"));
+    assert!(
+        matches!(phone.landing_origin().await, LandingOrigin::Remote { name, .. } if name == "second")
+    );
     phone.shutdown();
     first.shutdown().await;
     second.shutdown().await;
@@ -839,8 +841,8 @@ async fn a_pairing_made_whose_record_cannot_be_kept_is_shown_paired_and_kept_by_
         "a Pairing made is never shown as failed"
     );
     assert_eq!(
-        phone.outlook().await,
-        Outlook::Remote {
+        phone.landing_origin().await,
+        LandingOrigin::Remote {
             name: DESK.to_owned(),
             begins_in: BeginsIn::remote(DESK, None),
         }
@@ -856,7 +858,9 @@ async fn a_pairing_made_whose_record_cannot_be_kept_is_shown_paired_and_kept_by_
         .await
         .expect("the next change is kept");
     let phone = phone.relaunched();
-    assert!(matches!(phone.outlook().await, Outlook::Remote { name, .. } if name == DESK));
+    assert!(
+        matches!(phone.landing_origin().await, LandingOrigin::Remote { name, .. } if name == DESK)
+    );
     assert_eq!(phone.device().await.name, "Pocket");
     phone.shutdown();
     server.shutdown().await;
@@ -886,7 +890,7 @@ async fn a_remote_whose_commit_never_landed_is_dropped_as_the_core_opens() {
         std::fs::write(&path, serde_json::to_vec(&remotes).unwrap()).unwrap();
     });
     assert!(phone.servers().await.remotes.is_empty());
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
     phone.shutdown();
     server.shutdown().await;
 }
@@ -999,8 +1003,8 @@ async fn a_pairing_under_way_is_not_shown_and_one_whose_commit_fails_leaves_what
     assert_eq!(names(phone.servers().await), [DESK]);
     assert!(
         matches!(
-            phone.outlook().await,
-            Outlook::Remote { name, .. } if name == DESK
+            phone.landing_origin().await,
+            LandingOrigin::Remote { name, .. } if name == DESK
         ),
         "the Landing stays"
     );
@@ -1193,12 +1197,12 @@ async fn lost_commit_reply_after_spend_does_not_retry_requires_new_invite_and_ke
         phone.servers().await.remotes.is_empty(),
         "nothing provisional kept"
     );
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
 
     // Relaunching keeps nothing provisional either.
     let phone = phone.relaunched();
     assert!(phone.servers().await.remotes.is_empty());
-    assert_eq!(phone.outlook().await, Outlook::Nowhere);
+    assert_eq!(phone.landing_origin().await, LandingOrigin::Nowhere);
 
     // Retrying the same spent invite is refused and still requires a new invite.
     server.set_drop_reply_after_spend(false);
@@ -1301,8 +1305,8 @@ async fn lost_commit_reply_during_replacement_preserves_previous_pairing_across_
         [DESK]
     );
     assert_eq!(
-        phone.outlook().await,
-        Outlook::Remote {
+        phone.landing_origin().await,
+        LandingOrigin::Remote {
             name: DESK.to_owned(),
             begins_in: BeginsIn::remote(DESK, None),
         }

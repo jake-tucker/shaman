@@ -3,11 +3,11 @@
 //! for each Remote where the phone holds more than one.
 //!
 //! A row is a Workspace's Icon, name and Description, ticked where the
-//! Outlook stands in it. One its Server cannot read is dimmed with the
+//! Landing stands in it. One its Server cannot read is dimmed with the
 //! wire's reason and cannot be chosen; an Unreachable Remote's header says
 //! so, its Workspaces still choosable, since the Landing may stand there.
 //! A Server's Sidekick Workspace is never offered, and there is no Browse
-//! row. Choosing a Workspace turns the Outlook toward it, and leaves the
+//! row. Choosing a Workspace moves the Landing to it, and leaves the
 //! listing's scope where it was.
 
 use shaman_protocol::{PeerCapability, WorkspaceId};

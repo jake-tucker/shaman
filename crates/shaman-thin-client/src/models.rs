@@ -14,9 +14,9 @@
 //! own combination, however it is come back to, is nothing chosen, and a
 //! Session begun with it names no Agent.
 //!
-//! What is chosen is a window's, for as long as its new-session screen is
-//! up and its Outlook stands at the same Remote: the screen starts on the
-//! Server's own each time it opens. Nothing is chosen where the Server names
+//! What is chosen on a window's Landing stands there until it is changed, on
+//! whichever Remote offers it, and the phone remembers it for the windows made
+//! after; where the Remote does not offer it, the Server's own stands. Nothing is chosen where the Server names
 //! no Agent, has yet to say, or is too old to say, or before its catalog is
 //! in hand: the Landing shows what it says, or nothing, as it did. Nor is
 //! anything chosen where the Server lets this phone begin no Session.

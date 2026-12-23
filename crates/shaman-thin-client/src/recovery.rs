@@ -8,7 +8,7 @@
 //!   background departure and genuine foreground return.
 //! - Track each window's actual visible session origin (including settled
 //!   readers and remote subagents whose origin differs from the window's
-//!   outlook; listings alone are idle).
+//!   landing; listings alone are idle).
 //! - Classify typed [`NetworkPathUpdate`] snapshots with monotonic generation
 //!   fencing, detecting connectivity loss/restoration, route/interface/family
 //!   changes, VPN gain/loss while satisfied, Low Data Mode (`is_constrained`),
@@ -275,7 +275,7 @@ impl PathTracker {
 struct WindowVisibility {
     scene_id: Option<String>,
     /// Actual visible session reference (`"<remote_fingerprint>/<session_id>"`),
-    /// distinct from the window's Outlook and distinct from `within`.
+    /// distinct from the window's Landing and distinct from `within`.
     visible_session: Option<String>,
 }
 
@@ -1480,7 +1480,7 @@ mod tests {
         );
 
         // Viewing a remote subagent counts its actual origin (homelab-key), NOT
-        // the tree's outlook (workstation-key).
+        // the tree's origin (workstation-key).
         vis.set_window_visible_session(1, Some("homelab-key/12.7".to_owned()));
         assert_eq!(
             vis.viewing_mode("homelab-key"),

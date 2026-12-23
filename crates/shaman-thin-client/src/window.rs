@@ -16,9 +16,9 @@ use tokio::sync::watch;
 use shaman_protocol::AgentSelection;
 
 use crate::{
-    ActError, Draft, DraftListener, LandingListener, ListingListener, NoticeListener, OpenSession,
-    OutlookListener, PairingOutcome, PreparePairingOutcome, Subscription, ThinClient, TryInstead,
-    WorkspacesListener, beginning,
+    ActError, Draft, DraftListener, LandingListener, LandingOriginListener, ListingListener,
+    NoticeListener, OpenSession, PairingOutcome, PreparePairingOutcome, Subscription, ThinClient,
+    TryInstead, WorkspacesListener, beginning,
     landing::{Stands, WindowLanding},
     listing::ListingView,
     models::{Choosing, Offer, OptionSet},
@@ -144,10 +144,13 @@ impl ThinClientWindow {
 impl ThinClientWindow {
     /// Tells `listener` where this window's Landing stands now, and again on
     /// every change, until the subscription is cancelled.
-    pub fn watch_outlook(&self, listener: Arc<dyn OutlookListener>) -> Arc<Subscription> {
+    pub fn watch_landing_origin(
+        &self,
+        listener: Arc<dyn LandingOriginListener>,
+    ) -> Arc<Subscription> {
         self.device
-            .watch(self.window.landing.outlook(), move |outlook| {
-                listener.changed(outlook);
+            .watch(self.window.landing.origin(), move |origin| {
+                listener.changed(origin);
             })
     }
 
@@ -659,8 +662,8 @@ impl ThinClientWindow {
     /// its Remote and the Workspace it stands in there, as a plain string
     /// Swift keeps beside the listing's scope and hands back by
     /// [`ThinClient::window`] after a cold start; none while it stands at no
-    /// Remote. It changes only as [`Self::watch_outlook`] tells of.
-    pub fn kept_outlook(&self) -> Option<String> {
+    /// Remote. It changes only as [`Self::watch_landing_origin`] tells of.
+    pub fn kept_landing(&self) -> Option<String> {
         self.device.inner.landings.kept(&self.window.landing)
     }
 

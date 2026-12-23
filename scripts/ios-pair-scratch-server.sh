@@ -10,7 +10,7 @@
 #   scripts/ios-pair-scratch-server.sh --test     # run the UI test that presses Pair, checks where it lands,
 #                                                  # opens a Session begun there and reads it live, its Turn's
 #                                                  # work where its Agent did some, begins a Session
-#                                                  # of its own where the Outlook stands, and stops the
+#                                                  # of its own where the Landing stands, and stops the
 #                                                  # Server mid-run to see it read Unreachable and answer again
 #   scripts/ios-pair-scratch-server.sh --stop     # stop the scratch Server
 #   scripts/ios-pair-scratch-server.sh --resume   # start the stopped scratch Server again, its records kept, so the

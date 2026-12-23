@@ -300,7 +300,7 @@ struct ListingScreen: View {
       .accessibilityIdentifier("home.beginsIn")
     }
     ToolbarItem(placement: .bottomBar) {
-      // The new-session screen, where the Outlook stands.
+      // The new-session screen, where the Landing stands.
       Button {
         stack.compose()
       } label: {

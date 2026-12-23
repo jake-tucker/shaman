@@ -43,9 +43,9 @@ extension Forwarder: NetworkMapListener where Model == NetworkMapSnapshot {
   }
 }
 
-extension Forwarder: OutlookListener where Model == Outlook {
-  func changed(outlook: Outlook) {
-    send(outlook)
+extension Forwarder: LandingOriginListener where Model == LandingOrigin {
+  func changed(origin: LandingOrigin) {
+    send(origin)
   }
 }
 

@@ -1,6 +1,6 @@
 //! Choosing where a Session begins, over real Serving Servers in process:
 //! the Workspace Picker listing every Remote's Workspaces, choosing one
-//! turning the Outlook and leaving the listing's scope, the Worktree choice
+//! moving the Landing and leaving the listing's scope, the Worktree choice
 //! the Landing offers by what the Workspace is, and a Session begun in a new
 //! Worktree its Server prepares first.
 //!

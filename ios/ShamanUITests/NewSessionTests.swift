@@ -1,6 +1,6 @@
 import XCTest
 
-/// Beginning a Session over the fake: the compose button pushes the new-session screen where the Outlook stands, and
+/// Beginning a Session over the fake: the compose button pushes the new-session screen where the Landing stands, and
 /// a first Prompt turns it into the Provisional Session and then the Session the fake's Server made, which back leaves
 /// listed; a refusal stands where the work would be, asked again or replaced, and left keeps its text as the draft.
 final class NewSessionTests: XCTestCase {
@@ -11,7 +11,7 @@ final class NewSessionTests: XCTestCase {
   @MainActor
   private func launched(_ scenario: String, _ arguments: [String] = []) -> XCUIApplication {
     let app = XCUIApplication()
-    // As a new scene opens, so that the Outlook is the scenario's, and not one an earlier test's scene kept.
+    // As a new scene opens, so that the Landing is the scenario's, and not one an earlier test's scene kept.
     app.launchArguments = ["--fake", scenario, "--forget-scene"] + arguments
     app.launch()
     return app
@@ -49,7 +49,7 @@ final class NewSessionTests: XCTestCase {
   }
 
   @MainActor
-  func testAFirstPromptBeginsASessionWhereTheOutlookStandsAndBackLeavesItListed() {
+  func testAFirstPromptBeginsASessionWhereTheLandingStandsAndBackLeavesItListed() {
     let app = launched("composing")
     compose(app)
     XCTAssertEqual(element("landing.title", in: app).label, "New session")
@@ -68,7 +68,7 @@ final class NewSessionTests: XCTestCase {
       element("landing.composer", in: app).value(forKey: "hasKeyboardFocus") as? Bool, true,
       "its field takes the keyboard only once touched")
     XCTAssertFalse(app.buttons["landing.send"].isEnabled, "nothing written yet")
-    attach("The new-session screen where the Outlook stands")
+    attach("The new-session screen where the Landing stands")
 
     write("Tidy the build warnings\nand the lint", in: app)
     XCTAssertTrue(app.buttons["landing.send"].isEnabled)

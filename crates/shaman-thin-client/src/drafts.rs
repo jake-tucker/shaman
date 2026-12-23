@@ -26,7 +26,7 @@
 //! as one given back unanswered says it.
 //!
 //! A draft is dropped as its Prompt is answered, as the Remote it was written
-//! for is no longer held — the Landing's, for the Remote the Outlook stood at
+//! for is no longer held — the Landing's, for the Remote the Landing stood at
 //! as it was written — and as its Session is absent from a listing its Remote
 //! answered with, asked after the draft was last written, once a listing has
 //! held a Session being begun; a Remote that does not answer drops nothing.
@@ -109,7 +109,7 @@ pub(crate) struct Held {
     /// kept it.
     touched: Option<Instant>,
     /// The Remote it was written for, by its key, where its key names none:
-    /// the Landing's, written where the Outlook stood.
+    /// the Landing's, written where the Landing stood.
     remote: Option<String>,
     /// Whether what it holds may have been sent already: given back from a
     /// send whose answer never came, or on its way as the app was ended.
@@ -226,7 +226,7 @@ struct Given {
     remote: Option<String>,
 }
 
-/// Whether the composer `key` names is written for whichever Remote the Outlook
+/// Whether the composer `key` names is written for whichever Remote the Landing
 /// stands at, as the Landing's is, and no Session's.
 fn names_no_remote(key: &str) -> bool {
     crate::listing::referenced(key).is_none()
@@ -556,7 +556,7 @@ impl Drafts {
     /// draft of the composer `key` names. Where the core has given text back
     /// since `seen`, it stands ahead of `text`, and Swift is told. Where the
     /// key names no Remote, it is written for the one `remote` names by its
-    /// key, as the Landing's is written for where the Outlook stands; emptied,
+    /// key, as the Landing's is written for where the Landing stands; emptied,
     /// it is written for none, and what it held is no longer said to have
     /// maybe been sent. It was written in the window `by`, where one wrote it.
     pub fn set_for(
@@ -1725,7 +1725,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_landings_draft_goes_with_the_remote_it_was_written_for_and_not_as_the_outlook_turns()
+    async fn the_landings_draft_goes_with_the_remote_it_was_written_for_and_not_as_the_landing_moves()
      {
         let directory = tempfile::tempdir().unwrap();
         let drafts = Drafts::open(directory.path(), NEVER, &tokio::runtime::Handle::current());
@@ -1738,7 +1738,7 @@ mod tests {
             Some("lab".to_owned()),
             None,
         );
-        // The Outlook turns toward the desk, and nothing more is written.
+        // The Landing moves to the desk, and nothing more is written.
         drafts.keep_remotes(&["desk".to_owned(), "lab".to_owned()]);
         drafts.write_now();
         assert_eq!(
@@ -1799,7 +1799,7 @@ mod tests {
         );
     }
 
-    /// The Landing is written for wherever the Outlook stands, so a Prompt sent
+    /// The Landing is written for wherever it stands, so a Prompt sent
     /// from there to a Remote released since never comes to stand ahead of what
     /// is written for another, whichever of the two its answer or the release
     /// comes first.
@@ -1843,7 +1843,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_sent_to_a_remote_still_held_is_given_back_wherever_the_outlook_stands() {
+    fn a_prompt_sent_to_a_remote_still_held_is_given_back_wherever_the_landing_stands() {
         let drafts = Drafts::default();
         let landing = beginning_key();
         let sent = drafts.sending(landing, "Tidy the lab", Some("lab".to_owned()));

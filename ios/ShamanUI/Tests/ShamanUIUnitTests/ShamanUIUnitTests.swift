@@ -3409,9 +3409,9 @@ private final class HeldTime: BackgroundTasks {
     #expect(!billing.chosen)
     #expect(await model.choose(billing))
     try await until(model) { (try? self.row($0, "workspace/laptop/billing-api"))?.chosen == true }
-    var outlooks = core.outlook().makeAsyncIterator()
-    let outlook = await outlooks.next()
-    guard case .remote(let name, let beginsIn) = outlook else {
+    var origins = core.landingOrigin().makeAsyncIterator()
+    let origin = await origins.next()
+    guard case .remote(let name, let beginsIn) = origin else {
       Issue.record("the Landing stands nowhere")
       return
     }
@@ -3546,8 +3546,8 @@ private final class HeldTime: BackgroundTasks {
     )
     #expect(KeptScene(stored: kept.stored) == kept)
     #expect(KeptScene(stored: KeptScene(pushed: [.landing]).stored).pushed == [.landing])
-    let outlook = KeptScene(outlook: "laptop-key/billing-api", scope: "all-workspaces")
-    #expect(KeptScene(stored: outlook.stored) == outlook, "where the Landing stood beside the scope")
+    let stood = KeptScene(landing: "laptop-key/billing-api", scope: "all-workspaces")
+    #expect(KeptScene(stored: stood.stored) == stood, "where the Landing stood beside the scope")
   }
 
   @Test func whatWasKeptOfNoLandingIsReadWithNone() {
@@ -3690,8 +3690,8 @@ private final class HeldTime: BackgroundTasks {
     let listing = try await listing(of: model) { _ in true }
     #expect(listing.title == "laptop · billing-api")
     #expect(listing.scope == "workspace/laptop-key/billing-api")
-    var outlooks = core.outlook().makeAsyncIterator()
-    guard case .remote(let name, _) = await outlooks.next() else {
+    var origins = core.landingOrigin().makeAsyncIterator()
+    guard case .remote(let name, _) = await origins.next() else {
       Issue.record("the Landing stands somewhere")
       return
     }
@@ -4140,9 +4140,9 @@ private final class CountedScanner {
 /// Two windows of the fake over one phone, which split as the core's do.
 @Suite struct FakeWindowTests {
   /// Where `window`'s Landing stands now.
-  private func outlook(of window: FakeWindow) async -> String? {
-    var outlooks = window.outlook().makeAsyncIterator()
-    guard case .remote(_, let beginsIn) = await outlooks.next() else { return nil }
+  private func beginsIn(_ window: FakeWindow) async -> String? {
+    var origins = window.landingOrigin().makeAsyncIterator()
+    guard case .remote(_, let beginsIn) = await origins.next() else { return nil }
     return beginsIn.place
   }
 
@@ -4154,7 +4154,7 @@ private final class CountedScanner {
 
   /// Waits until `window`'s Landing stands at `place`.
   private func stands(_ window: FakeWindow, at place: String) async {
-    for await now in window.outlook() {
+    for await now in window.landingOrigin() {
       if case .remote(_, let beginsIn) = now, beginsIn.place == place { return }
     }
   }
@@ -4163,26 +4163,26 @@ private final class CountedScanner {
     let phone = FakeCore(.several)
     let first = try #require(phone.window() as? FakeWindow)
     let second = try #require(phone.window() as? FakeWindow)
-    #expect(await outlook(of: first) == "workstation · shaman", "the workspace worked in last")
+    #expect(await beginsIn(first) == "workstation · shaman", "the workspace worked in last")
 
     second.narrowListing(FakeScope.remote("homelab").reference)
     _ = second.openSession("homelab-key/2")
     #expect(await title(of: second) == "homelab")
-    #expect(await outlook(of: second) == "workstation · shaman", "neither moves it")
+    #expect(await beginsIn(second) == "workstation · shaman", "neither moves it")
 
     try await first.chooseWorkspace("workspace/laptop/billing-api")
-    #expect(await outlook(of: first) == "laptop · billing-api")
-    #expect(await outlook(of: second) == "workstation · shaman")
+    #expect(await beginsIn(first) == "laptop · billing-api")
+    #expect(await beginsIn(second) == "workstation · shaman")
     #expect(await title(of: first) == "All workspaces")
 
     let third = try #require(phone.window() as? FakeWindow)
-    #expect(await outlook(of: third) == "laptop · billing-api", "last chosen, in any window")
+    #expect(await beginsIn(third) == "laptop · billing-api", "last chosen, in any window")
   }
 
   @Test func aRemoteChosenFindsTheRepositoryLeftThenTheLastChosenThenTheOneWorkedInLast() async throws {
     let window = FakeWindow(.several)
     try await window.chooseRemote(FakeCore.fingerprint(of: "laptop"))
-    #expect(await outlook(of: window) == "laptop", "until it is found")
+    #expect(await beginsIn(window) == "laptop", "until it is found")
     #expect(throws: ActError.Invalid(message: "Finding a workspace…")) {
       try window.beginSession("Tidy the build", newWorktree: false)
     }
@@ -4200,22 +4200,22 @@ private final class CountedScanner {
     try await window.chooseRemote(FakeCore.fingerprint(of: "homelab"))
     try await window.chooseWorkspace("workspace/laptop/billing-api")
     try await Task.sleep(for: .milliseconds(400))
-    #expect(await outlook(of: window) == "laptop · billing-api")
+    #expect(await beginsIn(window) == "laptop · billing-api")
   }
 
   @Test func aWindowIsHandedBackWhereItsLandingStoodAndOneWhoseRemoteIsGoneFallsToTheLastChosenHeld() async throws {
     let phone = FakeCore(.several)
     let first = try #require(phone.window() as? FakeWindow)
     try await first.chooseWorkspace("workspace/laptop/billing-api")
-    let kept = try #require(first.keptOutlook())
+    let kept = try #require(first.keptLanding())
 
     let relaunched = try #require(FakeCore(.several).window(kept: kept) as? FakeWindow)
-    #expect(await outlook(of: relaunched) == "laptop · billing-api")
+    #expect(await beginsIn(relaunched) == "laptop · billing-api")
     let beside = try #require(relaunched.fake.window() as? FakeWindow)
-    #expect(await outlook(of: beside) == "workstation · shaman", "handed back is no choice")
+    #expect(await beginsIn(beside) == "workstation · shaman", "handed back is no choice")
 
     let elsewhere = try #require(FakeCore(.paired).window(kept: kept) as? FakeWindow)
-    #expect(await outlook(of: elsewhere) == "workstation · shaman", "the laptop is not held there")
+    #expect(await beginsIn(elsewhere) == "workstation · shaman", "the laptop is not held there")
   }
 
   @Test func aRemovalIsSaidOnlyInTheWindowWhoseLandingStoodThere() async throws {
@@ -4224,7 +4224,7 @@ private final class CountedScanner {
     let second = try #require(phone.window() as? FakeWindow)
     try await second.chooseWorkspace("workspace/laptop/billing-api")
     try await phone.removeRemote(FakeCore.fingerprint(of: "laptop"))
-    #expect(await outlook(of: second) == "workstation · shaman", "the Remote chosen before it")
+    #expect(await beginsIn(second) == "workstation · shaman", "the Remote chosen before it")
     var there = second.notices().makeAsyncIterator()
     #expect(await there.next()??.words == "laptop was removed. New sessions begin in workstation · shaman")
     var elsewhere = first.notices().makeAsyncIterator()

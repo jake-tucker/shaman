@@ -33,7 +33,7 @@
     /// What the core says of its own accord in this window, until it is seen.
     private let notice: Mutex<Notice?>
 
-    private let outlookListeners = Listeners<Outlook>()
+    private let landingOriginListeners = Listeners<LandingOrigin>()
     private let listingListeners = Listeners<Listing>()
     private let landingListeners = Listeners<Landing>()
     private let workspacesListeners = Listeners<WorkspacePicker>()
@@ -67,8 +67,8 @@
 
     // MARK: Where the Landing stands
 
-    public func outlook() -> AsyncStream<Outlook> {
-      outlookListeners.stream(now: currentOutlook())
+    public func landingOrigin() -> AsyncStream<LandingOrigin> {
+      landingOriginListeners.stream(now: currentLandingOrigin())
     }
 
     /// The Remote this window's Landing stands at, where it stands at any.
@@ -117,7 +117,7 @@
       }
     }
 
-    private func currentOutlook() -> Outlook {
+    private func currentLandingOrigin() -> LandingOrigin {
       guard !fake.heldNames().isEmpty else { return .nowhere }
       let place = place.withLock { $0 }
       guard let name = place.remote else {
@@ -138,14 +138,14 @@
     }
 
     /// Where this window's Landing stands now.
-    func outlookNow() -> Outlook {
-      currentOutlook()
+    func landingOriginNow() -> LandingOrigin {
+      currentLandingOrigin()
     }
 
     /// Tells whoever follows where this window's Landing stands, the Landing or the Workspace Picker where it stands
     /// now.
     func moved() {
-      outlookListeners.tell(currentOutlook())
+      landingOriginListeners.tell(currentLandingOrigin())
       landingListeners.tell(currentLanding())
       workspacesListeners.tell(currentWorkspaces())
     }
@@ -211,7 +211,7 @@
 
     /// Where the Landing stands, as `<remote>-key`, followed by `/<workspace>` where it stands in one, as the core keeps
     /// the Remote by its key.
-    public func keptOutlook() -> String? {
+    public func keptLanding() -> String? {
       let place = place.withLock { $0 }
       return place.remote.map { ["\($0)-key", place.workspace].compactMap(\.self).joined(separator: "/") }
     }

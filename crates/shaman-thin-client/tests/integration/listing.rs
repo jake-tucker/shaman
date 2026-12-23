@@ -4,7 +4,8 @@
 
 use shaman::protocol::Way;
 use shaman_thin_client::{
-    ActError, BeginsIn, FoundRow, Listing, Outlook, PairingOutcome, ScopeChoice, Slot, Standing,
+    ActError, BeginsIn, FoundRow, LandingOrigin, Listing, PairingOutcome, ScopeChoice, Slot,
+    Standing,
 };
 
 use crate::support::{self, Gate, PROGRESS_DEADLINE, Phone, ServingServer, WORKING};
@@ -292,8 +293,8 @@ fn choice(listing: &Listing, words: &str) -> Option<ScopeChoice> {
         .cloned()
 }
 
-fn outlook(name: &str, workspace: Option<&str>) -> Outlook {
-    Outlook::Remote {
+fn origin(name: &str, workspace: Option<&str>) -> LandingOrigin {
+    LandingOrigin::Remote {
         name: name.to_owned(),
         begins_in: BeginsIn::remote(name, workspace),
     }
@@ -324,8 +325,8 @@ async fn narrowing_moves_no_landing_and_no_scope_is_kept() {
         .await;
     assert_eq!(listing.title, "All workspaces");
     phone.choose_workspace("lab", WORKING).await;
-    let stands = outlook("lab", Some(WORKING));
-    assert_eq!(phone.outlook().await, stands);
+    let stands = origin("lab", Some(WORKING));
+    assert_eq!(phone.landing_origin().await, stands);
 
     let dotfiles = choice(&listing, "dotfiles").expect("offered");
     phone.window.narrow_listing(dotfiles.scope);
@@ -370,9 +371,9 @@ async fn narrowing_moves_no_landing_and_no_scope_is_kept() {
         .window
         .narrow_listing(choice(&listing, "All of desk").expect("offered").scope);
     phone.listing_until(|listing| listing.title == "desk").await;
-    assert_eq!(phone.outlook().await, stands);
+    assert_eq!(phone.landing_origin().await, stands);
     let phone = phone.relaunched();
-    assert_eq!(phone.outlook().await, stands);
+    assert_eq!(phone.landing_origin().await, stands);
     let listing = phone
         .listing_until(|listing| listing.active.len() == 3)
         .await;
@@ -428,8 +429,8 @@ async fn a_scope_handed_back_after_a_cold_start_narrows_the_listing_again_and_mo
         restored.scopes
     );
     assert_eq!(
-        phone.outlook().await,
-        outlook("lab", Some(WORKING)),
+        phone.landing_origin().await,
+        origin("lab", Some(WORKING)),
         "restoring a scope moves nothing"
     );
 
@@ -514,14 +515,17 @@ async fn a_remote_paired_again_under_a_new_name_keeps_the_workspace_remembered_f
     desk.begin(&workspace(&holder, "shaman"), "Map the workspace")
         .await;
     phone.choose_workspace("desk", "shaman").await;
-    assert_eq!(phone.outlook().await, outlook("desk", Some("shaman")));
+    assert_eq!(phone.landing_origin().await, origin("desk", Some("shaman")));
 
     pair(&phone, &desk, "studio").await;
-    assert_eq!(phone.outlook().await, outlook("studio", Some("shaman")));
+    assert_eq!(
+        phone.landing_origin().await,
+        origin("studio", Some("shaman"))
+    );
     let phone = phone.relaunched();
     assert_eq!(
-        phone.outlook().await,
-        outlook("studio", Some("shaman")),
+        phone.landing_origin().await,
+        origin("studio", Some("shaman")),
         "kept under its new name"
     );
 

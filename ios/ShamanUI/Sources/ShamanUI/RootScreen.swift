@@ -8,24 +8,24 @@ public struct RootScreen: View {
   /// This window's half of the core, a Client of its own, what it says of its own accord, and what it was asked at
   /// launch to show.
   @State private var held: HeldWindow
-  /// This window's half of the core, asked for as the window is first drawn, handed what its scene kept of its Outlook.
+  /// This window's half of the core, asked for as the window is first drawn, handed what its scene kept of its Landing.
   private var core: any WindowCore { held.core(handingBack: handingBack) }
-  /// What the scene kept of the window's Outlook, to hand back as the window is made: nothing where the scene is not
+  /// What the scene kept of the window's Landing, to hand back as the window is made: nothing where the scene is not
   /// restored.
-  private var handingBack: String? { restoring ? KeptScene(stored: kept).outlook : nil }
+  private var handingBack: String? { restoring ? KeptScene(stored: kept).landing : nil }
   private let appVersion: String
   /// The Invite the first screen shown confirms at once, and no screen after it.
   @State private var invite: String?
   /// Whether what the scene kept is still to be handed to a listing: to the first one a launch shows, and never once
   /// the phone has held no Remote, nor where a debug build is asked to forget it.
   @State private var restoring: Bool
-  @State private var outlook: Outlook?
-  /// What the scene keeps of where the Outlook stands, the listing and what is pushed over it, which iOS restores after
+  @State private var origin: LandingOrigin?
+  /// What the scene keeps of where the Landing stands, the listing and what is pushed over it, which iOS restores after
   /// it ends the app: a `KeptScene`, as its plain string.
   @SceneStorage("listing") private var kept = ""
 
   /// A window of the app over the device's `core`, showing `appVersion` as its own version, and returning to what the
-  /// scene kept, its Outlook included, but as a new scene would open where it is `forgetting` what the scene kept. The
+  /// scene kept, its Landing included, but as a new scene would open where it is `forgetting` what the scene kept. The
   /// first window whose root's first task runs shows what `launch` asks, as a debug build is asked by its launch
   /// arguments, and every other window nothing of it. A notice the core gives stands `noticeStands` before it goes by itself.
   public init(
@@ -39,7 +39,7 @@ public struct RootScreen: View {
 
   public var body: some View {
     Group {
-      switch outlook {
+      switch origin {
       case nil:
         ProgressView()
       case .nowhere:
@@ -58,11 +58,11 @@ public struct RootScreen: View {
     .task { await held.notices(handingBack: handingBack).follow() }
     .task {
       invite = held.launched.invite
-      for await outlook in core.outlook() {
-        if self.outlook != nil {
+      for await origin in core.landingOrigin() {
+        if self.origin != nil {
           invite = nil
         }
-        switch (self.outlook, outlook) {
+        switch (self.origin, origin) {
         case (_, .nowhere):
           // A phone holding no Remote has nothing to return to, now or once it pairs again.
           kept = ""
@@ -72,24 +72,24 @@ public struct RootScreen: View {
           restoring = false
         default: break
         }
-        self.outlook = outlook
-        if outlook != .nowhere {
+        self.origin = origin
+        if origin != .nowhere {
           keep(KeptScene(stored: kept))
         }
       }
     }
   }
 
-  /// Keeps `scene`, what the listing hands the scene to keep, with where the Outlook stands now.
+  /// Keeps `scene`, what the listing hands the scene to keep, with where the Landing stands now.
   private func keep(_ scene: KeptScene) {
     var scene = scene
-    scene.outlook = core.keptOutlook()
+    scene.landing = core.keptLanding()
     kept = scene.stored
   }
 }
 
 /// A window's half of the core, asked of the device's the first time the window holding it is drawn, handed what its
-/// scene kept of its Outlook so nothing falls between making it and handing that back, what the core
+/// scene kept of its Landing so nothing falls between making it and handing that back, what the core
 /// says of its own accord in that window, in the banner an act's failure is shown in, beneath the bar of the one screen
 /// that says it, and what the window was asked at launch to show. SwiftUI may make a view's state more than once and
 /// keep the first, so nothing is asked of the core, nor launch arguments claimed, as it is made: the window's half of
@@ -110,7 +110,7 @@ public struct RootScreen: View {
   private var noticeModel: NoticeModel?
 
   /// The window's half of the core, asked of the device's the first time, handed `kept`, what its scene kept of its
-  /// Outlook; what is handed after the first is not asked for.
+  /// Landing; what is handed after the first is not asked for.
   func core(handingBack kept: String?) -> any WindowCore {
     if let window { return window }
     let made = device.window(kept: kept)

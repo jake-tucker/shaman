@@ -220,8 +220,8 @@ final class LiveWindow: WindowCore {
     self.device = device
   }
 
-  public func outlook() -> AsyncStream<Outlook> {
-    listened { send in window.watchOutlook(listener: Forwarder(send)) }
+  public func landingOrigin() -> AsyncStream<LandingOrigin> {
+    listened { send in window.watchLandingOrigin(listener: Forwarder(send)) }
   }
 
   public func listing() -> AsyncStream<Listing> {
@@ -329,8 +329,8 @@ final class LiveWindow: WindowCore {
     window.searchListing(text: text)
   }
 
-  public func keptOutlook() -> String? {
-    window.keptOutlook()
+  public func keptLanding() -> String? {
+    window.keptLanding()
   }
 
   public func draft(for session: String) -> Draft {

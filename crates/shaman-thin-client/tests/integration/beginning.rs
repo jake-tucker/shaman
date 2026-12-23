@@ -1,4 +1,4 @@
-//! Beginning a Session where the Outlook stands, over a real Serving Server
+//! Beginning a Session where the Landing stands, over a real Serving Server
 //! in process: the Landing naming where it begins and whether send is
 //! offered there, and a first Prompt turning it into the Provisional Session
 //! and then into the Session its Server made, under an identity the core

@@ -1,7 +1,7 @@
 import XCTest
 
 /// A cold start over the fake: after iOS ends the app while it is suspended, the next launch returns to what was open,
-/// fetched afresh, through what the scene kept: where the window's Outlook stood, the listing's scope and the Sessions
+/// fetched afresh, through what the scene kept: where the window's Landing stood, the listing's scope and the Sessions
 /// pushed over it, a Subagent's over its parent included, or the new-session screen. Sheets and the screens of a Turn's work and an Activity are not
 /// restored, and what is gone falls back to the listing, or to All workspaces for a scope.
 final class ColdStartTests: XCTestCase {
@@ -175,7 +175,7 @@ final class ColdStartTests: XCTestCase {
     XCTAssertFalse(app.staticTexts["Servers & device"].firstMatch.exists, "a sheet is not restored")
   }
 
-  /// Waits until the listing's capsule says new Sessions begin in `place`, where the Outlook stands.
+  /// Waits until the listing's capsule says new Sessions begin in `place`, where the Landing stands.
   @MainActor
   private func begins(in place: String, in app: XCUIApplication) {
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]

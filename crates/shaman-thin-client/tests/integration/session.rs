@@ -1,7 +1,7 @@
 //! An open Session over a real Serving Server in process: framed at once by
 //! what the listing knows, its conversation landing in one piece once the
-//! Session has been read and changing by item after, the Outlook turned
-//! toward it, and nothing on the Server cancelled when it closes; and its
+//! Session has been read and changing by item after, no Landing moved
+//! by it, and nothing on the Server cancelled when it closes; and its
 //! own Approvals and Questionnaires presented, dismissed, reviewed and
 //! answered.
 
@@ -12,7 +12,7 @@ use shaman::protocol::{
 };
 use shaman_thin_client::{
     ActError, ActiveRow, BarKind, BodyStyle, ConversationChange, ConversationItem, DecisionKind,
-    GivenAnswer, Intervention, ItemKind, Outlook, PairingOutcome, PendingApproval,
+    GivenAnswer, Intervention, ItemKind, LandingOrigin, PairingOutcome, PendingApproval,
     PendingQuestionnaire, SessionFrame, Tap, Tone, TurnOutcome, WorkKind,
 };
 
@@ -572,9 +572,9 @@ async fn a_session_opened_elsewhere_is_read_from_its_own_origin_and_moves_no_lan
         ("lab", "tidy", &mapped, "desk · shaman"),
     ] {
         phone.choose_workspace(stands, chosen).await;
-        let begins = phone.outlook().await;
+        let begins = phone.landing_origin().await;
         assert!(
-            matches!(&begins, Outlook::Remote { name, begins_in }
+            matches!(&begins, LandingOrigin::Remote { name, begins_in }
                 if name == stands
                     && begins_in.said == format!("New sessions begin in {stands} · {chosen}")),
             "{begins:?}"
@@ -586,14 +586,18 @@ async fn a_session_opened_elsewhere_is_read_from_its_own_origin_and_moves_no_lan
             "the Origin is named where the phone holds more than one Remote"
         );
         reading.conversation_until(failed_turn).await;
-        assert_eq!(phone.outlook().await, begins, "it stays while it is open");
+        assert_eq!(
+            phone.landing_origin().await,
+            begins,
+            "it stays while it is open"
+        );
         drop(reading);
-        assert_eq!(phone.outlook().await, begins, "and once it is left");
+        assert_eq!(phone.landing_origin().await, begins, "and once it is left");
     }
 
     let phone = phone.relaunched();
     assert!(
-        matches!(&phone.outlook().await, Outlook::Remote { begins_in, .. }
+        matches!(&phone.landing_origin().await, LandingOrigin::Remote { begins_in, .. }
             if begins_in.place == "lab · tidy"),
         "the last choice is kept from one run to the next"
     );
@@ -651,7 +655,7 @@ async fn a_session_whose_pairing_was_ended_says_it_is_gone() {
     );
     assert_eq!(frame.title, "Map the workspace", "as it was read");
     phone
-        .outlook_until(|outlook| *outlook == shaman_thin_client::Outlook::Nowhere)
+        .landing_origin_until(|origin| *origin == shaman_thin_client::LandingOrigin::Nowhere)
         .await;
 
     phone.shutdown();

@@ -1715,8 +1715,8 @@ fn only_the_unreachable_remotes_in_scope_stand_as_rows() {
         }),
     );
     assert!(narrowed_to_desk.unreachable.is_empty());
-    let everywhere = read(&[desk, lab]);
-    assert_eq!(everywhere.unreachable.len(), 1);
+    let all = read(&[desk, lab]);
+    assert_eq!(all.unreachable.len(), 1);
 }
 
 #[tokio::test]
@@ -1853,7 +1853,7 @@ fn a_workspace_is_resolved_only_on_the_remote_the_landing_stands_at_and_only_whi
     );
     assert_eq!(landing_paths(&listings, "lab"), [] as [PathBuf; 0]);
 
-    // The Outlook turns to the lab: the desk resolves nothing more.
+    // The Landing moves to the lab: the desk resolves nothing more.
     up.aim(Some(("lab", &assistant)));
     assert_eq!(landing_paths(&listings, "desk"), [] as [PathBuf; 0]);
     assert_eq!(

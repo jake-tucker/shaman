@@ -13,7 +13,7 @@ use shaman::{
     server::PairingProtocol,
 };
 use shaman_thin_client::{
-    ActError, BeginsIn, Landing, LandingRemote, Outlook, PairingOutcome, UnreachableHint,
+    ActError, BeginsIn, Landing, LandingOrigin, LandingRemote, PairingOutcome, UnreachableHint,
 };
 
 use crate::support::{self, Gate, Phone, ServingServer};
@@ -95,8 +95,8 @@ fn clone_of(holder: &tempfile::TempDir, name: &str, address: &str) -> PathBuf {
     path
 }
 
-fn stands(remote: &str, workspace: Option<&str>) -> Outlook {
-    Outlook::Remote {
+fn stands(remote: &str, workspace: Option<&str>) -> LandingOrigin {
+    LandingOrigin::Remote {
         name: remote.to_owned(),
         begins_in: BeginsIn::remote(remote, workspace),
     }
@@ -150,7 +150,7 @@ async fn a_remote_chosen_finds_the_repository_left_then_the_last_chosen_then_the
     phone.choose_workspace("desk", "dotfiles").await;
     phone.choose_remote("lab").await.expect("chosen");
     phone
-        .outlook_until(|shown| *shown == stands("lab", Some("latest")))
+        .landing_origin_until(|shown| *shown == stands("lab", Some("latest")))
         .await;
 
     // Last chosen there, before the one worked in last.
@@ -158,14 +158,14 @@ async fn a_remote_chosen_finds_the_repository_left_then_the_last_chosen_then_the
     phone.choose_workspace("desk", "dotfiles").await;
     phone.choose_remote("lab").await.expect("chosen");
     phone
-        .outlook_until(|shown| *shown == stands("lab", Some("notes")))
+        .landing_origin_until(|shown| *shown == stands("lab", Some("notes")))
         .await;
 
     // Of the Repository it leaves, before the one last chosen there.
     phone.choose_workspace("desk", "shaman").await;
     phone.choose_remote("lab").await.expect("chosen");
     phone
-        .outlook_until(|shown| *shown == stands("lab", Some("copy")))
+        .landing_origin_until(|shown| *shown == stands("lab", Some("copy")))
         .await;
 
     // Where there is none, it asks for one, and nothing is begun.
@@ -174,7 +174,7 @@ async fn a_remote_chosen_finds_the_repository_left_then_the_last_chosen_then_the
         .landing_until(|landing| landing.finding.is_none() && landing.workspace.is_none())
         .await;
     assert!(landing.asks.is_some() && !landing.can_send, "{landing:?}");
-    assert_eq!(phone.outlook().await, stands("attic", None));
+    assert_eq!(phone.landing_origin().await, stands("attic", None));
 
     phone.shutdown();
     desk.shutdown().await;
@@ -219,7 +219,7 @@ async fn a_remote_out_of_reach_may_be_chosen_and_nothing_found_there_late_moves_
     );
 
     phone.choose_remote("lab").await.expect("chosen");
-    assert_eq!(phone.outlook().await, stands("lab", None));
+    assert_eq!(phone.landing_origin().await, stands("lab", None));
     let landing = phone
         .landing_until(|landing| landing.unreachable.is_some())
         .await;
@@ -241,7 +241,7 @@ async fn a_remote_out_of_reach_may_be_chosen_and_nothing_found_there_late_moves_
     gate.open_now();
     phone.core.came_to_front();
     phone
-        .outlook_until(|shown| *shown == stands("lab", Some("notes")))
+        .landing_origin_until(|shown| *shown == stands("lab", Some("notes")))
         .await;
 
     // Left again before it could be, nothing found moves the choice since.
@@ -263,7 +263,7 @@ async fn a_remote_out_of_reach_may_be_chosen_and_nothing_found_there_late_moves_
         .await
         .expect("it answers again");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(phone.outlook().await, stands("desk", Some("shaman")));
+    assert_eq!(phone.landing_origin().await, stands("desk", Some("shaman")));
 
     phone.shutdown();
     desk.shutdown().await;
@@ -300,13 +300,13 @@ async fn a_remote_too_old_is_asked_again_as_it_is_chosen_and_moved_to_only_where
         panic!("refused as too old: {refused:?}");
     };
     assert!(message.contains("update Shaman there"), "{message}");
-    assert_eq!(phone.outlook().await, stands("desk", Some("shaman")));
+    assert_eq!(phone.landing_origin().await, stands("desk", Some("shaman")));
 
     // Updated since the phone last heard of it, it is moved to there and then.
     let lab = lab.restarted_speaking(PairingProtocol::CURRENT).await;
     phone.window.choose_remote(lab_key).await.expect("chosen");
     phone
-        .outlook_until(|shown| *shown == stands("lab", Some("notes")))
+        .landing_origin_until(|shown| *shown == stands("lab", Some("notes")))
         .await;
     let settled = tokio::time::timeout(
         support::PROGRESS_DEADLINE,
@@ -373,21 +373,21 @@ async fn the_remote_the_workspace_on_each_and_the_agent_chosen_are_remembered_fo
 
     // A window open already is moved by neither, and one made now is.
     assert!(
-        matches!(other.outlook().await, Outlook::Remote { name, .. } if name == "desk"),
+        matches!(other.landing_origin().await, LandingOrigin::Remote { name, .. } if name == "desk"),
         "left where it stood"
     );
     let next = phone.another_window();
-    assert_eq!(next.outlook().await, stands("lab", Some("notes")));
+    assert_eq!(next.landing_origin().await, stands("lab", Some("notes")));
 
     // Where the Remote offers no such Agent, its Server's own stands, and what
     // is remembered stays.
     phone.choose_remote("attic").await.expect("chosen");
     phone.landing_until(|landing| landing.agent.is_some()).await;
     let phone = phone.relaunched();
-    assert_eq!(phone.outlook().await, stands("attic", None));
+    assert_eq!(phone.landing_origin().await, stands("attic", None));
     phone.choose_remote("desk").await.expect("chosen");
     phone
-        .outlook_until(|shown| *shown == stands("desk", Some("shaman")))
+        .landing_origin_until(|shown| *shown == stands("desk", Some("shaman")))
         .await;
     phone
         .landing_until(|landing| chosen(landing).as_deref() == Some("Thorough"))

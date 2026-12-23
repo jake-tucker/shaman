@@ -7,11 +7,11 @@ import Testing
 @Suite("NetworkMapModel")
 @MainActor
 struct NetworkMapTests {
-  @Test("Phone-centred and server-focused entries keep outlook and sessions unchanged")
-  func entryPointsLeaveOutlookAndSessionsUnchanged() async throws {
+  @Test("Phone-centred and server-focused entries keep the landing and sessions unchanged")
+  func entryPointsLeaveTheLandingAndSessionsUnchanged() async throws {
     let core = FakeCore(.networkMap)
     let window = core.window() as! FakeWindow
-    let initialOutlook = window.outlookNow()
+    let initialOrigin = window.landingOriginNow()
 
     let phoneMap = NetworkMapModel(device: core, focusRemote: nil)
     let followPhone = Task { await phoneMap.follow() }
@@ -32,8 +32,8 @@ struct NetworkMapTests {
     #expect(focusedMap.sheetLevel == .half)
     #expect(focusedMap.selectedConnection?.badge == "A")
 
-    // Outlook and open sessions remain completely unchanged.
-    #expect(window.outlookNow() == initialOutlook)
+    // The landing and open sessions remain completely unchanged.
+    #expect(window.landingOriginNow() == initialOrigin)
     #expect(window.opened.withLock { $0.isEmpty })
   }
 

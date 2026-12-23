@@ -540,7 +540,7 @@ final class NewSessionModel {
 }
 
 #if DEBUG
-  #Preview("Where the Outlook stands") {
+  #Preview("Where the Landing stands") {
     NavigationStack {
       NewSessionScreen(
         model: NewSessionModel(core: FakeWindow(.composing)), stack: SessionStack(core: FakeWindow(.composing)))

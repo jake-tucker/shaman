@@ -239,8 +239,8 @@ import Testing
 
   @Test func aSessionIsOfferedToBeginOnlyWhereSomeServerLetsThisPhone() async throws {
     func beginsIn(_ core: FakeWindow) async throws -> BeginsIn {
-      var outlooks = core.outlook().makeAsyncIterator()
-      guard case .remote(_, let beginsIn) = await outlooks.next() else { throw CancellationError() }
+      var origins = core.landingOrigin().makeAsyncIterator()
+      guard case .remote(_, let beginsIn) = await origins.next() else { throw CancellationError() }
       return beginsIn
     }
     let limited = try await beginsIn(FakeWindow(.limited))

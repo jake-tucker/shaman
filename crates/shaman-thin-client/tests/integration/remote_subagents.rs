@@ -20,7 +20,7 @@ use shaman::{
     provider::{AttributedProviderEvent, ProviderEvent, ProviderEventAttribution},
 };
 use shaman_thin_client::{
-    BarKind, DecisionKind, Intervention, Outlook, PairingOutcome, Review, ReviewOpens,
+    BarKind, DecisionKind, Intervention, LandingOrigin, PairingOutcome, Review, ReviewOpens,
     SubagentTree, TreeRow,
 };
 
@@ -65,9 +65,9 @@ async fn listed(phone: &Phone, title: &str) -> String {
 }
 
 /// The name of the Remote the Landing stands at.
-fn standing(outlook: &Outlook) -> Option<&str> {
-    match outlook {
-        Outlook::Remote { name, .. } => Some(name),
+fn standing(origin: &LandingOrigin) -> Option<&str> {
+    match origin {
+        LandingOrigin::Remote { name, .. } => Some(name),
         _ => None,
     }
 }
@@ -114,7 +114,7 @@ async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_m
         })
         .await;
     assert_eq!(sheet.rows[0].session.as_deref(), Some(plan.as_str()));
-    assert_eq!(standing(&phone.outlook().await), Some("desk"));
+    assert_eq!(standing(&phone.landing_origin().await), Some("desk"));
 
     // Opened apart from any tree, it shows the part its own Server holds, and
     // the Landing stays there still.
@@ -128,7 +128,7 @@ async fn a_session_opened_from_inside_another_servers_tree_shows_that_tree_and_m
                 .is_some_and(|row| row.title == "Write the parser")
         })
         .await;
-    assert_eq!(standing(&phone.outlook().await), Some("desk"));
+    assert_eq!(standing(&phone.landing_origin().await), Some("desk"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -174,7 +174,7 @@ async fn a_session_opened_from_inside_another_servers_tree_steps_back_as_its_ser
             })
         })
         .await;
-    assert_eq!(standing(&phone.outlook().await), Some("desk"));
+    assert_eq!(standing(&phone.landing_origin().await), Some("desk"));
     // The Session it was pushed over stands as it stood.
     assert!(!planning.frame().await.stepped_back);
 }
@@ -259,7 +259,7 @@ async fn a_subagent_spawned_on_another_server_opens_there_inside_its_parents_tre
         .await;
     assert!(framed.composer.is_none(), "a Subagent takes no Prompt");
     assert_eq!(framed.bar.and_then(|bar| bar.stop).as_deref(), Some("Stop"));
-    assert_eq!(standing(&phone.outlook().await), Some("desk"));
+    assert_eq!(standing(&phone.landing_origin().await), Some("desk"));
 
     // Stopped from its swipe in the desk's tree, it stops on the lab.
     planning
@@ -357,7 +357,7 @@ async fn a_session_opened_from_inside_another_servers_tree_steps_back_as_that_se
     phone.window.notice_seen(said.id);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(phone.notice_until(|_| true).await, None);
-    assert_eq!(standing(&phone.outlook().await), Some("desk"));
+    assert_eq!(standing(&phone.landing_origin().await), Some("desk"));
 }
 
 /// Has the scripted Session `script` is of hear `event`, as its own.

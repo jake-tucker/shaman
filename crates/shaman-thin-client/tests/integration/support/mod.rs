@@ -39,12 +39,12 @@ use shaman_pairing::{Keepalive, PairingProtocol, RedeemerTimings};
 use shaman_thin_client::{
     ActError, ActivityDetail, ActsListener, ConversationChange, ConversationItem,
     ConversationListener, CoreTimings, DetailListener, DeviceListener, DeviceLogin,
-    DeviceLoginListener, FrameListener, Landing, LandingListener, Listing, ListingListener, Notice,
-    NoticeListener, OpenSession, Outlook, OutlookListener, PhoneBlobStore, PhoneCreatedKey,
-    PhoneEnclaveBridge, PhoneEnclaveError, PhoneEnclaveKey, PhoneKeyAlgorithm, PhoneStoreError,
-    Servers, ServersListener, SessionFrame, SubagentTree, Subscription, ThinClient,
-    ThinClientWindow, ThisDevice, TreeListener, TurnWork, WorkListener, WorkspacePicker,
-    WorkspacesListener,
+    DeviceLoginListener, FrameListener, Landing, LandingListener, LandingOrigin,
+    LandingOriginListener, Listing, ListingListener, Notice, NoticeListener, OpenSession,
+    PhoneBlobStore, PhoneCreatedKey, PhoneEnclaveBridge, PhoneEnclaveError, PhoneEnclaveKey,
+    PhoneKeyAlgorithm, PhoneStoreError, Servers, ServersListener, SessionFrame, SubagentTree,
+    Subscription, ThinClient, ThinClientWindow, ThisDevice, TreeListener, TurnWork, WorkListener,
+    WorkspacePicker, WorkspacesListener,
 };
 use tokio::{
     net::TcpListener,
@@ -1631,24 +1631,27 @@ impl Window {
         }
     }
 
-    pub async fn outlook(&self) -> Outlook {
+    pub async fn landing_origin(&self) -> LandingOrigin {
         let (sender, mut heard) = watch::channel(None);
-        let _subscription = self.window.watch_outlook(Arc::new(Heard(sender)));
+        let _subscription = self.window.watch_landing_origin(Arc::new(Heard(sender)));
         heard_at_once(&mut heard).await
     }
 
     /// Where the Landing stands once it stands where `shown` looks for.
-    pub async fn outlook_until(&self, shown: impl Fn(&Outlook) -> bool) -> Outlook {
+    pub async fn landing_origin_until(
+        &self,
+        shown: impl Fn(&LandingOrigin) -> bool,
+    ) -> LandingOrigin {
         let (sender, mut heard) = watch::channel(None);
-        let _subscription = self.window.watch_outlook(Arc::new(Heard(sender)));
+        let _subscription = self.window.watch_landing_origin(Arc::new(Heard(sender)));
         let found = timeout(
             PROGRESS_DEADLINE,
-            heard.wait_for(|outlook| outlook.as_ref().is_some_and(&shown)),
+            heard.wait_for(|origin| origin.as_ref().is_some_and(&shown)),
         )
         .await
-        .map(|found| found.map(|outlook| outlook.clone()));
+        .map(|found| found.map(|origin| origin.clone()));
         match found {
-            Ok(Ok(outlook)) => outlook.expect("heard"),
+            Ok(Ok(origin)) => origin.expect("heard"),
             _ => panic!(
                 "the Landing never stood where it was looked for: {:?}",
                 *heard.borrow()
@@ -2162,9 +2165,9 @@ impl WorkspacesListener for Heard<WorkspacePicker> {
     }
 }
 
-impl OutlookListener for Heard<Outlook> {
-    fn changed(&self, outlook: Outlook) {
-        self.0.send_replace(Some(outlook));
+impl LandingOriginListener for Heard<LandingOrigin> {
+    fn changed(&self, origin: LandingOrigin) {
+        self.0.send_replace(Some(origin));
     }
 }
 

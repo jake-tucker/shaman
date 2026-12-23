@@ -2,7 +2,7 @@ import XCTest
 
 /// The Servers section of the sheet of Servers, Relays and This device, over the fake: a Remote is renamed from its row
 /// and removed by a swipe with a confirmation; "Pair another server" opens the pairing screen; where the Pairing under
-/// the Outlook ends, by removal on either side, the Outlook turns to another Remote saying why, or the phone, left with
+/// the Landing ends, by removal on either side, the Landing goes to another Remote saying why, or the phone, left with
 /// none, offers pairing alone; and "This device" says what a change of name reaches.
 final class ServersTests: XCTestCase {
   override func setUp() {

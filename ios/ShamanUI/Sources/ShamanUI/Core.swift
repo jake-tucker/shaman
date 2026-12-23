@@ -8,11 +8,10 @@ import ShamanCore
 /// What a screen shows arrives as a finished model, whole on every change, beginning with what it is now. An act
 /// returns once it is done, with nothing but success; what it changed arrives by the model.
 public protocol DeviceCore: AnyObject, Sendable {
-  /// A window's half of the core, a Client of its own over this one: its Outlook begins where the phone was last
-  /// turned, by any window, or, handed `kept`, what its scene kept of it, where it stood, its listing at Everywhere,
-  /// and it says for itself every notice there is to say. Handed back, an Outlook is not kept as the phone's latest
-  /// turn, and one whose Remote is no longer held stands at the Remote the phone was most recently turned toward that
-  /// is still held. Each window's root asks for one once, handing back what its scene kept, and holds it while the
+  /// A window's half of the core, a Client of its own over this one: its Landing begins where one was last
+  /// chosen to stand, in any window, or, handed `kept`, what its scene kept of it, where it stood, its listing of all
+  /// Workspaces, and it says for itself every notice there is to say. Handed back, that is no choice to remember, and
+  /// a Landing whose Remote is no longer held stands at the Remote last chosen that is still held. Each window's root asks for one once, handing back what its scene kept, and holds it while the
   /// window lives.
   func window(kept: String?) -> any WindowCore
 
@@ -157,8 +156,7 @@ public protocol DeviceCore: AnyObject, Sendable {
 
   /// Removes the Remote a row of the Servers section hands back, ending its Pairing: it is asked to forget this phone,
   /// and is forgotten here whether or not it answers, with its drafts and what was remembered for it. Each window whose
-  /// Outlook stood there turns to the Remote the phone was most recently turned toward that is still held, which a
-  /// notice says in that window, or to none.
+  /// Landing stood there goes to the Remote last chosen before it that is still held, which a notice says in that window, or to none.
   func removeRemote(_ remote: String) async throws(ActError)
 
   /// Builds the local expansion review for enabling connection sharing on one or more paired servers (`remotes`).
@@ -181,16 +179,16 @@ extension DeviceCore {
   }
 }
 
-/// What a window of the app asks of its own half of the core, a Client of its own over the device's: its Outlook and
-/// the Workspace it stands at, its listing's scope, search and shelf, its Landing, its Workspace Picker's search and
+/// What a window of the app asks of its own half of the core, a Client of its own over the device's: the Remote and
+/// the Workspace its Landing stands at, its listing's scope, search and shelf, its Landing, its Workspace Picker's search and
 /// which notices it has said, beside the drafts, which are the device's and which it reads and writes through here.
 /// `LiveWindow` is the core's; `FakeWindow` the fake's.
 public protocol WindowCore: AnyObject, Sendable {
   /// The device's half of the core this window is over.
   var device: any DeviceCore { get }
 
-  /// Where this window's Outlook stands, now and on every change: nowhere while the phone holds no Remote.
-  func outlook() -> AsyncStream<Outlook>
+  /// Where this window's Landing stands, now and on every change: nowhere while the phone holds no Remote.
+  func landingOrigin() -> AsyncStream<LandingOrigin>
 
   /// Every Remote's Sessions in one listing, active above the settled, now and on every change.
   func listing() -> AsyncStream<Listing>
@@ -222,7 +220,7 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Pairing with its Server end, which a notice says. Closing it cancels nothing on the Server.
   func openSession(_ session: String, within: String) -> any OpenedSession
 
-  /// What the Landing shows, where the Outlook stands, now and on every change: the screen a Session is begun from,
+  /// What the Landing shows, where it stands, now and on every change: the screen a Session is begun from,
   /// followed for the new-session screen `screen` names, another of which finds the model sheet searched for nothing.
   func landing(for screen: String) -> AsyncStream<Landing>
 
@@ -249,7 +247,7 @@ public protocol WindowCore: AnyObject, Sendable {
   /// nothing.
   func searchModels(_ text: String)
 
-  /// Begins a Session with the Prompt `text` where the Outlook stands, on its Workspace's main Worktree or, where
+  /// Begins a Session with the Prompt `text` where the Landing stands, on its Workspace's main Worktree or, where
   /// `newWorktree`, in a new one its Server makes first, under an identity the core chooses, and opens it at once as the
   /// Provisional Session the Landing's screen turns into: its Server's answer, the Session made or why it was refused,
   /// arrives by the frame and the conversation. The beginning goes on whatever becomes of the screen. Refused at once,
@@ -258,7 +256,7 @@ public protocol WindowCore: AnyObject, Sendable {
   func beginSession(_ text: String, newWorktree: Bool) throws(ActError) -> any OpenedSession
 
   /// What the Workspace Picker shows, opened unsearched, now and on every change: every Remote's Workspaces, the
-  /// Outlook's ticked.
+  /// Landing's ticked.
   func workspaces() -> AsyncStream<WorkspacePicker>
 
   /// Searches the Workspace Picker by name; an empty text searches for nothing.
@@ -280,9 +278,9 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Searches the listing by Title; an empty text searches for nothing.
   func searchListing(_ text: String)
 
-  /// What the scene is to keep of where this window's Outlook stands now, its Remote and the Workspace it stands in,
+  /// What the scene is to keep of where this window's Landing stands now, its Remote and the Workspace it stands in,
   /// as a plain string handed back to `DeviceCore.window(kept:)` after a cold start; none while it stands nowhere.
-  func keptOutlook() -> String?
+  func keptLanding() -> String?
 
   /// The unsent text of the composer of the Session `session` names, asked for when its screen appears, with the
   /// version of it each change is handed back with.
@@ -309,7 +307,7 @@ public protocol WindowCore: AnyObject, Sendable {
   func preparePairing(invite: String) async -> PreparePairingOutcome
 
   /// Pairs with the Server `invite` is from, naming it `remoteName` and this phone `deviceName`, replacing any Pairing
-  /// with that Server, and turns this window's Outlook toward it. It keeps dialling for a few seconds while no way
+  /// with that Server, and stands a Landing that stood nowhere at it where it is the only one held. It keeps dialling for a few seconds while no way
   /// answers, and keeps nothing where it fails. Where no way answered but a Relay way at a Relay this phone needs to
   /// log in at, it says so and offers the login, after which the same Invite pairs.
   func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome

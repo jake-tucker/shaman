@@ -3,8 +3,8 @@ import SwiftUI
 
 /// The Workspace Picker, pushed over the new-session screen by "Begin somewhere else": one searchable list of every
 /// Remote's Workspaces, under a header for each Remote where the phone holds more than one. A row is the Icon, name
-/// and Description, the Outlook's ticked; one its Server cannot read is dimmed with the reason and takes no tap.
-/// Choosing a Workspace turns the Outlook toward it and pops back to the screen, which then begins there.
+/// and Description, the Landing's ticked; one its Server cannot read is dimmed with the reason and takes no tap.
+/// Choosing a Workspace moves the Landing to it and pops back to the screen, which then begins there.
 struct WorkspacePickerScreen: View {
   @State var model: WorkspacePickerModel
   @Environment(\.dismiss) private var dismiss
@@ -107,7 +107,7 @@ private struct SectionHeader: View {
   }
 }
 
-/// One Workspace: its Icon, name and Description, ticked where the Outlook stands in it; where its Server cannot read
+/// One Workspace: its Icon, name and Description, ticked where the Landing stands in it; where its Server cannot read
 /// it, its Icon and name dimmed and the reason in their place.
 private struct WorkspaceRowView: View {
   let row: WorkspaceRow
@@ -205,7 +205,7 @@ final class WorkspacePickerModel {
     core.searchWorkspaces(text)
   }
 
-  /// Chooses the Workspace `row` carries, turning the Outlook toward it; whether it was, so the screen pops back.
+  /// Chooses the Workspace `row` carries, moving the Landing to it; whether it was, so the screen pops back.
   func choose(_ row: WorkspaceRow) async -> Bool {
     guard row.unavailable == nil else { return false }
     invalid = nil

@@ -40,7 +40,7 @@ use crate::remotes;
 /// and nowhere at all while the phone holds none, when the app offers pairing
 /// alone.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
-pub enum Outlook {
+pub enum LandingOrigin {
     Nowhere,
     /// The phone holds Remotes, and the reader has yet to choose among them.
     Unchosen {
@@ -54,7 +54,7 @@ pub enum Outlook {
     },
 }
 
-impl Outlook {
+impl LandingOrigin {
     /// Where a Session begun now would begin, while the phone holds a Remote.
     pub(crate) fn begins_in(&self) -> Option<&BeginsIn> {
         match self {
@@ -236,12 +236,12 @@ pub(crate) struct WindowLanding {
     /// The Agent chosen on it, or by the last window to choose one as this
     /// one was made.
     agent: watch::Sender<Option<AgentSelection>>,
-    shown: watch::Sender<Outlook>,
+    shown: watch::Sender<LandingOrigin>,
 }
 
 impl WindowLanding {
     /// Where it stands, as the bottom bar says it, now and on every change.
-    pub fn outlook(&self) -> watch::Receiver<Outlook> {
+    pub fn origin(&self) -> watch::Receiver<LandingOrigin> {
         self.shown.subscribe()
     }
 
@@ -384,7 +384,7 @@ impl Landings {
         let window = Arc::new(WindowLanding {
             place: watch::Sender::new(place),
             agent: watch::Sender::new(agent),
-            shown: watch::Sender::new(Outlook::Nowhere),
+            shown: watch::Sender::new(LandingOrigin::Nowhere),
         });
         {
             let mut windows = locked(&self.windows);
@@ -559,15 +559,15 @@ impl Landings {
         let any_begins = held.iter().any(begins);
         for window in self.windows() {
             let place = window.place.borrow().clone();
-            let outlook = match place.remote.as_ref().map(|remote| find(&held, remote)) {
-                _ if held.is_empty() => Outlook::Nowhere,
-                None => Outlook::Unchosen {
+            let origin = match place.remote.as_ref().map(|remote| find(&held, remote)) {
+                _ if held.is_empty() => LandingOrigin::Nowhere,
+                None => LandingOrigin::Unchosen {
                     begins_in: BeginsIn::unchosen(any_begins),
                 },
                 Some(None) => continue,
                 Some(Some(stored)) => {
                     let name = stored.remote.name.clone();
-                    Outlook::Remote {
+                    LandingOrigin::Remote {
                         begins_in: if begins(stored) {
                             BeginsIn::remote(
                                 &name,
@@ -588,8 +588,8 @@ impl Landings {
                 }
             };
             window.shown.send_if_modified(|shown| {
-                let changed = *shown != outlook;
-                *shown = outlook;
+                let changed = *shown != origin;
+                *shown = origin;
                 changed
             });
         }
