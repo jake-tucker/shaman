@@ -42,8 +42,8 @@
       /// The `subagentWaits` phone, but that `/12` waits on nothing of its own and Explorer goes by a name far longer
       /// than any bar has room for.
       case longSubagentName
-      /// The `paired` phone whose Outlook remembers the workstation's `shaman` Workspace, so the Landing offers send
-      /// there. A Prompt holding "refuse" is refused the first time it is asked.
+      /// The `paired` phone, which last chose the workstation's `shaman` Workspace, so the Landing offers send there. A
+      /// Prompt holding "refuse" is refused the first time it is asked.
       case composing
       /// The `composing` phone whose workstation runs its Agents on an ACP Provider, Gemini CLI, which takes no steer:
       /// the Landing names it led by the plug, and while a Turn of `/1` works, send queues what is written behind it
@@ -79,8 +79,11 @@
       /// lab's Shaman is too old for the app, so each stands where an Unreachable Remote's row would, naming the side to
       /// update, and trying either again is refused so; and the workstation is newer, which the core says once.
       case releases
-      /// The `several` phone whose workstation, where the Outlook stands, removes this phone a moment after the app
-      /// opens, so the Outlook turns to the laptop, turned toward before it, saying why.
+      /// The `several` phone whose home lab alone is too old for the app, so the Landing offers it beside the other two
+      /// and asks it again as it is chosen, which is refused.
+      case oneTooOld
+      /// The `several` phone whose workstation, where the Landing stands, removes this phone a moment after the app
+      /// opens, so the Landing goes to the laptop, chosen before it, saying why.
       case removedThere
       /// The `paired` phone whose one server, the workstation, removes this phone a moment after the app opens, so it
       /// offers pairing alone, saying why.
@@ -98,7 +101,7 @@
       /// The `remoteSubagents` phone whose home lab holds Parser to less than the workstation's Agent would have it take,
       /// so its header says "Accept edits (capped)".
       case cappedSubagent
-      /// The `several` phone held to something by each of its servers: the workstation, where the Outlook stands, lets it
+      /// The `several` phone held to something by each of its servers: the workstation, where the Landing stands, lets it
       /// only read; the laptop lets it work up to routine work, and its Sessions `/4`, waiting on two Approvals, and
       /// `/5`, at rest, run unrestricted, past that; and the home lab has paused it, so one subdued row stands in place
       /// of its Sessions. A Prompt holding "forbidden" is refused as one to work still running past the limit is, and a
@@ -318,7 +321,8 @@
           .relayTurnedOn,
           .relayTurnedOff, .lastRemovedThere, .longSession, .pausedThere, .mermaid, .visuals:
           [Self.workstation(named: "workstation")]
-        case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere, .remoteSubagents, .cappedSubagent,
+        case .several, .reaching, .unreachable, .sidekick, .releases, .oneTooOld, .removedThere, .remoteSubagents,
+          .cappedSubagent,
           .limited:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
         case .emptyServer: [Self.scratch]
@@ -364,18 +368,24 @@
         default: [:]
         }
       self.unreachable = Mutex(unreachable)
-      behind = scenario == .releases ? ["laptop": .updateApp, "homelab": .updateServer] : [:]
+      behind =
+        switch scenario {
+        case .releases: ["laptop": .updateApp, "homelab": .updateServer]
+        case .oneTooOld: ["homelab": .updateServer]
+        default: [:]
+        }
       newer =
         scenario == .releases
         ? Notice(id: 1, words: "workstation runs a newer Shaman; some things may not show") : nil
       if scenario == .several || scenario == .reaching || scenario == .unreachable || scenario == .sidekick
-        || scenario == .releases || scenario == .remoteSubagents || scenario == .cappedSubagent || scenario == .limited
+        || scenario == .releases || scenario == .oneTooOld || scenario == .remoteSubagents
+        || scenario == .cappedSubagent || scenario == .limited
       {
-        turn("workstation")
+        choose("workstation", workspace: nil)
       }
       if scenario == .removedThere {
-        turn("laptop")
-        turn("workstation")
+        choose("laptop", workspace: nil)
+        choose("workstation", workspace: nil)
       }
       if scenario == .removedThere || scenario == .lastRemovedThere {
         // `--removed-after <seconds>` makes the moment as long as a UI test needs.
@@ -424,7 +434,7 @@
         }
       }
       if [.composing, .acpProvider, .acpLimited, .pausedThere, .limited].contains(scenario) {
-        turnedWorkspace.withLock { $0["workstation"] = "shaman" }
+        choose("workstation", workspace: "shaman")
       }
       if sidekick {
         sessions.withLock { $0 = FakeSidekick.listed + $0 }
@@ -465,7 +475,7 @@
       tellServers()
       tellWindows { window in
         window.limitSessions(on: name, to: access)
-        window.turnedOutlook()
+        window.moved()
         window.tellListing()
       }
     }
@@ -487,7 +497,7 @@
     public func window(kept: String?) -> any WindowCore {
       let window = FakeWindow(over: self)
       if let kept {
-        window.restoreOutlook(kept)
+        window.restore(kept)
       }
       return window
     }
@@ -577,7 +587,7 @@
     /// with, as its scenario has them, and ahead of them each one a Session has been begun with since.
     private let recentModels: Mutex<[FakeModels.Combination]>
 
-    /// What a window whose Outlook stands at `remote` chooses its Agent among, where that Remote names one and lists
+    /// What a window whose Landing stands at `remote` chooses its Agent among, where that Remote names one and lists
     /// its Models, as the workstation alone does: an ACP Provider's two Models where it runs its Agents on one, and
     /// three Native Providers' otherwise. Nothing is chosen where that Remote lets the phone begin no Session, and no
     /// mode where it holds the phone to a limit.
@@ -601,9 +611,13 @@
       tellWindows { $0.tellLanding() }
     }
 
-    /// The Landing of a window whose Outlook stands at `remote`, in `workspace` where it remembers one, saying `note`,
-    /// its model selector as `models` stands, as the core would show it: naming the Remote only beside others.
-    func landing(on remote: String, in workspace: String?, note: String?, models: FakeModels.Choosing?) -> Landing {
+    /// The Landing of a window that stands at `remote`, in `workspace` where it stands in one and `finding` it where it
+    /// has yet to, offering `remotes` to begin on, saying `note`, its model selector as `models` stands, as the core
+    /// would show it: naming the Remote only beside others, and not where `remotes` does.
+    func landing(
+      on remote: String, in workspace: String?, finding: Bool, remotes: LandingRemotes?, note: String?,
+      models: FakeModels.Choosing?
+    ) -> Landing {
       let named = held.withLock { $0.count > 1 }
       let listed = workspace.flatMap { FakeWorkspace.find(remote, $0) }
       let cut = unreachable.withLock { $0[remote] != nil }
@@ -612,15 +626,16 @@
       let workingCopy = workspace != nil && listed.map({ if case .bare = $0.source { true } else { false } }) == true
       return Landing(
         title: "New session",
-        place: ((named ? [remote] : []) + [workspace].compactMap { $0 }).joined(separator: " · "),
-        remotes: nil,
+        place: ((named && remotes == nil ? [remote] : []) + [workspace].compactMap { $0 }).joined(separator: " · "),
+        remotes: remotes,
         workspace: workspace.map {
           LandingWorkspace(
             id: FakeWorkspace.reference(remote, $0), glyph: listed?.glyph, name: $0,
             description: listed?.description)
         },
-        finding: nil,
-        asks: workspace == nil ? "Choose a workspace\(named ? " on \(remote)" : "") to begin in." : nil,
+        finding: finding && !cut && behind[remote] == nil && withheld == nil ? "Finding a workspace…" : nil,
+        asks: workspace == nil && !finding
+          ? "Choose a workspace\(named && remotes == nil ? " on \(remote)" : "") to begin in." : nil,
         elsewhere: "Begin somewhere else",
         worktree: workspace == nil ? nil : listed?.worktree,
         workingCopy: workingCopy ? FakeWorkspace.workingCopy : nil,
@@ -643,7 +658,7 @@
         draft: FakeOpenedSession.landingDraft)
     }
 
-    /// The Workspace Picker as the core would show it in a window whose Outlook stands at `chosen`, searched for
+    /// The Workspace Picker as the core would show it in a window whose Landing stands in `chosen`, searched for
     /// `query`.
     func picker(chosen: (String, String)?, query: String) -> WorkspacePicker {
       FakeWorkspace.picker(
@@ -664,14 +679,12 @@
       }
     }
 
-    /// The Session `session` names opened for a window's screen, and what the listing says of it, where it lists it,
-    /// which the window turns its Outlook toward.
     /// Opens `session`, `apart` from any tree, as the listing opens it, or pushed from inside the tree it is one of.
-    func open(_ session: String, apart: Bool = true) -> (FakeOpenedSession, FakeSession?) {
+    func open(_ session: String, apart: Bool = true) -> FakeOpenedSession {
       if let text = begun.withLock({ $0[session] }), let found = sessions.withLock({ $0.first { $0.id == session } }) {
         let place = ((held.withLock { $0.count > 1 } ? [found.remote] : []) + [found.workspace])
           .joined(separator: " · ")
-        return (FakeOpenedSession(begun: session, text: text, place: place, acts: acts), nil)
+        return FakeOpenedSession(begun: session, text: text, place: place, acts: acts)
       }
       let remotes = held.withLock { $0.map(\.name) }
       let found = sessions.withLock { $0.first { $0.id == session && remotes.contains($0.remote) } }
@@ -714,19 +727,17 @@
         cut.composer?.unreachable = "\(why). Nothing sent goes anywhere until then."
         cut.composer?.canSend = false
         cut.bar = nil
-        let opened = FakeOpenedSession(
+        return FakeOpenedSession(
           session: session, frame: cut, scenario: nil, acts: acts,
           unread: "This session cannot be read yet. \(why), and it is read as soon as it can be.")
-        return (opened, found)
       }
-      let opened = FakeOpenedSession(
+      return FakeOpenedSession(
         session: session, frame: frame, scenario: read, unreachable: cut,
         steers: steers, acts: acts, tree: FakeTree.holds(session) && read != nil ? tree : nil,
         sidekick: sidekick && FakeSidekick.holds(session), apart: apart,
         access: session.split(separator: "/").first.map { access(of: String($0.dropLast(4))) } ?? .full,
         named: remotes.count > 1 ? String(session.prefix { $0 != "/" }.dropLast(4)) : "the server",
         unrestricted: unrestricted.contains(session))
-      return (opened, found)
     }
 
     public func actsUnderWay() -> AsyncStream<Bool> {
@@ -739,9 +750,6 @@
       window.fake.acts.giveBack(text, to: session)
     }
 
-    /// The Workspace last turned toward on each Remote, by any window.
-    private let turnedWorkspace = Mutex<[String: String]>([:])
-
     /// Every Remote read again answers but where the phone has no network, after a moment.
     public func tryAgain(_ remote: String) async throws(ActError) {
       try? await Task.sleep(for: tryingTakes)
@@ -749,17 +757,7 @@
       guard let name = names.first else {
         throw .Gone(message: "This phone is no longer paired with that server")
       }
-      switch behind[name] {
-      case .updateApp:
-        throw .Refused(
-          message: "That server no longer works with an app as old as this one: update the app, and the pairing works "
-            + "again")
-      case .updateServer:
-        throw .Refused(
-          message: "That server's Shaman is too old to work with this app: update Shaman there, and the pairing works "
-            + "again")
-      default: break
-      }
+      try refuseBehind(name)
       let loggedIn = relayStandings.withLock { $0[Self.relay] }.map { if case .loggedIn = $0 { true } else { false } }
       let stillUnreachable = unreachable.withLock { unreachable -> String? in
         switch unreachable[name] {
@@ -775,9 +773,36 @@
       }
       tellWindows { window in
         window.tellListing()
+        window.find()
         window.tellLanding()
         window.tellWorkspaces()
       }
+    }
+
+    /// Refuses the Remote `name` where it and the phone no longer work together, naming the side to update.
+    private func refuseBehind(_ name: String) throws(ActError) {
+      switch behind[name] {
+      case .updateApp:
+        throw .Refused(
+          message: "That server no longer works with an app as old as this one: update the app, and the pairing works "
+            + "again")
+      case .updateServer:
+        throw .Refused(
+          message: "That server's Shaman is too old to work with this app: update Shaman there, and the pairing works "
+            + "again")
+      default: break
+      }
+    }
+
+    /// Whether the Remote `name` and the phone no longer work together.
+    func isBehind(_ name: String) -> Bool {
+      behind[name] != nil
+    }
+
+    /// Asks the Remote `name`, across releases from the phone, again, which refuses it after a moment as it did.
+    func askAgain(_ name: String) async throws(ActError) {
+      try? await Task.sleep(for: tryingTakes)
+      try refuseBehind(name)
     }
 
     public func cameToFront() {
@@ -2298,9 +2323,15 @@
           message: "A remote's name must contain non-whitespace characters without outer whitespace")
       }
       let wasPrepared = preparedInvites.withLock { $0.remove(invite) != nil }
+      let before = name(of: Self.fingerprint)
       held.withLock { held in
         held.removeAll { $0.fingerprint == Self.fingerprint }
         held.append(Self.workstation(named: remoteName))
+      }
+      if let before, before != remoteName {
+        // The same Remote under another name: what stood on it or remembered it goes on doing so.
+        remembered.withLock { $0.rename(before, to: remoteName) }
+        tellWindows { $0.rename(before, to: remoteName) }
       }
       if reviewedSharing == false {
         fakeSharing.withLock { state in
@@ -2318,43 +2349,105 @@
         }
       }
       relayed.withLock { $0 = invite.contains("relay") ? [remoteName] : [] }
-      turn(remoteName)
       change { $0.name = deviceName }
       return .paired(name: remoteName)
     }
 
-    /// Shows what a pairing changed in every window, once the window that paired has turned toward it.
-    func pairedTurned() {
+    /// Shows what a pairing changed in every window, each Landing that stood nowhere standing at the only Remote held.
+    func tellPaired() {
       tellServers()
       tellWindows { window in
-        window.turnedOutlook()
+        if heldNames().count == 1 {
+          window.standAtTheOnlyRemote()
+        }
+        window.moved()
         window.tellListing()
       }
     }
 
-    /// The Remotes in the order last turned toward by any window, the latest first: a new window's Outlook stands at
-    /// the first held.
-    private let turned = Mutex<[String]>([])
+    /// Where a Landing was last chosen to stand, by any window, and the Agent last chosen on one.
+    private let remembered = Mutex(FakeRemembered())
 
-    /// Turns the phone toward the Remote `remote`, first among those turned toward.
-    private func turn(_ remote: String) {
-      turned.withLock { turned in
-        turned.removeAll { $0 == remote }
-        turned.insert(remote, at: 0)
+    /// Remembers that the Remote `remote` was chosen on a window's Landing, and its Workspace `workspace` where one
+    /// was.
+    func choose(_ remote: String, workspace: String?) {
+      remembered.withLock { $0.choose(remote, workspace: workspace) }
+    }
+
+    /// Remembers that `model` was chosen on a window's Landing.
+    func choose(_ model: FakeModels.Combination?) {
+      remembered.withLock { $0.model = model }
+    }
+
+    /// The Agent last chosen on any window's Landing.
+    func chosenModel() -> FakeModels.Combination? {
+      remembered.withLock { $0.model }
+    }
+
+    /// Where the Landing of a window made now stands: at the Remote last chosen that is still held, or at the only
+    /// one, in the Workspace last chosen there, or one found.
+    func home() -> FakePlace {
+      let names = heldNames()
+      let chosen = remembered.withLock { remembered in
+        if names.count == 1, !remembered.remotes.contains(names[0]) {
+          remembered.remotes.append(names[0])
+        }
+        return remembered.remotes.first(where: names.contains)
+      }
+      return chosen.map { home(at: $0) } ?? FakePlace()
+    }
+
+    /// Where a Landing that comes to the Remote `remote` by nobody's choice stands there.
+    func home(at remote: String) -> FakePlace {
+      if let workspace = remembered.withLock({ $0.workspaces[remote] }) {
+        return FakePlace(remote: remote, workspace: workspace)
+      }
+      let finding = FakeFinding()
+      return switch find(on: remote, finding) {
+      case .notYet: FakePlace(remote: remote, finding: finding)
+      case .found(let workspace): FakePlace(remote: remote, workspace: workspace)
       }
     }
 
-    /// Keeps a window's turn toward the Remote `remote`, at `workspace` where it stands in one, as the phone's latest.
-    func keepTurn(_ remote: String, workspace: String?) {
-      turn(remote)
-      if let workspace {
-        turnedWorkspace.withLock { $0[remote] = workspace }
+    /// The Workspace a Landing that came to the Remote `remote` as `finding` says stands in, once that answers.
+    func find(on remote: String, _ finding: FakeFinding) -> FakeFound {
+      guard !unanswered.contains(remote), behind[remote] == nil, unreachable.withLock({ $0[remote] == nil }) else {
+        return .notYet
       }
+      return .found(
+        finding.workspace(
+          on: remote, chosen: remembered.withLock { $0.workspaces[remote] }, sessions: sessions.withLock { $0 }))
     }
 
-    /// Where the phone was last turned, by any window: the Remotes in order and the Workspace on each.
-    func lastTurned() -> ([String], [String: String]) {
-      (turned.withLock { $0 }, turnedWorkspace.withLock { $0 })
+    /// The name the fake holds the Remote under whose key's fingerprint is `fingerprint`, where it is held.
+    func name(of fingerprint: String) -> String? {
+      held.withLock { $0.first { $0.fingerprint == fingerprint }?.name }
+    }
+
+    /// The Remotes a Landing standing at `standing` may be moved among, `asking` being asked whether it can be, as the
+    /// core offers them: where the phone can speak with more than one, or the Landing stands at none it can.
+    func remotesOffered(standing: String?, asking: String?) -> LandingRemotes? {
+      let rows = held.withLock { $0 }
+      let speaking = rows.filter { behind[$0.name] == nil }
+      guard rows.count > 1, speaking.count > 1 || !speaking.contains(where: { $0.name == standing }) else { return nil }
+      let named = standing.map(shown)
+      return LandingRemotes(
+        words: named.map { "On \($0)" } ?? "Choose a server", label: "Begin on", value: named ?? "No server chosen",
+        asking: asking.map { "Asking \(shown($0))…" },
+        remotes: rows.map { row in
+          let tag: String? =
+            if unreachable.withLock({ $0[row.name] != nil }) {
+              "Unreachable"
+            } else {
+              switch behind[row.name] {
+              case .updateApp: "Update the app"
+              case .updateServer: "Update Shaman there"
+              default: access(of: row.name).tag
+              }
+            }
+          return LandingRemote(
+            remote: row.fingerprint, name: shown(row.name), tag: tag, chosen: row.name == standing)
+        })
     }
 
     /// What each Remote renamed is called now, by the name the fake holds it under.
@@ -2385,7 +2478,7 @@
       renamed.withLock { $0[row.name] = name }
       tellServers()
       tellWindows { window in
-        window.turnedOutlook()
+        window.moved()
         window.tellListing()
       }
     }
@@ -2491,45 +2584,44 @@
     }
 
     /// Forgets the Remote `row`, as its Pairing ended, by this phone's user removing it or, where `removedThere`, by
-    /// its own user removing this phone: each window's Outlook that stood there turns to the Remote the phone was most
-    /// recently turned toward that is still held, saying so in that window alone; where no window's stood there, the
-    /// first window says it was removed there, and where no window lives, the first to come says that alone.
+    /// its own user removing this phone: each window's Landing that stood there goes to the Remote last chosen that is
+    /// still held, or to none, saying so in that window alone; where no window's stood there, the first window says it
+    /// was removed there, and where no window lives, the first to come says that alone.
     private func forget(_ row: ServerRow, removedThere: Bool) {
       let windows = windows.withLock { $0.compactMap(\.window) }
-      let stoodThere = windows.map { $0.currentRemote() == row.name }
       let name = shown(row.name)
       held.withLock { $0.removeAll { $0.remote == row.remote } }
-      turned.withLock { $0.removeAll { $0 == row.name } }
-      _ = turnedWorkspace.withLock { $0.removeValue(forKey: row.name) }
+      remembered.withLock { $0.forget(row.name) }
       acts.forgetDrafts(on: "\(row.name)-key/")
       tellServers()
-      let latest = turned.withLock { $0 }.first(where: heldNames().contains) ?? heldNames().first
-      // Where no window lives, the first to come says why, and of no turn, which was not its own.
+      let removed = "\(name) removed this phone; pair with it again to reach it"
+      // Where no window lives, the first to come says why, and of no move, which was not its own.
       if windows.isEmpty, removedThere {
-        unclaimed.withLock { $0.append("\(name) removed this phone; pair with it again to reach it") }
+        unclaimed.withLock { $0.append(removed) }
       }
-      for (window, stoodThere) in zip(windows, stoodThere) {
-        window.forget(row.name, turningTo: stoodThere ? latest : nil)
+      var stoodSomewhere = false
+      for window in windows {
+        let stoodThere = window.leave(row.name)
         // A Session open on it is read no more, as the core's is.
         window.endSessions(on: row.name)
-        window.turnedOutlook()
+        window.moved()
         window.tellListing()
-        // A window whose Outlook stood elsewhere says nothing.
+        // A window whose Landing stood elsewhere says nothing.
         guard stoodThere else { continue }
-        var turnedTo: String?
-        if case .remote(_, let beginsIn) = window.outlookNow() {
-          turnedTo = beginsIn.said
-        }
-        let why: String? =
-          removedThere
-          ? "\(name) removed this phone; pair with it again to reach it" : turnedTo.map { _ in "\(name) was removed" }
+        stoodSomewhere = true
+        let now: String? =
+          switch window.outlookNow() {
+          case .nowhere: nil
+          case .unchosen(let beginsIn), .remote(_, let beginsIn): beginsIn.said
+          }
+        let why: String? = removedThere ? removed : now.map { _ in "\(name) was removed" }
         if let why {
-          window.say(turnedTo.map { "\(why). \($0)" } ?? why)
+          window.say(now.map { "\(why). \($0)" } ?? why)
         }
       }
       // Where no window's stood there, the first window says once that its Remote removed this phone.
-      if removedThere, !stoodThere.contains(true), let first = windows.first {
-        first.say("\(name) removed this phone; pair with it again to reach it")
+      if removedThere, !stoodSomewhere, let first = windows.first {
+        first.say(removed)
       }
     }
 

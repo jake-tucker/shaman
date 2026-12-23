@@ -212,21 +212,24 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Brings up the next of the settled shelf's rows.
   func showMoreSettled()
 
-  /// Opens the Session a row names for a screen pushed to read it, framed at once by what the listing knows of it,
-  /// and turns this window's Outlook toward its Origin and Workspace. Closing it cancels nothing on the Server.
+  /// Opens the Session a row names for a screen pushed to read it, framed at once by what the listing knows of it, and
+  /// read from the Remote it lives on, wherever this window's Landing stands. Closing it cancels nothing on the Server.
   func openSession(_ session: String) -> any OpenedSession
 
   /// Opens the Session a tree's entry, a Turn's row or a bar's "Review" names for a screen pushed from inside the tree
-  /// of the Session `within` names, framed at once by what the listing knows of it. This window's Outlook stays where
-  /// it stands, on the Server heading that tree, wherever the Session lives; one on another Server shows that tree as
-  /// its own, and steps back to the Session it was pushed over should this phone's Pairing with its Server end, which a
-  /// notice says. Closing it cancels nothing on the Server.
+  /// of the Session `within` names, framed at once by what the listing knows of it. One on another Server than the one
+  /// heading that tree shows that tree as its own, and steps back to the Session it was pushed over should this phone's
+  /// Pairing with its Server end, which a notice says. Closing it cancels nothing on the Server.
   func openSession(_ session: String, within: String) -> any OpenedSession
 
   /// What the Landing shows, where the Outlook stands, now and on every change: the screen a Session is begun from,
-  /// followed for the new-session screen `screen` names. What is chosen on its model selector is that screen's,
-  /// followed again or not; another screen starts on the Server's own Agent, its sheet searched for nothing.
+  /// followed for the new-session screen `screen` names, another of which finds the model sheet searched for nothing.
   func landing(for screen: String) -> AsyncStream<Landing>
+
+  /// Moves this window's Landing to the Remote an entry of its `remotes` carries, where it finds a Workspace by itself,
+  /// and has the phone remember it for the windows made after. One Unreachable may be chosen; one that no longer works
+  /// with the phone is asked again there and then, and refused, naming the side to update, unless it answers.
+  func chooseRemote(_ remote: String) async throws(ActError)
 
   /// Chooses the combination a tile of the Landing's model selector carries, its Model and its Model Options
   /// together, for the Session begun next.
@@ -261,17 +264,17 @@ public protocol WindowCore: AnyObject, Sendable {
   /// Searches the Workspace Picker by name; an empty text searches for nothing.
   func searchWorkspaces(_ text: String)
 
-  /// Turns the Outlook toward the Workspace a row of the Workspace Picker carries, so the next Session begins there,
-  /// leaving the listing's scope where it was. Refused where its Server cannot read it.
+  /// Stands the Landing in the Workspace a row of the Workspace Picker carries, so the next Session begins there,
+  /// leaving the listing's scope where it was, and has the phone remember it for the windows made after. Refused where
+  /// its Server cannot read it, or its Remote may not be chosen, as `chooseRemote` says.
   func chooseWorkspace(_ workspace: String) async throws(ActError)
 
-  /// Narrows the listing to the scope a choice of its title's menu carries. A Remote or a Workspace chosen turns the
-  /// Outlook toward it; Everywhere turns nothing.
-  func narrowListing(_ scope: String) async throws(ActError)
+  /// Narrows the listing to the scope a choice of its title's menu carries, which moves nothing else.
+  func narrowListing(_ scope: String)
 
   /// Narrows the listing to the scope a listing said it stood at, as the scene kept it and hands it back after a cold
-  /// start, turning nothing. A scope that is gone, as one naming a Remote no longer held or a Workspace its Remote no
-  /// longer offers, narrows it to Everywhere.
+  /// start. A scope that is gone, as one naming a Remote no longer held or a Workspace its Remote no longer offers, is
+  /// every Workspace.
   func restoreListing(_ scope: String)
 
   /// Searches the listing by Title; an empty text searches for nothing.

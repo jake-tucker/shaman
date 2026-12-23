@@ -3,7 +3,7 @@ import XCTest
 /// A cold start over the fake: after iOS ends the app while it is suspended, the next launch returns to what was open,
 /// fetched afresh, through what the scene kept: where the window's Outlook stood, the listing's scope and the Sessions
 /// pushed over it, a Subagent's over its parent included, or the new-session screen. Sheets and the screens of a Turn's work and an Activity are not
-/// restored, and what is gone falls back to the listing, or to Everywhere for a scope.
+/// restored, and what is gone falls back to the listing, or to All workspaces for a scope.
 final class ColdStartTests: XCTestCase {
   override func setUp() {
     continueAfterFailure = false
@@ -151,7 +151,7 @@ final class ColdStartTests: XCTestCase {
   @MainActor
   func testTheListingsScopeAndTheNewSessionScreenAreReturnedTo() {
     var app = launched("several")
-    listing(at: "Everywhere", in: app)
+    listing(at: "All workspaces", in: app)
     choose("All of laptop", titled: "laptop", in: app)
     app.buttons["home.compose"].tap()
     XCTAssertTrue(elements("landing.screen", in: app).firstMatch.waitForExistence(timeout: 10))
@@ -187,28 +187,30 @@ final class ColdStartTests: XCTestCase {
   }
 
   @MainActor
-  func testTheOutlookIsReturnedToBesideTheScopeAndOneWhoseRemoteIsGoneFallsToTheLatestHeld() {
+  func testTheLandingIsReturnedToBesideTheScopeAndOneWhoseRemoteIsGoneFallsToTheLastChosenHeld() {
     var app = launched("several")
-    begins(in: "workstation", in: app)
-    // A Workspace chosen turns the Outlook toward it; Everywhere chosen after turns nothing.
+    begins(in: "workstation · shaman", in: app)
+    // The listing narrowed to one Remote, and the Landing moved to another.
     choose("All of laptop", titled: "laptop", in: app)
-    choose("design-system", titled: "laptop · design-system", in: app)
-    choose("Everywhere", titled: "Everywhere", in: app)
-    begins(in: "laptop · design-system", in: app)
+    app.buttons["home.compose"].tap()
+    app.begin(on: "homelab")
+    back(in: app)
+    listing(at: "laptop", in: app)
+    begins(in: "homelab · home-assistant", in: app)
 
     app = relaunched(app, "several")
-    listing(at: "Everywhere", in: app)
-    begins(in: "laptop · design-system", in: app)
-    attach("The Outlook kept by the scene after a cold start, the listing under everywhere")
+    listing(at: "laptop", in: app)
+    begins(in: "homelab · home-assistant", in: app)
+    attach("The landing kept by the scene after a cold start, the listing at its own scope")
 
-    // The `paired` phone holds no laptop: the Outlook stands where that phone was last turned.
+    // The `paired` phone holds no home lab: the Landing stands at the Remote last chosen of those it holds.
     app = relaunched(app, "paired")
     listing(at: "All workspaces", in: app)
-    begins(in: "workstation", in: app)
+    begins(in: "workstation · shaman", in: app)
   }
 
   @MainActor
-  func testWhatIsGoneFallsBackToTheListingAndAScopeGoneToEverywhere() {
+  func testWhatIsGoneFallsBackToTheListingAndAScopeGoneToAllWorkspaces() {
     // The home lab the `several` phone holds is gone from the `paired` one.
     var app = launched("several")
     choose("relay-infra", titled: "homelab · relay-infra", in: app)
@@ -221,23 +223,23 @@ final class ColdStartTests: XCTestCase {
     listing(at: "All workspaces", in: app)
     XCTAssertFalse(elements("session.gone", in: app).firstMatch.exists, "back at the listing, not saying it is gone")
     XCTAssertTrue(element("listing.active", holding: "Draw the invite as a QR code", in: app).exists)
-    attach("The listing under everywhere after the session and scope kept were gone")
+    attach("The listing of all workspaces after the session and scope kept were gone")
   }
 
   /// Covers only the app's half of a launch after the user swipes the app away: a new scene, whose storage holds
-  /// nothing, stood in for by `--forget-scene`, starts at the listing under Everywhere. Whether iOS gives the scene up
+  /// nothing, stood in for by `--forget-scene`, starts at the listing of all workspaces. Whether iOS gives the scene up
   /// on that swipe is iOS's half, which no test here reaches: the iOS 27.2 simulator keeps the scene's storage through
   /// a swipe away, and no scene API tells the app of one. That half is the spec's check on the phone, "Scene storage:
   /// back in the open Session after a system kill, at the listing after a swipe away" (#662, Checks on the phone, 5).
   @MainActor
-  func testOnlyTheAppsHalfOfASwipeAwayANewSceneStartsAtTheListingUnderEverywhere() {
+  func testOnlyTheAppsHalfOfASwipeAwayANewSceneStartsAtTheListingOfAllWorkspaces() {
     var app = launched("several", ["--open", "workstation-key/1"])
     titled("Draw the invite as a QR code in /serve", in: app)
     ended(app)
     app = XCUIApplication()
     app.launchArguments = ["--fake", "several", "--forget-scene"]
     app.launch()
-    listing(at: "Everywhere", in: app)
+    listing(at: "All workspaces", in: app)
     XCTAssertFalse(app.staticTexts["session.title"].exists)
   }
 

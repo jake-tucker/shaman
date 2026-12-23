@@ -18,7 +18,7 @@ final class UnreachableTests: XCTestCase {
   @MainActor
   func testAnUnreachableRemoteStandsAsASlimRowWhoseSheetLeadsToSettingsAndTryingAgainBringsItBack() {
     let app = launched("unreachable")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     let homelab = app.descendants(matching: .any).matching(identifier: "listing.active")
       .matching(NSPredicate(format: "label CONTAINS %@", "homelab · home-assistant")).firstMatch
     XCTAssertTrue(homelab.waitForExistence(timeout: 10), "its rows stay")

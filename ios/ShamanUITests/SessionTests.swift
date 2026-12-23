@@ -63,9 +63,9 @@ final class SessionTests: XCTestCase {
     XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 5))
     XCTAssertEqual(
       element("home.beginsIn", in: app).label, "New sessions begin in workstation · shaman",
-      "opening it turned the Outlook toward its Origin and Workspace")
+      "where the landing stood")
 
-    // Another Session there, in another Workspace, turns only the Remote: the Workspace remembered for it stays.
+    // Another Session there, in another Workspace, moves the Landing no more.
     let other = app.descendants(matching: .any).matching(identifier: "listing.active")
       .matching(NSPredicate(format: "label CONTAINS %@", "Tidy zsh startup time")).firstMatch
     XCTAssertTrue(other.waitForExistence(timeout: 5))

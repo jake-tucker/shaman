@@ -182,7 +182,7 @@ final class ModelSelectorTests: XCTestCase {
   }
 
   @MainActor
-  func testASessionBegunWithACombinationKeepsItAmongTheTilesAndTheNextScreenStartsOnTheServersOwn() {
+  func testASessionBegunWithACombinationKeepsItAmongTheTilesAndTheNextScreenStartsOnIt() {
     let app = composing()
     _ = tiles(3, in: app)
     _ = otherModel(app)
@@ -204,7 +204,7 @@ final class ModelSelectorTests: XCTestCase {
       stood.map(\.label),
       ["Fable 5.2, Claude · high · default", "Haiku 5.5, Claude", "Opus 5.5, Claude · xhigh · Fast"],
       "begun with, it is kept, the latest first")
-    chosen("Fable 5.2, Claude · high · default", in: app)
+    chosen("Haiku 5.5, Claude", in: app)
     attach("The tiles after a session was begun with another model")
   }
 

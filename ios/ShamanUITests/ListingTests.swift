@@ -29,7 +29,7 @@ final class ListingTests: XCTestCase {
   @MainActor
   func testSeveralRemotesSessionsStandTogetherEachNamingItsOrigin() {
     let app = launched("several")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     let first = rows("active", in: app).firstMatch
     XCTAssertTrue(first.waitForExistence(timeout: 10))
     XCTAssertTrue(first.label.contains("workstation · shaman"), first.label)
@@ -51,7 +51,7 @@ final class ListingTests: XCTestCase {
       XCTAssertEqual(compose.frame.midY, servers.frame.midY, accuracy: 2, "level with it")
       XCTAssertGreaterThan(compose.frame.minX, servers.frame.maxX, "last")
     }
-    XCTAssertEqual(app.descendants(matching: .any)["home.beginsIn"].label, "New sessions begin in workstation")
+    XCTAssertEqual(app.descendants(matching: .any)["home.beginsIn"].label, "New sessions begin in workstation · shaman")
     attach("Several servers' sessions in one listing")
   }
 
@@ -66,7 +66,7 @@ final class ListingTests: XCTestCase {
       XCTAssertFalse(label.contains("workstation"), label)
     }
     XCTAssertTrue(row("active", titled: "shaman", in: app).exists)
-    XCTAssertEqual(app.descendants(matching: .any)["home.beginsIn"].label, "New sessions begin in workstation")
+    XCTAssertEqual(app.descendants(matching: .any)["home.beginsIn"].label, "New sessions begin in workstation · shaman")
     attach("One server's sessions, naming no origin")
   }
 
@@ -154,14 +154,14 @@ final class ListingTests: XCTestCase {
   }
 
   @MainActor
-  func testTheTitleMenuOffersEverywhereThenEachRemoteWithAllOfItAndItsWorkspaces() {
+  func testTheTitleMenuOffersAllWorkspacesThenEachRemoteWithAllOfItAndItsWorkspaces() {
     let app = launched("several")
     let menu = app.buttons["listing.scope"]
     XCTAssertTrue(menu.waitForExistence(timeout: 10))
-    XCTAssertEqual(menu.label, "Everywhere", "the listing starts at Everywhere")
+    XCTAssertEqual(menu.label, "All workspaces", "the listing starts at its widest")
     menu.tap()
     for words in [
-      "Everywhere", "All of workstation", "dotfiles", "notes", "All of laptop", "design-system",
+      "All workspaces", "All of workstation", "dotfiles", "notes", "All of laptop", "design-system",
       "All of homelab", "home-assistant", "relay-infra",
     ] {
       XCTAssertTrue(app.buttons[words].firstMatch.waitForExistence(timeout: 10), "offers \(words)")
@@ -189,10 +189,10 @@ final class ListingTests: XCTestCase {
   }
 
   @MainActor
-  func testChoosingARemoteOrAWorkspaceNarrowsTheListingAndTurnsTheOutlookAndEverywhereTurnsNothing() {
+  func testChoosingARemoteOrAWorkspaceNarrowsTheListingAndMovesNoLanding() {
     let app = launched("several")
     XCTAssertTrue(rows("active", in: app).firstMatch.waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn(app), "New sessions begin in workstation")
+    XCTAssertEqual(beginsIn(app), "New sessions begin in workstation · shaman")
 
     choose("relay-infra", in: app)
     XCTAssertTrue(app.navigationBars["homelab · relay-infra"].waitForExistence(timeout: 10))
@@ -200,26 +200,20 @@ final class ListingTests: XCTestCase {
       row("active", titled: "Why the nightly backup skipped Tuesday", in: app).waitForExistence(timeout: 10))
     XCTAssertFalse(row("active", titled: "Upgrade Home Assistant", in: app).exists, "another Workspace's")
     XCTAssertFalse(row("active", titled: "workstation ·", in: app).exists, "another Remote's")
-    XCTAssertEqual(beginsIn(app), "New sessions begin in homelab · relay-infra")
-    attach("Narrowed to a workspace, the outlook turned")
+    XCTAssertEqual(beginsIn(app), "New sessions begin in workstation · shaman", "narrowing is only a filter")
+    attach("Narrowed to a workspace")
 
     choose("All of laptop", in: app)
     XCTAssertTrue(app.navigationBars["laptop"].waitForExistence(timeout: 10))
     XCTAssertTrue(row("active", titled: "laptop · design-system", in: app).waitForExistence(timeout: 10))
     XCTAssertFalse(row("active", titled: "homelab ·", in: app).exists)
-    XCTAssertEqual(beginsIn(app), "New sessions begin in laptop")
-    attach("Narrowed to a server, the outlook turned")
+    XCTAssertEqual(beginsIn(app), "New sessions begin in workstation · shaman")
+    attach("Narrowed to a server")
 
-    choose("Everywhere", in: app)
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    choose("All workspaces", in: app)
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     XCTAssertTrue(row("active", titled: "homelab · home-assistant", in: app).waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn(app), "New sessions begin in laptop", "Everywhere turns nothing")
-
-    choose("relay-infra", in: app)
-    choose("All of homelab", in: app)
-    XCTAssertTrue(app.navigationBars["homelab"].waitForExistence(timeout: 10))
-    XCTAssertEqual(
-      beginsIn(app), "New sessions begin in homelab · relay-infra", "the Workspace remembered for the server")
+    XCTAssertEqual(beginsIn(app), "New sessions begin in workstation · shaman")
   }
 
   @MainActor

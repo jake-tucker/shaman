@@ -115,6 +115,15 @@ extension XCUIApplication {
       .press(forDuration: 0.1, thenDragTo: point(across: 0.5, down: 0.99))
   }
 
+  /// Opens the new-session screen's menu of Remotes and chooses the one that reads `words`, its name and whatever tag
+  /// it wears.
+  func begin(on words: String, file: StaticString = #filePath, line: UInt = #line) {
+    scrolled(to: buttons["landing.remote"], file: file, line: line).tap()
+    let choice = buttons.matching(NSPredicate(format: "label == %@", words)).firstMatch
+    XCTAssertTrue(choice.waitForExistence(timeout: 10), "the menu offers \(words)", file: file, line: line)
+    choice.tap()
+  }
+
   /// Has the app leave the front, as switching to another does: the Home button does nothing on a Duo from a test.
   /// Settings is launched afresh and not activated, as an activation of the one an earlier test left behind has found
   /// it gone on a slow runner and waited a minute for it before failing.

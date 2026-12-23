@@ -425,7 +425,7 @@ private func openLiveCore(
     defer { following.cancel() }
     let menu = try await listing(of: model) { _ in true }
     let laptop = try #require(menu.scopes.flatMap(\.choices).first { $0.words == "All of laptop" })
-    await model.narrow(laptop.scope)
+    model.narrow(laptop.scope)
     let narrowed = try await listing(of: model) { $0.title == "laptop" }
     #expect(narrowed.active.allSatisfy { $0.place.hasPrefix("laptop · ") })
     #expect(model.failure == nil)
@@ -1837,14 +1837,14 @@ private final class CountedSession: OpenedSession {
     #expect(restored.path.last?.route?.within == "workstation-key/12")
   }
 
-  @Test func theOutlookStaysOnTheTreesServerAsASessionOnAnotherOpensInsideIt() {
+  @Test func theLandingStaysWhereItStandsWhereverASessionOpenedLives() {
     let core = FakeWindow(.several)
     _ = core.openSession("workstation-key/12")
     #expect(core.currentRemote() == "workstation")
     _ = core.openSession("homelab-key/2", within: "workstation-key/12")
     #expect(core.currentRemote() == "workstation", "opened inside the workstation's tree")
     _ = core.openSession("homelab-key/2")
-    #expect(core.currentRemote() == "homelab", "opened apart from any tree")
+    #expect(core.currentRemote() == "workstation", "opened apart from any tree")
   }
 
   @Test func aSessionOnAnotherServerStepsBackAsItsServersPairingEndsAndTheWindowSaysWhy() async throws {
@@ -3143,7 +3143,7 @@ private final class HeldTime: BackgroundTasks {
     try await until(model) { $0.landing?.models?.sheet.nothing == "No models match" }
   }
 
-  @Test func aSessionBegunKeepsItsCombinationAndAnotherScreenStartsOnTheServersOwn() async throws {
+  @Test func aSessionBegunKeepsItsCombinationAndAnotherScreenStartsOnTheAgentChosen() async throws {
     let core = FakeWindow(.composing)
     let model = NewSessionModel(core: core)
     let following = Task { await model.follow() }
@@ -3151,18 +3151,22 @@ private final class HeldTime: BackgroundTasks {
     model.chooseModel("claude/haiku-5-5")
     try await until(model) { tiles($0)[1] == "> Haiku 5.5, Claude" }
 
-    // Another new-session screen of the window starts on the Server's own; nothing was begun, so nothing is kept.
+    // Another new-session screen of the window starts on the Agent chosen, which the phone remembers.
     following.cancel()
     await following.value
     let another = NewSessionModel(core: core)
     let followingAnother = Task { await another.follow() }
     defer { followingAnother.cancel() }
     try await until(another) { $0.landing != nil }
-    #expect(tiles(another).first == "> Fable 5.2, Claude · high · default")
+    #expect(tiles(another)[1] == "> Haiku 5.5, Claude")
+
+    // Nothing was begun, so it is kept among no tiles: the Server's own chosen again, it goes.
+    another.chooseModel("claude/fable-5-2")
+    try await until(another) { tiles($0).first == "> Fable 5.2, Claude · high · default" }
     #expect(!tiles(another).contains { $0.contains("Haiku") })
 
     // Begun with, it is kept, the latest first, once the Server has made the Session, and the screen after starts on
-    // the Server's own again.
+    // it too.
     another.chooseModel("claude/haiku-5-5")
     another.text = "Tidy the build"
     another.send()
@@ -3172,7 +3176,7 @@ private final class HeldTime: BackgroundTasks {
     defer { followingNext.cancel() }
     try await until(next) { $0.landing != nil }
     // The fake's Server takes a few seconds to make it.
-    let kept = ["> Fable 5.2, Claude · high · default", "Haiku 5.5, Claude", "Opus 5.5, Claude · xhigh · Fast"]
+    let kept = ["Fable 5.2, Claude · high · default", "> Haiku 5.5, Claude", "Opus 5.5, Claude · xhigh · Fast"]
     for _ in 0..<1_000 where tiles(next) != kept {
       try await Task.sleep(for: .milliseconds(10))
     }
@@ -3199,6 +3203,9 @@ private final class HeldTime: BackgroundTasks {
     let followingNext = Task { await next.follow() }
     defer { followingNext.cancel() }
     try await until(next) { $0.landing != nil }
+    // Chosen still, it stands as a tile; the Server's own chosen in its place says what is kept.
+    next.chooseModel("claude/fable-5-2")
+    try await until(next) { tiles($0).first == "> Fable 5.2, Claude · high · default" }
     #expect(!tiles(next).contains { $0.contains("Haiku") }, "nothing began, so nothing is kept")
 
     // Answered once the fake's Server has made it.
@@ -3253,7 +3260,7 @@ private final class HeldTime: BackgroundTasks {
   }
 
   @Test func whereNothingCanBeginSendDoesNothing() async throws {
-    let model = NewSessionModel(core: FakeWindow(.paired))
+    let model = NewSessionModel(core: FakeWindow(.emptyServer))
     let following = Task { await model.follow() }
     defer { following.cancel() }
     try await until(model) { $0.landing != nil }
@@ -3405,7 +3412,7 @@ private final class HeldTime: BackgroundTasks {
     var outlooks = core.outlook().makeAsyncIterator()
     let outlook = await outlooks.next()
     guard case .remote(let name, let beginsIn) = outlook else {
-      Issue.record("the Outlook stands nowhere")
+      Issue.record("the Landing stands nowhere")
       return
     }
     #expect(name == "laptop")
@@ -3450,6 +3457,87 @@ private final class HeldTime: BackgroundTasks {
 
 }
 
+/// Choosing the Remote a Session begins on, by the menu on the Landing.
+@Suite @MainActor struct LandingRemoteTests {
+  private func following(_ core: FakeWindow) async throws -> (NewSessionModel, Task<Void, Never>) {
+    let model = NewSessionModel(core: core)
+    let following = Task { await model.follow() }
+    try await until { model.landing != nil }
+    return (model, following)
+  }
+
+  private func until(_ done: @MainActor () -> Bool) async throws {
+    for _ in 0..<300 where !done() {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(done())
+  }
+
+  private func rows(_ landing: Landing?) -> [String] {
+    (landing?.remotes?.remotes ?? []).map { row in
+      (row.chosen ? "> " : "") + ([row.name, row.tag].compactMap(\.self)).joined(separator: ", ")
+    }
+  }
+
+  @Test func theRemotesAreOfferedInTheServersOrderTheOneStoodOnTickedEachWithWhatItMeets() async throws {
+    let (model, following) = try await following(FakeWindow(.unreachable))
+    defer { following.cancel() }
+    let remotes = try #require(model.landing?.remotes)
+    #expect(remotes.words == "On workstation")
+    #expect(remotes.label == "Begin on" && remotes.value == "workstation", "as it is spoken")
+    #expect(rows(model.landing) == ["> workstation", "laptop", "homelab, Unreachable"])
+    #expect(model.landing?.place == "shaman", "the server is named once")
+  }
+
+  @Test func withOneRemoteNothingIsOfferedAndNoServerNamed() async throws {
+    let (model, following) = try await following(FakeWindow(.paired))
+    defer { following.cancel() }
+    #expect(model.landing?.remotes == nil)
+    #expect(model.landing?.place == "shaman")
+  }
+
+  @Test func anUnreachableRemoteMayBeChosenAndAWorkspaceIsFoundOnceItAnswers() async throws {
+    let core = FakeWindow(.unreachable)
+    let (model, following) = try await following(core)
+    defer { following.cancel() }
+    model.text = "Tidy the build"
+    model.newWorktree = true
+    await model.chooseRemote(FakeCore.fingerprint(of: "homelab"))
+    try await until { model.landing?.remotes?.words == "On homelab" }
+    #expect(model.landing?.unreachable == "homelab is unreachable. Nothing begins there until it answers.")
+    #expect(model.landing?.canSend == false)
+    #expect(model.text == "Tidy the build", "what is written stays")
+    #expect(!model.newWorktree, "on the main worktree again")
+    try await core.fake.tryAgain(FakeCore.fingerprint(of: "homelab"))
+    try await until { model.landing?.workspace?.name == "home-assistant" }
+    #expect(model.landing?.canSend == true)
+  }
+
+  @Test func aRemoteTooOldIsAskedAgainAndRefusedNamingTheSideToUpdateTheLandingWhereItStood() async throws {
+    let (model, following) = try await following(FakeWindow(.oneTooOld))
+    defer { following.cancel() }
+    #expect(rows(model.landing) == ["> workstation", "laptop", "homelab, Update Shaman there"])
+    let choosing = Task { await model.chooseRemote(FakeCore.fingerprint(of: "homelab")) }
+    try await until { model.landing?.remotes?.asking == "Asking homelab…" }
+    await choosing.value
+    #expect(model.banner?.contains("update Shaman there") == true)
+    try await until { model.landing?.remotes?.asking == nil }
+    #expect(model.landing?.remotes?.words == "On workstation")
+  }
+
+  @Test func theAgentChosenStandsOnTheNextScreenAndInTheNextWindow() async throws {
+    let core = FakeWindow(.composing)
+    let (model, first) = try await following(core)
+    defer { first.cancel() }
+    model.chooseModel("claude/haiku-5-5")
+    for window in [core, try #require(core.fake.window() as? FakeWindow)] {
+      let (next, task) = try await following(window)
+      defer { task.cancel() }
+      #expect(next.landing?.models?.tiles.first(where: \.chosen)?.name == "Haiku 5.5")
+    }
+  }
+}
+
 @Suite struct KeptSceneTests {
   @Test func whatTheSceneKeepsCrossesItsPlainStringWhole() {
     let kept = KeptScene(
@@ -3458,11 +3546,11 @@ private final class HeldTime: BackgroundTasks {
     )
     #expect(KeptScene(stored: kept.stored) == kept)
     #expect(KeptScene(stored: KeptScene(pushed: [.landing]).stored).pushed == [.landing])
-    let outlook = KeptScene(outlook: "laptop-key/billing-api", scope: "everywhere")
-    #expect(KeptScene(stored: outlook.stored) == outlook, "the Outlook beside the scope")
+    let outlook = KeptScene(outlook: "laptop-key/billing-api", scope: "all-workspaces")
+    #expect(KeptScene(stored: outlook.stored) == outlook, "where the Landing stood beside the scope")
   }
 
-  @Test func whatAnEarlierBuildKeptOfNoOutlookIsReadWithNone() {
+  @Test func whatWasKeptOfNoLandingIsReadWithNone() {
     let kept = KeptScene(stored: #"{"scope":"remote/laptop-key","pushed":[]}"#)
     #expect(kept == KeptScene(scope: "remote/laptop-key"))
   }
@@ -3594,7 +3682,7 @@ private final class HeldTime: BackgroundTasks {
     return try #require(model.listing)
   }
 
-  @Test func theScopeKeptNarrowsTheListingAgainAndTurnsNothing() async throws {
+  @Test func theScopeKeptNarrowsTheListingAgainAndMovesNoLanding() async throws {
     let core = FakeWindow(.several)
     let model = ListingModel(core: core)
     let following = Task { await model.follow(restoring: "workspace/laptop-key/billing-api") }
@@ -3604,19 +3692,19 @@ private final class HeldTime: BackgroundTasks {
     #expect(listing.scope == "workspace/laptop-key/billing-api")
     var outlooks = core.outlook().makeAsyncIterator()
     guard case .remote(let name, _) = await outlooks.next() else {
-      Issue.record("an Outlook")
+      Issue.record("the Landing stands somewhere")
       return
     }
-    #expect(name == "workstation", "the Outlook stays where it stood")
+    #expect(name == "workstation", "the Landing stays where it stood")
   }
 
-  @Test func aScopeKeptThatIsGoneNarrowsTheListingToEverywhere() async throws {
+  @Test func aScopeKeptThatIsGoneListsAllWorkspaces() async throws {
     for gone in ["remote/homelab-key", "workspace/homelab-key/home-assistant", "workspace/workstation-key/gone"] {
       let model = ListingModel(core: FakeWindow(.paired))
       let following = Task { await model.follow(restoring: gone) }
       defer { following.cancel() }
       let listing = try await listing(of: model) { _ in true }
-      #expect(listing.scope == "everywhere", "\(gone)")
+      #expect(listing.scope == "all-workspaces", "\(gone)")
       #expect(listing.title == "All workspaces", "\(gone)")
     }
   }
@@ -4051,7 +4139,7 @@ private final class CountedScanner {
 
 /// Two windows of the fake over one phone, which split as the core's do.
 @Suite struct FakeWindowTests {
-  /// Where `window`'s Outlook stands now.
+  /// Where `window`'s Landing stands now.
   private func outlook(of window: FakeWindow) async -> String? {
     var outlooks = window.outlook().makeAsyncIterator()
     guard case .remote(_, let beginsIn) = await outlooks.next() else { return nil }
@@ -4064,29 +4152,58 @@ private final class CountedScanner {
     return await listings.next()?.title
   }
 
-  @Test func nothingDoneInOneWindowTurnsTheOthersOutlookOrNarrowsItsListing() async throws {
+  /// Waits until `window`'s Landing stands at `place`.
+  private func stands(_ window: FakeWindow, at place: String) async {
+    for await now in window.outlook() {
+      if case .remote(_, let beginsIn) = now, beginsIn.place == place { return }
+    }
+  }
+
+  @Test func onlyAChoiceOfWhereToBeginMovesALandingAndNothingDoneInOneWindowMovesTheOthers() async throws {
     let phone = FakeCore(.several)
     let first = try #require(phone.window() as? FakeWindow)
     let second = try #require(phone.window() as? FakeWindow)
-    #expect(await outlook(of: first) == "workstation")
-    #expect(await outlook(of: second) == "workstation", "a new window begins where the phone was last turned")
+    #expect(await outlook(of: first) == "workstation · shaman", "the workspace worked in last")
+
+    second.narrowListing(FakeScope.remote("homelab").reference)
+    _ = second.openSession("homelab-key/2")
+    #expect(await title(of: second) == "homelab")
+    #expect(await outlook(of: second) == "workstation · shaman", "neither moves it")
 
     try await first.chooseWorkspace("workspace/laptop/billing-api")
     #expect(await outlook(of: first) == "laptop · billing-api")
-    #expect(await outlook(of: second) == "workstation")
-
-    try await second.narrowListing(FakeScope.remote("homelab").reference)
-    #expect(await title(of: second) == "homelab")
-    #expect(await outlook(of: second) == "homelab")
-    #expect(await title(of: first) == "Everywhere")
-    #expect(await outlook(of: first) == "laptop · billing-api")
+    #expect(await outlook(of: second) == "workstation · shaman")
+    #expect(await title(of: first) == "All workspaces")
 
     let third = try #require(phone.window() as? FakeWindow)
-    #expect(await outlook(of: third) == "homelab", "the phone's latest turn, by any window")
-    #expect(await title(of: third) == "Everywhere")
+    #expect(await outlook(of: third) == "laptop · billing-api", "last chosen, in any window")
   }
 
-  @Test func aWindowIsHandedBackTheOutlookItsSceneKeptAndOneWhoseRemoteIsGoneFallsToTheLatestHeld() async throws {
+  @Test func aRemoteChosenFindsTheRepositoryLeftThenTheLastChosenThenTheOneWorkedInLast() async throws {
+    let window = FakeWindow(.several)
+    try await window.chooseRemote(FakeCore.fingerprint(of: "laptop"))
+    #expect(await outlook(of: window) == "laptop", "until it is found")
+    #expect(throws: ActError.Invalid(message: "Finding a workspace…")) {
+      try window.beginSession("Tidy the build", newWorktree: false)
+    }
+    await stands(window, at: "laptop · shaman")
+    try await window.chooseWorkspace("workspace/laptop/billing-api")
+    try await window.chooseWorkspace("workspace/workstation/dotfiles")
+    try await window.chooseRemote(FakeCore.fingerprint(of: "laptop"))
+    await stands(window, at: "laptop · billing-api")
+    try await window.chooseRemote(FakeCore.fingerprint(of: "homelab"))
+    await stands(window, at: "homelab · home-assistant")
+  }
+
+  @Test func whatIsFoundLateMovesNoLaterChoice() async throws {
+    let window = FakeWindow(.several)
+    try await window.chooseRemote(FakeCore.fingerprint(of: "homelab"))
+    try await window.chooseWorkspace("workspace/laptop/billing-api")
+    try await Task.sleep(for: .milliseconds(400))
+    #expect(await outlook(of: window) == "laptop · billing-api")
+  }
+
+  @Test func aWindowIsHandedBackWhereItsLandingStoodAndOneWhoseRemoteIsGoneFallsToTheLastChosenHeld() async throws {
     let phone = FakeCore(.several)
     let first = try #require(phone.window() as? FakeWindow)
     try await first.chooseWorkspace("workspace/laptop/billing-api")
@@ -4094,23 +4211,28 @@ private final class CountedScanner {
 
     let relaunched = try #require(FakeCore(.several).window(kept: kept) as? FakeWindow)
     #expect(await outlook(of: relaunched) == "laptop · billing-api")
+    let beside = try #require(relaunched.fake.window() as? FakeWindow)
+    #expect(await outlook(of: beside) == "workstation · shaman", "handed back is no choice")
 
     let elsewhere = try #require(FakeCore(.paired).window(kept: kept) as? FakeWindow)
-    #expect(await outlook(of: elsewhere) == "workstation", "the laptop is not held there")
+    #expect(await outlook(of: elsewhere) == "workstation · shaman", "the laptop is not held there")
   }
 
-  @Test func aRemovalIsSaidOnlyInTheWindowWhoseOutlookStoodThere() async throws {
+  @Test func aRemovalIsSaidOnlyInTheWindowWhoseLandingStoodThere() async throws {
     let phone = FakeCore(.several)
     let first = try #require(phone.window() as? FakeWindow)
     let second = try #require(phone.window() as? FakeWindow)
-    try await second.narrowListing(FakeScope.remote("laptop").reference)
+    try await second.chooseWorkspace("workspace/laptop/billing-api")
     try await phone.removeRemote(FakeCore.fingerprint(of: "laptop"))
-    #expect(
-      await outlook(of: second) == "workstation", "turned to the Remote the phone was most recently turned toward")
+    #expect(await outlook(of: second) == "workstation · shaman", "the Remote chosen before it")
     var there = second.notices().makeAsyncIterator()
-    #expect(await there.next()??.words == "laptop was removed. New sessions begin in workstation")
+    #expect(await there.next()??.words == "laptop was removed. New sessions begin in workstation · shaman")
     var elsewhere = first.notices().makeAsyncIterator()
-    #expect(await elsewhere.next() == .some(nil), "a window whose Outlook stood elsewhere says nothing")
+    #expect(await elsewhere.next() == .some(nil), "a window whose Landing stood elsewhere says nothing")
+
+    // With none chosen among those left, it stands at none, and says so.
+    try await phone.removeRemote(FakeCore.fingerprint(of: "workstation"))
+    #expect(first.currentRemote() == "homelab", "the only one left")
   }
 
   @Test func aNoticeIsEachWindowsToSay() async throws {

@@ -98,13 +98,23 @@ final class ServersTests: XCTestCase {
     attach("A renamed server")
 
     closeSheet(app)
-    XCTAssertEqual(element("home.beginsIn", in: app).label, "New sessions begin in studio", "the Outlook goes with it")
+    XCTAssertEqual(
+      element("home.beginsIn", in: app).label, "New sessions begin in studio · shaman", "the landing keeps it")
     attach("The listing after a rename")
   }
 
   @MainActor
-  func testARemoteRemovedByASwipeTurnsTheOutlookToAnotherSayingSo() {
+  func testARemoteRemovedByASwipeMovesTheLandingToAnotherSayingSo() {
+    // The laptop is chosen, and then the workstation again.
     let app = launched("several")
+    XCTAssertTrue(app.buttons["home.compose"].waitForExistence(timeout: 10))
+    app.buttons["home.compose"].tap()
+    let menu = app.buttons.matching(identifier: "landing.remote")
+    for remote in ["laptop", "workstation"] {
+      app.begin(on: remote)
+      XCTAssertTrue(menu.waitForOne(NSPredicate(format: "value == %@", remote)))
+    }
+    app.back.tap()
     openSheet(app)
     remove("workstation", in: app)
 
@@ -112,11 +122,11 @@ final class ServersTests: XCTestCase {
     XCTAssertTrue(app.textFields["server.laptop"].exists)
     let said = notice(beginning: "workstation was removed", in: app)
     XCTAssertTrue(said.waitForExistence(timeout: 10))
-    XCTAssertEqual(said.label, "workstation was removed. New sessions begin in laptop")
+    XCTAssertEqual(said.label, "workstation was removed. New sessions begin in laptop · design-system")
     attach("A server removed")
 
     closeSheet(app)
-    XCTAssertEqual(element("home.beginsIn", in: app).label, "New sessions begin in laptop")
+    XCTAssertEqual(element("home.beginsIn", in: app).label, "New sessions begin in laptop · design-system")
     attach("The listing after a removal")
   }
 
@@ -144,17 +154,18 @@ final class ServersTests: XCTestCase {
   }
 
   @MainActor
-  func testAServerThatRemovesThisPhoneTurnsTheOutlookToTheRemoteTurnedTowardBefore() {
+  func testAServerThatRemovesThisPhoneMovesTheLandingToTheRemoteChosenBefore() {
     let app = launched("removedThere", ["--removed-after", "8"])
     let beginsIn = element("home.beginsIn", in: app)
     XCTAssertTrue(beginsIn.waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn.label, "New sessions begin in workstation")
+    XCTAssertEqual(beginsIn.label, "New sessions begin in workstation · shaman")
 
     let said = notice(beginning: "workstation removed this phone", in: app)
     XCTAssertTrue(said.waitForExistence(timeout: 15))
     XCTAssertEqual(
-      said.label, "workstation removed this phone; pair with it again to reach it. New sessions begin in laptop")
-    XCTAssertEqual(beginsIn.label, "New sessions begin in laptop", "the laptop was turned toward before it")
+      said.label,
+      "workstation removed this phone; pair with it again to reach it. New sessions begin in laptop · design-system")
+    XCTAssertEqual(beginsIn.label, "New sessions begin in laptop · design-system", "the laptop was chosen before it")
     attach("A server removed this phone")
   }
 

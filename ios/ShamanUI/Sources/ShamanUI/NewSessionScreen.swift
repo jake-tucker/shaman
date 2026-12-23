@@ -9,10 +9,11 @@ import SwiftUI
 /// the middle is seen whole. A first Prompt turns this same screen into the Session: the Provisional Session at once,
 /// and the real one in its place once its Server answers, back still leading to the listing. "Begin somewhere else"
 /// pushes the Workspace Picker over it, and where the Workspace is a Repository the Worktree choice offers its main
-/// Worktree, chosen as the screen opens, or a new one. Where its Server names the Agent a Session would get and lists
-/// its Models, the model selector chooses another, the Server's own chosen as the screen opens. Where nothing can
-/// begin, as on an Unreachable Remote, a bare Repository or where no Workspace is remembered, the composer takes a
-/// draft and send is disabled; and where the Remote does not let this phone begin one, a line in the composer's place
+/// Worktree, chosen as the screen opens, or a new one. Where there is another Remote to begin on, the middle says which
+/// it stands on by a menu of them. Where its Server names the Agent a Session would get and lists its Models, the model
+/// selector chooses another, the one last chosen standing as the screen opens. Where nothing can begin, as on an
+/// Unreachable Remote, a bare Repository or where it stands in no Workspace, the composer takes a draft and send is
+/// disabled; and where the Remote does not let this phone begin one, a line in the composer's place
 /// says why, what it held kept.
 struct NewSessionScreen: View {
   let model: NewSessionModel
@@ -126,8 +127,9 @@ private struct LandingView: View {
   }
 }
 
-/// The middle of the Landing: the Workspace the Session will begin in, by its Icon, name, Origin and Description, or,
-/// where none is remembered for the Outlook's Remote, the line asking for one; the offer to begin somewhere else; the
+/// The middle of the Landing: the Workspace the Session will begin in, by its Icon, name and Description, or, where it
+/// stands in none, that one is being found or the line asking for one; the Remote it stands on, by the menu that moves
+/// it to another; the offer to begin somewhere else; the
 /// Worktree choice, or why a bare Repository offers none; and the model selector, by which the Agent a Session begun
 /// here gets is chosen, or, where none stands, the Agent its Server says it would get.
 private struct LandingMiddle: View {
@@ -153,16 +155,14 @@ private struct LandingMiddle: View {
         Text(verbatim: workspace.name)
           .font(.title2.weight(.semibold))
           .accessibilityIdentifier("landing.workspace")
-        if let description = workspace.description {
-          Text(verbatim: description)
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("landing.description")
-        }
-      }
-      if let asks = landing.asks {
+      } else if let finding = landing.finding {
+        ProgressView()
+          .accessibilityHidden(true)
+        Text(verbatim: finding)
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("landing.finding")
+      } else if let asks = landing.asks {
         Image(systemName: "questionmark.folder")
           .font(.largeTitle)
           .foregroundStyle(.secondary)
@@ -173,6 +173,19 @@ private struct LandingMiddle: View {
           .multilineTextAlignment(.center)
           .fixedSize(horizontal: false, vertical: true)
           .accessibilityIdentifier("landing.asks")
+      }
+      if let remotes = landing.remotes {
+        RemoteMenu(remotes: remotes) { remote in Task { await model.chooseRemote(remote) } }
+      }
+      if let workspace = landing.workspace {
+        if let description = workspace.description {
+          Text(verbatim: description)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("landing.description")
+        }
       }
       if let offer = landing.elsewhere {
         Button(action: elsewhere) {
@@ -240,6 +253,60 @@ private struct LandingMiddle: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("landing.agent")
       }
+    }
+  }
+}
+
+/// Which Remote the Landing stands on, as the menu that moves it to another: each by its name, the one stood on ticked,
+/// over what a Session begun there would meet. While one chosen is asked whether it works with the phone it says so in
+/// its place.
+private struct RemoteMenu: View {
+  let remotes: LandingRemotes
+  let choose: (String) -> Void
+
+  var body: some View {
+    if let asking = remotes.asking {
+      HStack(spacing: 6) {
+        ProgressView()
+          .controlSize(.small)
+          .accessibilityHidden(true)
+        Text(verbatim: asking)
+      }
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
+      .accessibilityElement(children: .combine)
+      .accessibilityIdentifier("landing.asking")
+    } else {
+      Menu {
+        ForEach(remotes.remotes, id: \.remote) { remote in
+          Toggle(
+            isOn: Binding {
+              remote.chosen
+            } set: { _ in
+              choose(remote.remote)
+            }
+          ) {
+            Text(verbatim: remote.name)
+            if let tag = remote.tag {
+              Text(verbatim: tag)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "server.rack")
+          Text(verbatim: remotes.words)
+            .multilineTextAlignment(.center)
+          Image(systemName: "chevron.down")
+            .font(.caption2.weight(.bold))
+        }
+        .font(.subheadline)
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+      }
+      .accessibilityLabel(Text(verbatim: remotes.label))
+      .accessibilityValue(Text(verbatim: remotes.value))
+      .accessibilityIdentifier("landing.remote")
     }
   }
 }
@@ -340,8 +407,8 @@ final class NewSessionModel {
   private(set) var refusedModel: String?
   /// Told of the Session begun, so what is open holds it as it holds a Session pushed.
   @ObservationIgnored var adopted: ((SessionModel) -> Void)?
-  /// Which new-session screen this is, as the core tells one from another: what is chosen on the model selector is
-  /// this screen's, and another's starts on the Server's own.
+  /// Which new-session screen this is, as the core tells one from another: another finds the model selector's sheet
+  /// searched for nothing.
   @ObservationIgnored private let screen = UUID().uuidString
 
   init(core: any WindowCore) {
@@ -377,6 +444,17 @@ final class NewSessionModel {
   /// Whether `was` and `now` begin in the same Workspace, as the core tells one from another.
   private static func sameWorkspace(_ was: Landing?, _ now: Landing) -> Bool {
     was?.workspace?.id == now.workspace?.id
+  }
+
+  /// Moves the Landing to the Remote an entry of its menu carries, saying why over the screen where it is refused.
+  func chooseRemote(_ remote: String) async {
+    invalid = nil
+    banner = nil
+    do {
+      try await core.chooseRemote(remote)
+    } catch {
+      banner = error.message
+    }
   }
 
   /// The Workspace Picker "Begin somewhere else" pushes.
@@ -469,10 +547,10 @@ final class NewSessionModel {
     }
   }
 
-  #Preview("Where no workspace is remembered") {
+  #Preview("Where there is no workspace to stand in") {
     NavigationStack {
       NewSessionScreen(
-        model: NewSessionModel(core: FakeWindow(.paired)), stack: SessionStack(core: FakeWindow(.paired)))
+        model: NewSessionModel(core: FakeWindow(.emptyServer)), stack: SessionStack(core: FakeWindow(.emptyServer)))
     }
   }
 #endif

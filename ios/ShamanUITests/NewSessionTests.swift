@@ -198,8 +198,8 @@ final class NewSessionTests: XCTestCase {
   }
 
   @MainActor
-  func testWhereNoWorkspaceIsRememberedTheScreenAsksForOneAndSendIsDisabled() {
-    let app = launched("paired")
+  func testWhereNoWorkspaceIsFoundTheScreenAsksForOneAndSendIsDisabled() {
+    let app = launched("emptyServer")
     compose(app)
     XCTAssertFalse(element("landing.place", in: app).exists, "with one Remote and no Workspace, nothing to say")
     let asks = element("landing.asks", in: app)
@@ -207,17 +207,17 @@ final class NewSessionTests: XCTestCase {
     XCTAssertTrue(asks.label.hasPrefix("Choose a workspace to begin in"), asks.label)
     write("Tidy the build", in: app)
     XCTAssertFalse(app.buttons["landing.send"].isEnabled, "nowhere to begin")
-    attach("No workspace remembered")
+    attach("No workspace found")
   }
 
   @MainActor
   func testOnAnUnreachableRemoteTheComposerTakesADraftAndSendIsDisabled() {
-    // Opening the home lab's Session turns the Outlook toward it, which no longer answers.
-    let app = launched("unreachable", ["--open", "homelab-key/2"])
-    XCTAssertTrue(element("session.title", in: app).waitForExistence(timeout: 10))
-    back(app)
+    // The home lab no longer answers, and may be chosen all the same.
+    let app = launched("unreachable")
     compose(app)
-    XCTAssertEqual(element("landing.place", in: app).label, "homelab · home-assistant")
+    app.begin(on: "homelab, Unreachable")
+    let menu = app.buttons.matching(identifier: "landing.remote")
+    XCTAssertTrue(menu.waitForOne(NSPredicate(format: "value BEGINSWITH %@", "homelab")))
     let line = element("landing.unreachable", in: app)
     XCTAssertTrue(line.exists)
     XCTAssertEqual(line.label, "homelab is unreachable. Nothing begins there until it answers.")

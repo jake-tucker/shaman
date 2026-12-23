@@ -120,7 +120,7 @@ final class SheetTests: XCTestCase {
   @MainActor
   func testAnUnreachableRemotesSheetSpansTheDisplay() {
     let app = launched("unreachable")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     app.scrolled(to: app.buttons["listing.unreachable"]).tap()
     spansTheDisplay(element("unreachable.tryAgain", in: app), in: app)
     attach("An unreachable remote's sheet spanning the display")

@@ -69,7 +69,7 @@ final class AccessTests: XCTestCase {
   @MainActor
   func testAPausedServersSessionsGiveWayToOneRowAndTheSheetOfServersSaysWhatEachAllows() {
     let app = launched("limited")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 20))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 20))
     let begins = element("home.beginsIn", in: app)
     XCTAssertEqual(begins.label, "No new sessions on workstation · read-only")
     XCTAssertTrue(app.buttons["home.compose"].isEnabled, "the laptop takes one")

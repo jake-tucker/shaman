@@ -79,7 +79,7 @@ struct ListingScreen: View {
     .toolbar {
       ToolbarItem(placement: .principal) {
         if let listing = model.listing {
-          ScopeMenu(listing: listing) { scope in Task { await model.narrow(scope) } }
+          ScopeMenu(listing: listing) { model.narrow($0) }
         }
       }
       bottomBar
@@ -379,9 +379,9 @@ final class ListingModel {
     core.showMoreSettled()
   }
 
-  /// Narrows the listing to `scope`, which turns the Outlook where it names a Remote or a Workspace.
-  func narrow(_ scope: String) async {
-    await act { () async throws(ActError) in try await core.narrowListing(scope) }
+  /// Narrows the listing to `scope`.
+  func narrow(_ scope: String) {
+    core.narrowListing(scope)
   }
 
   /// Searches the listing by Title for `text`.
@@ -549,7 +549,7 @@ extension UnreachableHint {
   }
 }
 
-/// The listing's title, as the menu that narrows it: Everywhere, then each Remote with all of it and its Workspaces,
+/// The listing's title, as the menu that narrows it: every Workspace, then each Remote with all of it and its Workspaces,
 /// the scope chosen ticked.
 struct ScopeMenu: View {
   let listing: Listing

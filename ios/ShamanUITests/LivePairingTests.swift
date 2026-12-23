@@ -43,13 +43,16 @@ final class LivePairingTests: XCTestCase {
     app.scrolled(to: app.buttons["confirm.pair"]).tap()
 
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
-    XCTAssertTrue(beginsIn.waitForExistence(timeout: 30), "paired, and the Outlook turned toward the Server")
+    XCTAssertTrue(beginsIn.waitForExistence(timeout: 30), "paired, and the Landing stands at the only Server")
     let row = app.descendants(matching: .any).matching(identifier: "listing.active").firstMatch
     XCTAssertTrue(row.waitForExistence(timeout: 15), "the scratch Server's listing was read over the Pairing")
     XCTAssertTrue(app.navigationBars["All workspaces"].exists, "one Remote held, so no Origin is named")
     attach("Paired with the scratch Server")
 
     // The Session the script began there opens, and is read live over the Pairing.
+    // The Landing finds the only Workspace there by the Session the script began in it.
+    let begins = app.descendants(matching: .any).matching(identifier: "home.beginsIn")
+    XCTAssertTrue(begins.waitForOne(NSPredicate(format: "label ENDSWITH %@", " · workspace")), beginsIn.label)
     let paired = beginsIn.label
     row.tap()
     XCTAssertTrue(app.descendants(matching: .any)["session.title"].waitForExistence(timeout: 10))
@@ -79,7 +82,7 @@ final class LivePairingTests: XCTestCase {
     attach("A prompt sent to the scratch Server")
     app.back.tap()
     XCTAssertTrue(beginsIn.waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn.label, "\(paired) · workspace", "opening it turned the Outlook toward its Workspace")
+    XCTAssertEqual(beginsIn.label, paired, "opening it moved no Landing")
 
     // The title's menu and the search are the live core's: narrowing to the Session's Workspace lists it alone.
     let menu = app.buttons["listing.scope"]
@@ -100,7 +103,7 @@ final class LivePairingTests: XCTestCase {
     XCTAssertEqual(empty.label, "No sessions match")
     attach("A search of the scratch Server")
     app.buttons["Close"].firstMatch.tap()
-    XCTAssertEqual(beginsIn.label, "\(paired) · workspace")
+    XCTAssertEqual(beginsIn.label, paired, "nor did narrowing")
     let shown = beginsIn.label
     beginASession(app)
     app.buttons["home.servers"].tap()
@@ -125,7 +128,7 @@ final class LivePairingTests: XCTestCase {
     renameAndRemove(app)
   }
 
-  /// The scratch Server renamed from its row keeps its Pairing, the Outlook going with the name; removed by a swipe, it
+  /// The scratch Server renamed from its row keeps its Pairing, the Landing going with the name; removed by a swipe, it
   /// is asked to forget this phone, which the script checks after, and the phone, holding no Remote, offers pairing
   /// alone.
   @MainActor
@@ -145,7 +148,7 @@ final class LivePairingTests: XCTestCase {
         forDuration: 0.1, thenDragTo: app.point(across: 0.5, down: 0.98), withVelocity: .fast, thenHoldForDuration: 0)
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
     XCTAssertTrue(beginsIn.waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn.label, "New sessions begin in renamed · workspace", "the Outlook goes with the name")
+    XCTAssertEqual(beginsIn.label, "New sessions begin in renamed · workspace", "the Landing goes with the name")
 
     app.buttons["home.servers"].tap()
     XCTAssertTrue(renamed.waitForExistence(timeout: 10))
@@ -186,8 +189,8 @@ final class LivePairingTests: XCTestCase {
     return relaunched
   }
 
-  /// The compose button pushes the new-session screen where the Outlook stands, the Workspace of the Session opened
-  /// before; a first Prompt begins a Session there through the live core, the screen turning into it, and back leaves
+  /// The compose button pushes the new-session screen where the Landing stands, the Workspace worked in
+  /// last; a first Prompt begins a Session there through the live core, the screen turning into it, and back leaves
   /// one more Session listed in that Workspace.
   @MainActor
   private func beginASession(_ app: XCUIApplication) {
@@ -209,12 +212,12 @@ final class LivePairingTests: XCTestCase {
     XCTAssertFalse(app.segmentedControls["landing.worktree"].exists, "its Workspace is outside source control")
     attach("The new-session screen on the scratch Server")
 
-    // The Workspace Picker lists the scratch Server's Workspaces through the live core, the Outlook's ticked.
+    // The Workspace Picker lists the scratch Server's Workspaces through the live core, the Landing's ticked.
     app.buttons["landing.elsewhere"].tap()
     XCTAssertTrue(app.navigationBars["Begin in"].waitForExistence(timeout: 10))
     let ticked = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "workspace")).firstMatch
     XCTAssertTrue(ticked.waitForExistence(timeout: 15), "the picker lists the Workspace")
-    XCTAssertTrue(ticked.isSelected, "the Outlook's Workspace is ticked")
+    XCTAssertTrue(ticked.isSelected, "the Landing's Workspace is ticked")
     attach("The workspace picker on the scratch Server")
     ticked.tap()
     XCTAssertTrue(workspace.waitForExistence(timeout: 10), "chosen, back on the new-session screen")

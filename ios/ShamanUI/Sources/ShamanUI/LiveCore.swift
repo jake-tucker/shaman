@@ -260,6 +260,10 @@ final class LiveWindow: WindowCore {
     listened { send in window.watchLanding(screen: screen, listener: Forwarder(send)) }
   }
 
+  public func chooseRemote(_ remote: String) async throws(ActError) {
+    try await acted { try await window.chooseRemote(remote: remote) }
+  }
+
   public func chooseModelTile(_ tile: String) throws(ActError) {
     try choosing { try window.chooseModelTile(tile: tile) }
   }
@@ -313,7 +317,7 @@ final class LiveWindow: WindowCore {
     try await acted { try await window.chooseWorkspace(workspace: workspace) }
   }
 
-  public func narrowListing(_ scope: String) async throws(ActError) {
+  public func narrowListing(_ scope: String) {
     window.narrowListing(scope: scope)
   }
 

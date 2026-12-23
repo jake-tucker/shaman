@@ -42,7 +42,7 @@
     /// narrowed to `scope` and searched for `query`, each letting the phone do what `access` says.
     static func listing(
       of sessions: [FakeSession], on remotes: [String], unanswered: [String],
-      unreachable: [String: UnreachableHint] = [:], shelf: FakeShelf, scope: FakeScope = .everywhere,
+      unreachable: [String: UnreachableHint] = [:], shelf: FakeShelf, scope: FakeScope = .allWorkspaces,
       query: String = "", access: [String: FakeAccess] = [:], now: Date
     ) -> Listing {
       let scope = scope.within(remotes, sessions: sessions)
@@ -78,7 +78,7 @@
         empty =
           switch (found, scope) {
           case (.some, _): "No sessions match"
-          case (nil, .everywhere): "No sessions yet"
+          case (nil, .allWorkspaces): "No sessions yet"
           case (nil, .workspace): "No sessions in this workspace"
           case (nil, .remote(let remote)): "No sessions on \(remote)"
           }
@@ -142,10 +142,10 @@
       func choice(_ scope: FakeScope, _ kind: ScopeKind, _ glyph: String?, _ words: String) -> ScopeChoice {
         ScopeChoice(scope: scope.reference, kind: kind, glyph: glyph, words: words, chosen: scope == chosen)
       }
-      let everywhere = ScopeSection(
+      let all = ScopeSection(
         header: nil,
-        choices: [choice(.everywhere, .allWorkspaces, nil, FakeScope.everywhere.title(originNamed: originNamed))])
-      return [everywhere]
+        choices: [choice(.allWorkspaces, .allWorkspaces, nil, FakeScope.allWorkspaces.title(originNamed: originNamed))])
+      return [all]
         + remotes.map { remote in
           let whole = originNamed ? [choice(.remote(remote), .remote, nil, "All of \(remote)")] : []
           let workspaces = Self.workspaces(on: remote, sessions: sessions).map {
@@ -365,64 +365,64 @@
   /// What the fake's listing is narrowed to, by the names of its Remotes and Workspaces, and the plain string it
   /// crosses as, in the core's shape: a Remote known by its key, which the fake's are named for.
   enum FakeScope: Equatable, Sendable {
-    case everywhere
+    case allWorkspaces
     case remote(String)
     case workspace(String, String)
 
     var reference: String {
       switch self {
-      case .everywhere: "everywhere"
+      case .allWorkspaces: "all-workspaces"
       case .remote(let remote): "remote/\(remote)-key"
       case .workspace(let remote, let workspace): "workspace/\(remote)-key/\(workspace)"
       }
     }
 
-    /// The scope `reference` names, and Everywhere where it names none.
+    /// The scope `reference` names, and every Workspace where it names none.
     init(_ reference: String) {
       let parts = reference.split(separator: "/", maxSplits: 2).map(String.init)
       let remote = parts.count > 1 && parts[1].hasSuffix("-key") ? String(parts[1].dropLast(4)) : nil
       switch (parts.first, remote, parts.count) {
       case ("remote", .some(let remote), 2): self = .remote(remote)
       case ("workspace", .some(let remote), 3): self = .workspace(remote, parts[2])
-      default: self = .everywhere
+      default: self = .allWorkspaces
       }
     }
 
     var remote: String? {
       switch self {
-      case .everywhere: nil
+      case .allWorkspaces: nil
       case .remote(let remote), .workspace(let remote, _): remote
       }
     }
 
-    /// The scope as it stands among the Remotes `remotes`: Everywhere where it names one not held, or the one held,
+    /// The scope as it stands among the Remotes `remotes`: every Workspace where it names one not held, or the one held,
     /// and the whole of its Remote where it names a Workspace that Remote does not offer.
     func within(_ remotes: [String], sessions: [FakeSession]) -> FakeScope {
-      guard let remote, remotes.contains(remote) else { return .everywhere }
-      let whole: FakeScope = remotes.count == 1 ? .everywhere : .remote(remote)
+      guard let remote, remotes.contains(remote) else { return .allWorkspaces }
+      let whole: FakeScope = remotes.count == 1 ? .allWorkspaces : .remote(remote)
       switch self {
-      case .everywhere, .remote: return whole
+      case .allWorkspaces, .remote: return whole
       case .workspace(_, let workspace):
         return FakeSession.workspaces(on: remote, sessions: sessions).contains(workspace) ? self : whole
       }
     }
 
-    /// The scope handed back after a cold start as it stands among the Remotes `remotes`: itself, but Everywhere where
+    /// The scope handed back after a cold start as it stands among the Remotes `remotes`: itself, but every Workspace where
     /// it is gone, as where it names a Remote not held or a Workspace its Remote does not offer. The fake's Remotes have
     /// always said what they offer.
     func restored(_ remotes: [String], sessions: [FakeSession]) -> FakeScope {
-      guard let remote, remotes.contains(remote) else { return .everywhere }
+      guard let remote, remotes.contains(remote) else { return .allWorkspaces }
       if case .workspace(_, let workspace) = self,
         !FakeSession.workspaces(on: remote, sessions: sessions).contains(workspace)
       {
-        return .everywhere
+        return .allWorkspaces
       }
       return self
     }
 
     func holds(_ session: FakeSession) -> Bool {
       switch self {
-      case .everywhere: true
+      case .allWorkspaces: true
       case .remote(let remote): session.remote == remote
       case .workspace(let remote, let workspace): session.remote == remote && session.workspace == workspace
       }
@@ -434,7 +434,7 @@
 
     func title(originNamed: Bool) -> String {
       switch self {
-      case .everywhere: originNamed ? "Everywhere" : "All workspaces"
+      case .allWorkspaces: "All workspaces"
       case .remote(let remote): remote
       case .workspace(let remote, let workspace): originNamed ? "\(remote) · \(workspace)" : workspace
       }

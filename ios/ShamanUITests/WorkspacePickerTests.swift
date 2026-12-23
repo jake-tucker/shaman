@@ -1,7 +1,7 @@
 import XCTest
 
 /// Choosing where a Session begins over the fake: "Begin somewhere else" pushes one searchable list of every Remote's
-/// Workspaces, choosing one turns the Outlook and leaves the listing's scope, and the new-session screen offers the
+/// Workspaces, choosing one moves the Landing and leaves the listing's scope, and the new-session screen offers the
 /// main Worktree or a new one, which is made before the Session starts.
 final class WorkspacePickerTests: XCTestCase {
   override func setUp() {
@@ -65,9 +65,9 @@ final class WorkspacePickerTests: XCTestCase {
   }
 
   @MainActor
-  func testThePickerListsEveryRemotesWorkspacesUnderItsHeaderAndChoosingOneTurnsTheOutlookAlone() {
+  func testThePickerListsEveryRemotesWorkspacesUnderItsHeaderAndChoosingOneMovesTheLandingAlone() {
     let app = launched("several")
-    // The listing is narrowed to the home lab's home-assistant, which turns the Outlook there, and stays so.
+    // The listing is narrowed to the home lab's home-assistant, which moves no Landing, and stays so.
     app.buttons["listing.scope"].tap()
     let lab = app.buttons["home-assistant"].firstMatch
     XCTAssertTrue(lab.waitForExistence(timeout: 10))
@@ -100,13 +100,13 @@ final class WorkspacePickerTests: XCTestCase {
       read += drawn.dropFirst(again)
     }
     XCTAssertEqual(read, ["workstation", "laptop", "homelab"], "a header for each Remote")
-    app.scrolled(to: row("homelab", "relay-infra", in: app))
-    XCTAssertTrue(
-      row("homelab", "home-assistant", in: app).isSelected, "the Outlook's Workspace, turned by narrowing, is ticked")
-    attach("The outlook's workspace ticked")
+    XCTAssertFalse(app.scrolled(to: row("homelab", "home-assistant", in: app)).isSelected, "narrowing chose nothing")
+    XCTAssertTrue(app.scrolled(to: row("workstation", "shaman", in: app)).isSelected, "where the Landing stands")
+    attach("The landing's workspace ticked")
     app.scrolled(to: row("laptop", "billing-api", in: app)).tap()
     XCTAssertTrue(element("landing.title", in: app).waitForExistence(timeout: 5))
-    XCTAssertEqual(element("landing.place", in: app).label, "laptop · billing-api")
+    XCTAssertEqual(element("landing.place", in: app).label, "billing-api")
+    XCTAssertEqual(app.buttons["landing.remote"].value as? String, "laptop")
     XCTAssertEqual(element("landing.workspace", in: app).label, "billing-api")
     XCTAssertFalse(element("landing.agent", in: app).exists, "the laptop is too old to say which Agent")
     XCTAssertFalse(app.buttons["landing.models.tile"].exists, "so it offers none to choose")
@@ -118,7 +118,7 @@ final class WorkspacePickerTests: XCTestCase {
     back(app)
     XCTAssertTrue(narrowed.waitForExistence(timeout: 5), "the listing's scope stays where it was")
     XCTAssertEqual(
-      element("home.beginsIn", in: app).label, "New sessions begin in laptop · billing-api", "the Outlook turned")
+      element("home.beginsIn", in: app).label, "New sessions begin in laptop · billing-api", "the Landing moved")
   }
 
   @MainActor

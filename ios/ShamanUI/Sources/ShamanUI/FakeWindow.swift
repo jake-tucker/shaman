@@ -4,7 +4,7 @@
   import Synchronization
 
   /// A window's half of the fake, a Client of its own over a `FakeCore`, as `LiveWindow` is over the core: its own
-  /// Outlook, listing, Landing, Workspace Picker's search and notices, over the fake's one phone.
+  /// Landing, where that stands, listing, Workspace Picker's search and notices, over the fake's one phone.
   public final class FakeWindow: WindowCore {
     /// The fake phone this window is over.
     let fake: FakeCore
@@ -12,12 +12,10 @@
     private let id: Int
     public var device: any DeviceCore { fake }
 
-    /// The Remotes in the order this window last turned toward, the latest first, and the Workspace it last turned
-    /// toward on each: begun as the phone's were.
-    private let turned: Mutex<[String]>
-    private let turnedWorkspace: Mutex<[String: String]>
+    /// Where its Landing stands: begun where one was last chosen in any window, and moved by a choice in this one.
+    private let place: Mutex<FakePlace>
     /// What its listing is narrowed to and searched for, and how many of the shelf's rows are on show, while it lives.
-    private let scope = Mutex(FakeScope.everywhere)
+    private let scope = Mutex(FakeScope.allWorkspaces)
     private let query = Mutex("")
     private let shelf = Mutex(FakeShelf())
     /// The UIWindowScene identifier bound to this window, and its actual visible Session reference.
@@ -27,10 +25,10 @@
     private let landingNote = Mutex<String?>(nil)
     /// What its Workspace Picker is searched for, until it is opened again.
     private let workspaceQuery = Mutex("")
-    /// The new-session screen its Landing was last followed for, and what that screen chose, on which Remote, and
-    /// searched its sheet for.
+    /// The new-session screen its Landing was last followed for, what its model sheet is searched for by that screen,
+    /// and the Agent last chosen on the Landing.
     private let landingScreen = Mutex("")
-    private let chosenModel = Mutex<(remote: String, combination: FakeModels.Combination)?>(nil)
+    private let chosenModel: Mutex<FakeModels.Combination?>
     private let modelQuery = Mutex("")
     /// What the core says of its own accord in this window, until it is seen.
     private let notice: Mutex<Notice?>
@@ -56,88 +54,111 @@
       self.init(over: FakeCore(scenario, loginConfirmsAfter: loginConfirmsAfter, keepingDraftsIn: drafts))
     }
 
-    /// A window over `fake`, beginning where the phone was last turned, its listing at Everywhere, saying what the
-    /// phone has to say.
+    /// A window over `fake`, its Landing standing where one was last chosen, listing every Workspace, saying what
+    /// the phone has to say.
     init(over fake: FakeCore) {
       self.fake = fake
       id = fake.nextWindow()
-      let (turned, workspaces) = fake.lastTurned()
-      self.turned = Mutex(turned)
-      turnedWorkspace = Mutex(workspaces)
+      place = Mutex(fake.home())
+      chosenModel = Mutex(fake.chosenModel())
       notice = Mutex(fake.newer)
       fake.hold(self)
     }
 
-    // MARK: The Outlook
+    // MARK: Where the Landing stands
 
     public func outlook() -> AsyncStream<Outlook> {
       outlookListeners.stream(now: currentOutlook())
     }
 
-    /// Turns this window's Outlook toward the Remote `remote`, first among those it turned toward, and toward its
-    /// Workspace `workspace` where one is given; the phone keeps it as its latest.
-    private func turn(_ remote: String, workspace: String? = nil) {
-      turned.withLock { turned in
-        turned.removeAll { $0 == remote }
-        turned.insert(remote, at: 0)
-      }
-      if let workspace {
-        turnedWorkspace.withLock { $0[remote] = workspace }
-      }
-      fake.keepTurn(remote, workspace: turnedWorkspace.withLock { $0[remote] })
+    /// The Remote this window's Landing stands at, where it stands at any.
+    func currentRemote() -> String? {
+      place.withLock { $0.remote }
     }
 
-    /// The Remote this window's Outlook stands at, where the phone holds any: the first it turned toward that is held,
-    /// or else the phone's, or else the first paired, which it stands at from then on.
-    func currentRemote() -> String? {
-      let names = fake.heldNames()
-      if let own = turned.withLock({ $0 }).first(where: names.contains) {
-        return own
+    /// Stands this window's Landing at the Remote `remote`, in its Workspace `workspace`, or where none is given,
+    /// finding one as `finding` says.
+    private func stand(at remote: String, in workspace: String? = nil, finding: FakeFinding? = nil) {
+      place.withLock { $0 = FakePlace(remote: remote, workspace: workspace, finding: finding) }
+      moved()
+    }
+
+    /// Stands this window's Landing where a new window's does, where it stands nowhere.
+    func standAtTheOnlyRemote() {
+      let home = fake.home()
+      place.withLock { place in
+        if place.remote == nil {
+          place = home
+        }
       }
-      guard let remote = fake.lastTurned().0.first(where: names.contains) ?? names.first else { return nil }
-      turned.withLock { $0.insert(remote, at: 0) }
-      return remote
+    }
+
+    /// Follows the Remote `remote`, which the fake now holds under `name`, where this window's Landing stands on it.
+    func rename(_ remote: String, to name: String) {
+      place.withLock { place in
+        if place.remote == remote {
+          place.remote = name
+        }
+      }
+    }
+
+    /// Finds the Workspace this window's Landing is to stand in, where it is finding one and its Remote answers.
+    func find() {
+      let found = place.withLock { place in
+        guard let remote = place.remote, let finding = place.finding,
+          case .found(let workspace) = fake.find(on: remote, finding)
+        else { return false }
+        place.workspace = workspace
+        place.finding = nil
+        return true
+      }
+      if found {
+        moved()
+      }
     }
 
     private func currentOutlook() -> Outlook {
-      guard let name = currentRemote() else {
-        return .nowhere
+      guard !fake.heldNames().isEmpty else { return .nowhere }
+      let place = place.withLock { $0 }
+      guard let name = place.remote else {
+        return .unchosen(
+          beginsIn: BeginsIn(
+            lead: "New sessions begin", place: "where you choose", said: "New sessions begin where you choose",
+            canBegin: fake.canBegin()))
       }
       let shown = fake.shown(name)
       let access = fake.access(of: name)
       let withheld = access.withheld(shown) != nil
       let lead = withheld ? "No new sessions on" : "New sessions begin in"
-      let after = withheld ? access.tag : turnedWorkspace.withLock { $0[name] }
-      let place = after.map { "\(shown) · \($0)" } ?? shown
+      let after = withheld ? access.tag : place.workspace
+      let said = after.map { "\(shown) · \($0)" } ?? shown
       return .remote(
         name: shown,
-        beginsIn: BeginsIn(lead: lead, place: place, said: "\(lead) \(place)", canBegin: fake.canBegin()))
+        beginsIn: BeginsIn(lead: lead, place: said, said: "\(lead) \(said)", canBegin: fake.canBegin()))
     }
 
-    /// Where this window's Outlook stands now.
+    /// Where this window's Landing stands now.
     func outlookNow() -> Outlook {
       currentOutlook()
     }
 
-    /// Tells the Outlook's, the Landing's and the Workspace Picker's listeners where the Outlook stands now.
-    func turnedOutlook() {
+    /// Tells whoever follows where this window's Landing stands, the Landing or the Workspace Picker where it stands
+    /// now.
+    func moved() {
       outlookListeners.tell(currentOutlook())
       landingListeners.tell(currentLanding())
       workspacesListeners.tell(currentWorkspaces())
     }
 
-    /// Forgets whatever this window remembered of the Remote `name`, gone, turning toward `latest` where it is given, as
-    /// it is to where this window stood at `name`: the Remote the phone was most recently turned toward that is still
-    /// held.
-    func forget(_ name: String, turningTo latest: String?) {
-      turned.withLock { turned in
-        turned.removeAll { $0 == name }
-        if let latest {
-          turned.removeAll { $0 == latest }
-          turned.insert(latest, at: 0)
-        }
+    /// Stands this window's Landing where a new window's does, where it stood at the Remote `name`, held no more:
+    /// whether it did.
+    func leave(_ name: String) -> Bool {
+      let home = fake.home()
+      return place.withLock { place in
+        guard place.remote == name else { return false }
+        place = home
+        return true
       }
-      _ = turnedWorkspace.withLock { $0.removeValue(forKey: name) }
     }
 
     // MARK: The listing
@@ -169,20 +190,12 @@
       tellListing()
     }
 
-    public func narrowListing(_ reference: String) async throws(ActError) {
+    public func narrowListing(_ reference: String) {
       let chosen = FakeScope(reference).within(fake.heldNames(), sessions: fake.listed())
       if scope.withLock({ $0 != chosen }) {
         shelf.withLock { $0.depth = FakeSession.shelfOpening }
       }
       scope.withLock { $0 = chosen }
-      if let remote = chosen.remote {
-        if case .workspace(_, let workspace) = chosen {
-          turn(remote, workspace: workspace)
-        } else {
-          turn(remote)
-        }
-        turnedOutlook()
-      }
       tellListing()
     }
 
@@ -196,24 +209,24 @@
       tellListing()
     }
 
-    /// Where the Outlook stands, as `<remote>-key`, followed by `/<workspace>` where it stands in one, as the core keeps
+    /// Where the Landing stands, as `<remote>-key`, followed by `/<workspace>` where it stands in one, as the core keeps
     /// the Remote by its key.
     public func keptOutlook() -> String? {
-      guard let remote = currentRemote() else { return nil }
-      return ["\(remote)-key", turnedWorkspace.withLock { $0[remote] }].compactMap(\.self).joined(separator: "/")
+      let place = place.withLock { $0 }
+      return place.remote.map { ["\($0)-key", place.workspace].compactMap(\.self).joined(separator: "/") }
     }
 
-    /// Turns this window's Outlook back to where `kept`, what its scene kept, says it stood, as it is made.
-    func restoreOutlook(_ kept: String) {
+    /// Stands this window's Landing back where `kept`, what its scene kept, says it stood, as it is made, which the
+    /// phone remembers as no choice; where that Remote is gone, it stays where a new window's stands.
+    func restore(_ kept: String) {
       let parts = kept.split(separator: "/", maxSplits: 1).map(String.init)
       guard let key = parts.first, let remote = fake.heldNames().first(where: { "\($0)-key" == key }) else { return }
-      // Turned in this window alone: the phone keeps nothing of it.
-      turned.withLock { turned in
-        turned.removeAll { $0 == remote }
-        turned.insert(remote, at: 0)
+      if parts.count > 1 {
+        stand(at: remote, in: parts[1])
+      } else {
+        place.withLock { $0 = fake.home(at: remote) }
+        moved()
       }
-      turnedWorkspace.withLock { $0[remote] = parts.count > 1 ? parts[1] : nil }
-      turnedOutlook()
     }
 
     /// Tells this window's listing's listeners what it shows now.
@@ -234,33 +247,29 @@
         return followed != screen
       }
       if another {
-        chosenModel.withLock { $0 = nil }
         modelQuery.withLock { $0 = "" }
       }
       return landingListeners.stream(now: currentLanding())
     }
 
     /// What this window chooses its Agent among, where its Landing stands a selector, as none does where the Remote
-    /// lets the phone begin no Session: what was chosen for another Remote is chosen no more.
+    /// lets the phone begin no Session.
     private func currentModels() -> FakeModels.Choosing? {
       guard let remote = currentRemote(), var models = fake.models(on: remote) else { return nil }
-      models.chosen = chosenModel.withLock { chosen in
-        if chosen?.remote != remote {
-          chosen = nil
-        }
-        return chosen?.combination
-      }
+      models.chosen = chosenModel.withLock { $0 }
       models.query = modelQuery.withLock { $0 }
       return models
     }
 
-    /// Holds what `choose` makes of what this window chooses among as what is chosen, and tells the Landing.
+    /// Holds what `choose` makes of what this window chooses among as what is chosen, here and in the windows made
+    /// after, and tells the Landing.
     private func choose(_ choose: (FakeModels.Choosing) throws(ActError) -> FakeModels.Combination?) throws(ActError) {
-      guard let remote = currentRemote(), let models = currentModels() else {
+      guard let models = currentModels() else {
         throw .Gone(message: "No model can be chosen here now")
       }
       let chosen = try choose(models)
-      chosenModel.withLock { $0 = chosen.map { (remote, $0) } }
+      chosenModel.withLock { $0 = chosen }
+      fake.choose(chosen)
       tellLanding()
     }
 
@@ -295,7 +304,7 @@
       guard !text.isEmpty else { throw .Invalid(message: "Write something to send") }
       let landing = currentLanding()
       guard let remote = currentRemote(), let workspace = landing.workspace else {
-        throw .Invalid(message: landing.asks ?? "Pair with a server to begin a session there")
+        throw .Invalid(message: landing.finding ?? landing.asks ?? "Pair with a server to begin a session there")
       }
       if let withheld = landing.withheld {
         throw .Forbidden(message: withheld)
@@ -310,10 +319,9 @@
       let place = ((fake.heldNames().count > 1 ? [remote] : []) + [workspace.name]).joined(separator: " · ")
       // A Session begun anew says nothing more of one left before.
       landingNote.withLock { $0 = nil }
-      // The next screen starts on the Server's own; what this Session runs on is kept among the tiles once the fake's
-      // Server has made it, and not for one refused or never answered.
+      // What this Session runs on is kept among the tiles once the fake's Server has made it, and not for one refused
+      // or never answered.
       let used = currentModels()?.standing
-      chosenModel.withLock { $0 = nil }
       tellLanding()
       let opened = FakeOpenedSession(
         beginning: session, text: text, place: place, newWorktree: newWorktree, acts: fake.acts
@@ -338,22 +346,26 @@
       return opened
     }
 
-    /// The Landing where this window's Outlook stands, as the core would show it: naming the Remote only beside
-    /// others.
+    /// The Landing where it stands, as the core would show it: naming the Remote only beside others, and once.
     private func currentLanding() -> Landing {
       let note = landingNote.withLock { $0 }
-      guard let remote = currentRemote() else {
+      let place = place.withLock { $0 }
+      let remotes = fake.remotesOffered(standing: place.remote, asking: place.asking)
+      guard let remote = place.remote else {
         return Landing(
-          title: "New session", place: "", remotes: nil, workspace: nil, finding: nil,
-          asks: "Pair with a server to begin a session there",
-          elsewhere: nil, worktree: nil, workingCopy: nil, models: nil, agent: nil, providerGlyph: nil,
+          title: "New session", place: "", remotes: remotes, workspace: nil, finding: nil,
+          asks: remotes == nil
+            ? "Pair with a server to begin a session there" : "Choose a server or a workspace to begin in.",
+          elsewhere: remotes == nil ? nil : "Begin somewhere else", worktree: nil, workingCopy: nil, models: nil,
+          agent: nil, providerGlyph: nil,
           unreachable: nil,
           note: note, tag: nil, withheld: nil,
           placeholder: "Message", canSend: false,
           draft: FakeOpenedSession.landingDraft)
       }
       return fake.landing(
-        on: remote, in: turnedWorkspace.withLock { $0[remote] }, note: note, models: currentModels())
+        on: remote, in: place.workspace, finding: place.finding != nil, remotes: remotes, note: note,
+        models: currentModels())
     }
 
     // MARK: The Workspace Picker
@@ -368,7 +380,7 @@
       workspacesListeners.tell(currentWorkspaces())
     }
 
-    /// Turns this window's Outlook toward the Workspace a picker row carries, after a moment, leaving the listing's
+    /// Stands this window's Landing in the Workspace a picker row carries, after a moment, leaving the listing's
     /// scope.
     public func chooseWorkspace(_ workspace: String) async throws(ActError) {
       try? await Task.sleep(for: .milliseconds(150))
@@ -380,15 +392,47 @@
       if let unavailable = listed.unavailable {
         throw .Invalid(message: unavailable)
       }
-      turn(remote, workspace: name)
-      turnedOutlook()
+      try await mayBegin(on: remote)
+      fake.choose(remote, workspace: name)
+      stand(at: remote, in: name)
+    }
+
+    /// Moves this window's Landing to the Remote `remote` names, as the core does: one across releases is asked again
+    /// first, and refused, as it never answers; at the rest a Workspace is found after a moment, once it answers.
+    public func chooseRemote(_ remote: String) async throws(ActError) {
+      guard let remote = fake.name(of: remote) else {
+        throw .Gone(message: "This phone is no longer paired with that server")
+      }
+      try await mayBegin(on: remote)
+      fake.choose(remote, workspace: nil)
+      let place = place.withLock { $0 }
+      guard place.remote != remote else { return }
+      let leaving = place.remote.flatMap { left in place.workspace.flatMap { FakeWorkspace.find(left, $0) } }
+      stand(at: remote, finding: FakeFinding(leaving: leaving))
+      Task { [weak self] in
+        try? await Task.sleep(for: .milliseconds(300))
+        self?.find()
+      }
+    }
+
+    /// Asks the Remote `remote` again where it and the phone no longer work together, the Landing saying so meanwhile,
+    /// and refuses it as it is refused there.
+    private func mayBegin(on remote: String) async throws(ActError) {
+      guard fake.isBehind(remote) else { return }
+      place.withLock { $0.asking = remote }
+      tellLanding()
+      defer {
+        place.withLock { $0.asking = nil }
+        tellLanding()
+      }
+      try await fake.askAgain(remote)
     }
 
     /// The Workspace Picker as the core would show it now in this window.
     private func currentWorkspaces() -> WorkspacePicker {
-      let remote = currentRemote()
+      let place = place.withLock { $0 }
       return fake.picker(
-        chosen: remote.flatMap { remote in turnedWorkspace.withLock { $0[remote] }.map { (remote, $0) } },
+        chosen: place.remote.flatMap { remote in place.workspace.map { (remote, $0) } },
         query: workspaceQuery.withLock { $0 })
     }
 
@@ -400,19 +444,13 @@
     // MARK: Sessions
 
     public func openSession(_ session: String) -> any OpenedSession {
-      let (opened, found) = fake.open(session)
-      if let found {
-        // The Workspace remembered for the Remote stays; only where none is does the Session's own become it.
-        turn(found.remote, workspace: turnedWorkspace.withLock { $0[found.remote] } ?? found.workspace)
-        turnedOutlook()
-      }
+      let opened = fake.open(session)
       self.opened.withLock { $0.append(opened) }
       return opened
     }
 
     public func openSession(_ session: String, within: String) -> any OpenedSession {
-      // Pushed from inside a tree, the Outlook stays where it stands.
-      let (opened, _) = fake.open(session, apart: false)
+      let opened = fake.open(session, apart: false)
       self.opened.withLock { $0.append(opened) }
       // One on another Server than the tree's steps back as that Server's Pairing ends.
       if session.split(separator: "/").first != within.split(separator: "/").first {
@@ -495,9 +533,8 @@
     public func confirmPairing(invite: String, remoteName: String, deviceName: String) async -> PairingOutcome {
       let outcome = await fake.pair(
         invite: invite, remoteName: remoteName, deviceName: deviceName, reviewedSharing: nil)
-      if case .paired(let name) = outcome {
-        turn(name)
-        fake.pairedTurned()
+      if case .paired = outcome {
+        fake.tellPaired()
       }
       return outcome
     }
@@ -508,9 +545,8 @@
       let outcome = await fake.pair(
         invite: invite, remoteName: remoteName, deviceName: deviceName,
         reviewedSharing: shareConnectionDetails)
-      if case .paired(let name) = outcome {
-        turn(name)
-        fake.pairedTurned()
+      if case .paired = outcome {
+        fake.tellPaired()
       }
       return outcome
     }

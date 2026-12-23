@@ -73,7 +73,7 @@ final class PairingTests: XCTestCase {
     shown("confirm.pair", in: app).tap()
 
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
-    XCTAssertTrue(beginsIn.waitForExistence(timeout: 10), "the Outlook turned toward the new Remote")
+    XCTAssertTrue(beginsIn.waitForExistence(timeout: 10), "the Landing stands at the only Remote")
     XCTAssertEqual(beginsIn.label, "New sessions begin in desk")
     attach("Landed on the new Remote")
 
@@ -157,7 +157,7 @@ final class PairingTests: XCTestCase {
     XCTAssertTrue(app.navigationBars["Pair"].waitForNonExistence(timeout: 10), "paired, the sheet goes")
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
     XCTAssertTrue(beginsIn.waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn.label, "New sessions begin in studio")
+    XCTAssertEqual(beginsIn.label, "New sessions begin in studio · shaman")
     app.buttons["home.servers"].tap()
     XCTAssertTrue(app.descendants(matching: .any)["server.studio"].waitForExistence(timeout: 10))
     XCTAssertFalse(app.descendants(matching: .any)["server.workstation"].exists, "one Remote for each Server")
@@ -193,7 +193,7 @@ final class PairingTests: XCTestCase {
     shown("confirm.pair", in: app).tap()
     let beginsIn = app.descendants(matching: .any)["home.beginsIn"]
     XCTAssertTrue(beginsIn.waitForExistence(timeout: 10))
-    XCTAssertEqual(beginsIn.label, "New sessions begin in workstation")
+    XCTAssertEqual(beginsIn.label, "New sessions begin in workstation · shaman")
   }
 
   @MainActor

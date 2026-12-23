@@ -21,6 +21,8 @@
     let source: Source
     /// Why its Server cannot read it, where it cannot.
     var unavailable: String? = nil
+    /// The address its Repository was cloned from, which another Remote's clone shares.
+    var repository: String? = nil
 
     /// The Workspace a picker row carries, as the core is handed it back.
     var reference: String { Self.reference(remote, name) }
@@ -40,11 +42,13 @@
       canned.first { $0.remote == remote && $0.name == name }
     }
 
+    private static let shaman = "example.com/shaman/shaman"
+
     static let canned: [FakeWorkspace] = [
       FakeWorkspace(
         remote: "workstation", name: "shaman", glyph: "\u{f0238}",
         description: "A terminal client for coding agents across Codex, Copilot and Claude.",
-        source: .repository("main")),
+        source: .repository("main"), repository: shaman),
       FakeWorkspace(
         remote: "workstation", name: "dotfiles", glyph: "\u{f018d}",
         description: "Shell, editor and terminal configuration.", source: .repository("main")),
@@ -65,7 +69,7 @@
       FakeWorkspace(
         remote: "laptop", name: "shaman", glyph: "\u{f0238}",
         description: "A terminal client for coding agents across Codex, Copilot and Claude.",
-        source: .repository("detached 1a2b3c4d")),
+        source: .repository("detached 1a2b3c4d"), repository: shaman),
       FakeWorkspace(
         remote: "homelab", name: "home-assistant", glyph: "\u{f07d0}",
         description: "The house's automations and dashboards.", source: .repository("main")),
@@ -86,7 +90,7 @@
     }
 
     /// The Workspace Picker over the Remotes `remotes`, of which those `unanswered` have yet to list their Workspaces
-    /// and those `unreachable` read Unreachable, each letting the phone do what `access` says, the Outlook standing in
+    /// and those `unreachable` read Unreachable, each letting the phone do what `access` says, the Landing standing in
     /// `chosen`, searched for `query`.
     static func picker(
       on remotes: [String], unanswered: [String], unreachable: Set<String>, chosen: (remote: String, name: String)?,

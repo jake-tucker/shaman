@@ -487,7 +487,7 @@ final class PosedLaptopTests: XCTestCase {
     waits("the Unreachable line stands above the fold", in: app) {
       line.exists && line.frame.maxY <= band.lowerBound + 1 && line.frame.maxY > band.lowerBound - 40
     }
-    let workspace = element("landing.asks", in: app)
+    let workspace = element("landing.workspace", in: app)
     XCTAssertTrue(workspace.exists && workspace.frame.maxY <= line.frame.minY, "its middle above the line")
     // Nothing else below the fold: no Aside, no bar, nothing but the field.
     XCTAssertFalse(element("work.list", in: app).exists)

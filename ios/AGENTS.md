@@ -119,11 +119,13 @@ network, stands as a slim row at the foot of the listing and answers once tried 
 network, so its one Remote reads Unreachable however often it is tried and withdrawing connection sharing leaves a
 pending withdrawal warning; in `unreadTree` and `unreadableTree` the
 `paired` phone's trees are never read, or cannot be, so `/12`'s sheet stands at "Loading" or says why; and in
-`subagentStopRefused` every Subagent's stop is refused, which `/12`'s sheet says in its own banner. In `releases` the
-`several` phone pairs across releases: the laptop no longer works with an app as old as this one and the home lab's
-Shaman is too old for the app, so each stands at the listing's foot where an Unreachable row would, naming the side to
-update, and trying either again is refused saying so; in Network sharing the home lab reads "Update homelab" and is
-excluded from bulk enablement; a Session on either opens unread, saying why where its
+`subagentStopRefused` every Subagent's stop is refused, which `/12`'s sheet says in its own banner. In `oneTooOld` the
+`several` phone's home lab alone is too old for the app, so the Landing offers it as "Update Shaman there" and refuses it
+once it was asked again. In `releases` the `several` phone pairs across releases: the laptop no longer works with an app
+as old as this one and the home lab's Shaman is too old for the app, so each stands at the listing's foot where an
+Unreachable row would, naming the side to update, and trying either again is refused saying so; in Network sharing the
+home lab reads "Update homelab" and is excluded from bulk enablement; a Session on either opens unread, saying why where
+its
 conversation would be, its composer taking nothing; and the workstation is newer, which a quiet banner beneath the bar
 says once, at launch, until it is tapped away or has stood on screen a while, a sheet over it stopping that while;
 `--notice-stands <seconds>` makes the while as long as a UI test needs. In `subagentWaits` `/12` waits on an Approval of
@@ -132,13 +134,13 @@ away and whose "Review" pushes `/12.1`, where its sheet presents itself; in `sub
 Approval and Grepper, `/12.4`, on a Questionnaire, so `/12`'s bar counts them and its "Review" opens the tree; and in
 `longSubagentName` Explorer alone waits, on an Approval, under a name longer than any bar has room for. In
 `remoteSubagents` the `several` phone's `/12` tree spans Servers: Parser, `homelab-key/12.7`, works on the home lab,
-which its entry names and opens it on, inside the workstation's tree and with the Outlook left on the workstation, its
-bar saying "Working · 1 queued", and opened apart from that tree says it is the workstation's, "from workstation";
-Lights, in an attic the phone is not paired with, opens nothing and says so, its row among `/12`'s work pushing what is
+which its entry names and opens it on, inside the workstation's tree, its bar saying "Working · 1 queued", and opened
+apart from that tree says it is the workstation's, "from workstation"; Lights, in an attic the phone is not paired with,
+opens nothing and says so, its row among `/12`'s work pushing what is
 known of it, and waits on an Approval there, so `/12`'s bar names it and its "Review" opens the tree; Indexer stands
 dimmed, not answering; and Mapper's Server is too old to give the key of. `cappedSubagent` is that phone but that the
 home lab holds Parser to less than its spawner would have it take, which its header says in a tag, "Accept edits
-(capped)". In `limited` each of the `several` phone's servers limits it: the workstation, where the Outlook stands, lets
+(capped)". In `limited` each of the `several` phone's servers limits it: the workstation, where the Landing stands, lets
 it only read, so a Session there has a line in its composer's place and `/3`'s Approval presents no sheet; the laptop
 holds it to routine work, which `laptop-key/4`, waiting on two Approvals, and `/5`, at rest, run above, so a banner over
 the composer lowers each in one tap; and the home lab has paused it, so "homelab [access paused]" stands in place of its
@@ -200,7 +202,8 @@ launch, where it has room: at its latest Turn's work, or at its tree.
 
 `--compose` opens the new-session screen at launch, however the columns stand, as its button does. It opens with its
 keyboard down, so its middle is seen whole, and its field takes the keyboard once touched. It begins wherever
-the Outlook stands: in `composing`, the `paired` phone whose Outlook remembers the workstation's `shaman` Workspace, it
+the Landing stands, by `FakeLandings.swift`, which follows the core's rule: in `paired` and `several` that is the
+workstation's `shaman`, the Workspace worked in last, and in `composing` the same one, last chosen there, where it
 offers send, and a first Prompt turns it into the Provisional Session, reading "Starting", and a moment later into the
 Session the fake began, which the listing then carries; a Prompt holding "refuse" is refused the first time it is asked,
 and one holding "unanswered" is never answered, so it may have begun, which the Landing says once it is left; each begins
@@ -211,11 +214,13 @@ sheet listing that Provider's two Models with Mode at its foot, and while `/1` w
 written behind the Turn, offering nothing on holding it, and the Prompt queued offers no "Steer now". `acpLimited` is
 that phone held to routine work by its workstation, which takes no mode of it then: the tile reads "Gemini CLI ·
 default", the combination kept with a mode before the limit stands as no tile of its own, and Mode stands at the sheet's
-foot disabled over "Requires unrestricted access on the server". In `paired` no
-Workspace is remembered, so the screen asks for one and send is disabled;
-in `unreachable`, opening `homelab-key/2` turns the Outlook toward the home lab, where nothing begins until it answers.
-The workstation names the Agent a new Session would get and lists its Models, `FakeModels`' catalog of Claude, Codex
-and Copilot, so the Landing stands the model selector there: three tiles, the workstation's own first, "Fable 5.2" over
+foot disabled over "Requires unrestricted access on the server". In `emptyServer` no Workspace is found, so the screen
+asks for one and send is disabled. Where the phone holds another Remote to begin on, the middle says "On workstation" by
+a menu of them (`landing.remote`): in `several`, choosing the laptop finds its `shaman`, the same Repository by its URL,
+and the home lab its `home-assistant`, worked in last; in `unreachable` the home lab may be chosen all the same, where
+nothing begins until it answers; and with one Remote, as in `paired`, no menu stands. The workstation names the Agent a
+new Session would get and lists its Models, `FakeModels`' catalog of Claude, Codex and Copilot, so the Landing stands
+the model selector there: three tiles, the workstation's own first, "Fable 5.2" over
 "Claude · high · default", chosen as the screen opens, then the two combinations `FakeModels.recents` holds as last
 begun with, "Opus 5.5" over "Claude · xhigh · Fast" and "GPT-5.2 Codex" over "Codex · medium · normal". A tap takes a
 tile whole. "Other model" opens the sheet, and nothing else does: every Provider's Models, searched by the name of a
@@ -224,9 +229,9 @@ Model chosen, Effort a menu, Fast a switch and Codex's Verbosity a second menu. 
 among the tiles at once, however the sheet goes, and the workstation's own, come back to by its tile, its row or an
 option set back, is nothing chosen; a Session keeps the combination it was begun with first among the recent ones, of
 which the fake keeps eight as the core does, for the fake's life, once the fake's Server has made it, so not one
-refused or never answered; and each new-session screen starts on the workstation's own again. The home lab
-says that none would serve, "Agent unavailable", and the laptop says nothing, as a Server too old to say does, so
-neither stands a selector. "Begin somewhere else" pushes the Workspace Picker over
+refused or never answered; and what was last chosen stands on each new-session screen after, on every Remote that offers
+it. The home lab says that none would serve, "Agent unavailable", and the laptop says nothing, as a Server too old to
+say does, so neither stands a selector. "Begin somewhere else" pushes the Workspace Picker over
 `FakeWorkspace.canned`: the workstation's `shaman` and `dotfiles` are Repositories offering the main Worktree or a new
 one, which a Prompt sent there has made, its bar reading "Creating worktree", before "Starting"; `notes` is outside
 source control, `mirror.git` a bare Repository, which offers no send, and `photo-archive` cannot be read. In `reaching`
@@ -237,22 +242,23 @@ the home lab's Workspaces are "Loading workspaces…", in `unreachable` its head
 xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --fake composing --compose
 ```
 
-**A cold start.** The app keeps where the window's Outlook stands, its Remote and Workspace, the listing's scope and the
+**A cold start.** The app keeps where the window's Landing stands, its Remote and Workspace, the listing's scope and the
 Sessions pushed over it, each pushed from inside a tree opened inside it again, or the new-session screen, in Swift's
 scene storage, which iOS writes a moment after the app leaves the front and restores at the next launch. Each window is
 a scene and keeps its own, and nothing keeps the two as a pair. The first listing a launch shows returns there, and its
-Outlook to where it stood, or, where that Remote is gone, to the Remote the phone was most recently turned toward that
-is still held; a phone holding no Remote forgets it, so pairing again lands on the new listing. To see it, open
-something, send the app to the background (launch another app, such as `com.apple.Preferences`), wait a few seconds,
-`xcrun simctl terminate` it and launch it again without `--open` or `--compose`: either replaces the kept stack with its
-own screen, though the kept scope still narrows the listing and the kept Outlook stands until the Session opened turns
-it. So does `SHAMAN_INVITE`, debug only, with the listing, which presents the Invite's confirmation. `--open`,
-`--compose`, `--aside` and `SHAMAN_INVITE` act in the first window alone, the first whose root's first task runs; a
-window made beside it opens as a new scene would. `--forget-scene` opens as a new scene would, and keeps afresh from
-there: launch with it, send the app to the background and end it to leave nothing behind, as `ColdStartTests` does after
+Landing to where it stood, which counts as no choice, or, where that Remote is gone, to the Remote last chosen in any
+window that is still held; a phone holding no Remote forgets it, so pairing again lands on the new listing. To see it,
+open something, send the app to the background (launch another app, such as `com.apple.Preferences`), wait a few
+seconds, `xcrun simctl terminate` it and launch it again without `--open` or `--compose`: either replaces the kept stack
+with its
+own screen, though the kept scope still narrows the listing and the kept Landing stands. So does `SHAMAN_INVITE`, debug
+only, with the listing, which presents the Invite's confirmation. `--open`, `--compose`, `--aside` and `SHAMAN_INVITE`
+act in the first window alone, the first whose root's first task runs; a window made beside it opens as a new scene
+would. `--forget-scene` opens as a new scene would, and keeps afresh from there: launch with it, send the app to the
+background and end it to leave nothing behind, as `ColdStartTests` does after
 each test. With nothing open no screen is kept, so a cold start is the listing, beside the new-session screen at rest
 where there is room. The iOS 27.2 simulator keeps a scene's storage when the app is swiped away in the app switcher too,
-so that the launch after a swipe away starts at the listing under Everywhere is a check on the phone, not a test.
+so that the launch after a swipe away starts at the listing of all workspaces is a check on the phone, not a test.
 
 An Intervention presented takes no tap for a moment; `--arming-moment <seconds>` makes that moment as long as a UI test
 needs to see a tap refused before one is taken.
@@ -330,20 +336,20 @@ xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --
 
 **Servers.** A Remote is renamed by writing over its name in its row of the sheet, and removed by a swipe and a
 confirmation; over the fake a name another Remote holds, or one the shared rule refuses, is refused beside it, and
-removing the Remote a window's Outlook stands at turns that window's Outlook to the Remote the phone was most recently
-turned toward that is still held, which the notice banner of that window alone says, or, removing the last, leaves
-pairing alone in every window. A Pairing ended where no window's Outlook stood is said once, by one window, where there
-is anything to say: that the Remote removed this phone, or may still list it. In `removedThere` the `several` phone's
-workstation, where the Outlook stands, removes this phone a few seconds after launch, or after
-`--removed-after <seconds>`, so the Outlook turns to the laptop, saying why; in `lastRemovedThere` the `paired` phone's
-one server does, so it offers pairing alone, saying why.
+removing the Remote a window's Landing stands on moves that window's Landing to the Remote last chosen before it that
+is still held, which the notice banner of that window alone says, or, removing the last, leaves pairing alone in every
+window. A Pairing ended where no window's Landing stood is said once, by one window, where there is anything to say:
+that the Remote removed this phone, or may still list it. In `removedThere` the `several` phone's
+workstation, where the Landing stands, removes this phone a few seconds after launch, or after
+`--removed-after <seconds>`, so the Landing goes to the laptop, chosen before it, saying why; in `lastRemovedThere` the
+`paired` phone's one server does, so it offers pairing alone, saying why.
 
 **A real Server.** `../scripts/ios-pair-scratch-server.sh` builds Shaman, starts a scratch Server of this checkout's own
 from an empty database, Serving on the Mac's addresses, makes an Invite and launches the built app with it, in a core
 directory and under a key of its own, for a person to press Pair; with `--test` it runs `LivePairingTests` instead,
 which pairs, checks where the app lands and what it lists, opens a Session the script began there and reads it live,
 sends a Prompt to it, reads its title's menu and its search, reads the Workspace Picker and chooses its Workspace,
-begins a Session of its own where the Outlook stands and finds it listed, checks that the Pairing survives a relaunch
+begins a Session of its own where the Landing stands and finds it listed, checks that the Pairing survives a relaunch
 and that what the new-session screen's composer held is in it after the app is ended, has the script stop the Server and
 sees it read Unreachable, has it started again and sees it answer, renames the Server from its row and removes it,
 which leaves pairing alone and the Server listing no Peer, and stops the Server. That Session runs on whichever Agent
@@ -526,13 +532,14 @@ If the phone is locked, stop and ask for it to be unlocked.
 - The app reaches the core only through two protocols, as each window of the app is a Client of its own over the
   device's core (ADR-0089): `DeviceCore`, the device's, which the app opens once, and `WindowCore`, a window's, which
   each window's root (`RootScreen`, or `DeviceRoot` alone in a debug build) asks the device's for once, by `HeldWindow`,
-  as it is first drawn, and holds while the window lives. `RootScreen` hands the device's the Outlook its scene kept as
-  it asks, by `window(kept:)`, and claims the launch arguments from `LaunchArguments` as its first task runs, the first
-  root to run one taking them all and every other none; `DeviceRoot` hands back and claims nothing. A window's holds its
-  Outlook, its listing's scope, search and shelf, its Landing, what is chosen on the Landing's model selector and what
-  that selector's sheet is searched for, its Workspace Picker's search and which notices it has said, and reaches the
-  device's by `device`; drafts are the device's, read and written through a window's. A composer's
-  field takes the kept draft whole as it opens, and after that only what `Draft.taken` gives it: each Prompt the core
+  as it is first drawn, and holds while the window lives. `RootScreen` hands the device's what its scene kept of its
+  Landing as it asks, by `window(kept:)`, and claims the launch arguments from `LaunchArguments` as its first task runs,
+  the first root to run one taking them all and every other none; `DeviceRoot` hands back and claims nothing. A window's
+  holds its Landing's Remote and Workspace, its listing's scope, search and shelf, its Landing, what is chosen on the
+  Landing's model selector and what that selector's sheet is searched for, its Workspace Picker's search and which
+  notices it has said, and reaches the device's by `device`; drafts are the device's, read and written through a
+  window's. A composer's field takes the kept draft whole as it opens, and after that only what `Draft.taken` gives it:
+  each Prompt the core
   gave back, ahead of its own text, and, shown again, the text kept where its own window wrote it last, never another
   window's typing. A Questionnaire's half-given answers are kept in the device's core as well, in memory alone, and a
   sheet opening starts from them. A new act or model is added to the core, to whichever protocol it is the half of, and
@@ -544,13 +551,14 @@ If the phone is locked, stop and ask for it to be unlocked.
   or made, and why the core's directory could not be made. An act's failure is `ActError`: `Invalid` is shown beside
   the input, the rest in a banner over the screen that asked.
 - The Agent a Session begun from the Landing gets is chosen on the Landing's model selector, which the core writes
-  whole, tiles, sheet and options, as `Landing.models`, and stands only where the Outlook's Server names an Agent and
+  whole, tiles, sheet and options, as `Landing.models`, and stands only where the Landing's Server names an Agent and
   lets this phone begin a Session, and its Model Catalog is in hand; elsewhere the Landing shows `agent`, or nothing,
-  and the Session is left to its Server. What is chosen is the window's and one new-session screen's: `NewSessionModel`
-  names its screen as it follows the Landing (`landing(for:)`), so a screen followed again, as after the Workspace
-  Picker or a turn, keeps its choice, and another starts on the Server's own. It is never kept by the scene. The
-  combinations Sessions were begun with are the device's, kept for each Remote in the core's own file, and stand as
-  tiles in every window. The sheet is presented by "Other model" alone, and the new-session screen never takes the
+  and the Session is left to its Server. What is chosen is the window's while it is open, and is remembered by the
+  device's core for every window made after, one Agent for every Remote: where the Remote does not offer it, its
+  Server's own stands and what is remembered stays. `NewSessionModel` names its screen as it follows the Landing
+  (`landing(for:)`). It is never kept by the scene. The combinations Sessions were begun with are the device's, kept for
+  each Remote in the core's own file, and stand as tiles in every window. The sheet is presented by "Other model" alone,
+  and the new-session screen never takes the
   keyboard by itself. A combination is kept once its Server is seen holding the Session, never for a beginning refused
   or unanswered, and the Server's own combination, however it is come back to, is nothing chosen, so a Session begun
   with it names no Agent. Below an `unrestricted` limit the Server refuses a Session that names an ACP Provider's mode,

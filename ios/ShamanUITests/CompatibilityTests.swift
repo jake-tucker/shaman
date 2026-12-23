@@ -33,7 +33,7 @@ final class CompatibilityTests: XCTestCase {
   @MainActor
   private func listing() -> XCUIApplication {
     let app = launched("releases")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     let said = notice(app)
     XCTAssertTrue(said.waitForExistence(timeout: 10))
     said.tap()
@@ -73,7 +73,7 @@ final class CompatibilityTests: XCTestCase {
   func testARemoteTooOldForTheAppStandsWhereAnUnreachableRowWouldSayingToUpdateShamanThere() {
     // The notice, not tapped away, stands throughout, so what hides it is the sheet alone.
     let app = launched("releases")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     let said = notice(app)
     XCTAssertTrue(said.waitForExistence(timeout: 10))
     let serverBehind = app.scrolled(to: slim("Update Shaman on homelab", in: app))
@@ -102,7 +102,7 @@ final class CompatibilityTests: XCTestCase {
   @MainActor
   func testAServerNewerThanTheAppIsSaidOnceInABannerBeneathTheBar() {
     let app = launched("releases")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     let banner = notice(app)
     XCTAssertTrue(banner.waitForExistence(timeout: 10))
     XCTAssertEqual(banner.label, "workstation runs a newer Shaman; some things may not show")
@@ -119,7 +119,7 @@ final class CompatibilityTests: XCTestCase {
     row.tap()
     XCTAssertTrue(app.back.waitForExistence(timeout: 10))
     app.back.tap()
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     XCTAssertFalse(banner.exists, "never said again")
   }
 
@@ -158,7 +158,7 @@ final class CompatibilityTests: XCTestCase {
   @MainActor
   func testASessionAcrossTheGapSaysWhyItCannotBeReadAndTakesNothing() {
     let app = launched("releases")
-    XCTAssertTrue(app.navigationBars["Everywhere"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.navigationBars["All workspaces"].waitForExistence(timeout: 10))
     let laptop = app.descendants(matching: .any).matching(identifier: "listing.active")
       .matching(NSPredicate(format: "label CONTAINS %@", "laptop · design-system")).firstMatch
     XCTAssertTrue(laptop.waitForExistence(timeout: 10))
