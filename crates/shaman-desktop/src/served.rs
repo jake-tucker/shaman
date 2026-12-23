@@ -1059,6 +1059,10 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
         "the Landing's place is resolved",
         stands_where_it_was_launched,
     );
+    // Its Server may say so before its Settings have come, which the window draws nothing without.
+    served.until("the Landing is drawn", |rt| {
+        find(rt, "reading-workspace-text")
+    });
     let named = text_of(&served.rt, "reading-workspace-text");
     assert!(
         named.ends_with("scripted"),
@@ -1154,7 +1158,10 @@ fn the_window_opens_in_the_workspace_most_recently_worked_in_on_its_server() {
     served.until("the window is told where it opens", |rt| {
         (!rt.state.model.landing_is_being_found()).then_some(())
     });
-    served.pump();
+    // Its Server may say so before its Settings have come, which the window draws nothing without.
+    served.until("the Landing is drawn", |rt| {
+        find(rt, "reading-workspace-text")
+    });
     let named = text_of(&served.rt, "reading-workspace-text");
     assert!(
         named.ends_with("scripted"),
@@ -1276,6 +1283,8 @@ fn on_its_landing(server: &TestServer) -> (Served, tempfile::TempDir) {
 
 /// The reader writes `said` on the Landing and sends it with Return.
 fn sends_first_prompt(served: &mut Served, said: &str) {
+    // Its Server may say where the Landing stands before its Settings have come, which the window draws nothing without.
+    served.until("the Landing is drawn", |rt| find(rt, "composer"));
     press(&mut served.rt, "composer");
     served.rt.key(KeyEvent {
         key: Key::Text(said.to_owned()),
