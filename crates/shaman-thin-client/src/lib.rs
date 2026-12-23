@@ -382,7 +382,9 @@ impl ThinClient {
     /// to remember, and one whose Remote is no longer held moves nothing, so
     /// the Landing stands at the Remote last chosen that is still held, or at
     /// none; where that Remote's Pairing ended as no window lived, the window
-    /// says so, and where its Landing now stands. It lives for as long as
+    /// says so, and where its Landing now stands. One that stands at a Remote
+    /// it and the phone are too old for each other to work across leaves it
+    /// for one that can be spoken with, saying so. It lives for as long as
     /// Swift holds it.
     pub fn window(self: Arc<Self>, kept: Option<String>) -> Arc<ThinClientWindow> {
         let inner = &self.inner;
@@ -411,6 +413,13 @@ impl ThinClient {
         if let Some(remote) = kept.and_then(|kept| inner.landings.restore(&window.landing, &kept)) {
             inner.handed_back(&window, &remote);
         }
+        // Where its Remote is already known to be too old, or the app is for
+        // it, it stands elsewhere from the first.
+        inner.leave_one_apart(&window);
+        self.runtime().spawn(landing::apart::follow(
+            Arc::downgrade(inner),
+            Arc::downgrade(&window),
+        ));
         self.runtime().spawn(landing::finding::follow(
             inner.landings.clone(),
             Arc::downgrade(&window.landing),

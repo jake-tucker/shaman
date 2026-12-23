@@ -4,11 +4,15 @@
 //! Each window's Landing has an Origin and a Workspace of its own, a
 //! [`WindowLanding`], which only its reader's choice of where to begin moves:
 //! a Remote chosen on the Landing, or a Workspace in the picker opened from
-//! it. Opening a Session, narrowing a listing and pairing move none. Two
+//! it. Opening a Session, narrowing a listing and pairing move none. Three
 //! things stand one somewhere nobody chose: while the phone holds one Remote
-//! there is nowhere else, so a Landing that stands nowhere stands there; and
-//! one whose Remote's Pairing ends goes to the Remote last chosen that is
-//! still held, or to none.
+//! there is nowhere else, so a Landing that stands nowhere stands there; one
+//! whose Remote's Pairing ends goes to the Remote last chosen that is still
+//! held, or to none; and one whose Remote and the phone come to be too old
+//! for each other goes to the one chosen before it that can be spoken with,
+//! else to another that can, as [`apart`] says, and stays where none can.
+//! That is no choice, so it changes nothing remembered, and a window made
+//! once the two work together again stands there.
 //!
 //! The phone remembers the Remote last chosen, the Workspace last chosen on
 //! each and one Agent for them all, by whichever window, in
@@ -20,6 +24,7 @@
 //! nobody moves there, as a new window's: what is remembered is where it
 //! looks first, and may be gone.
 
+pub(crate) mod apart;
 pub(crate) mod finding;
 
 use std::{
@@ -243,6 +248,15 @@ impl Place {
     /// since.
     fn stand_at_home(&mut self, remote: Option<String>) {
         self.stand(remote, None, Way::Home);
+    }
+
+    /// Moves it off a Remote it can begin nothing on, as nobody chose, to
+    /// begin at the Remote `remote`: what its reader has since chosen is
+    /// still asked.
+    fn sent_to(&mut self, remote: String) {
+        let asking = self.asking.take();
+        self.stand_at_home(Some(remote));
+        self.asking = asking;
     }
 }
 
@@ -586,6 +600,39 @@ impl Landings {
         drop(remembered);
         self.stand_at_the_only_remote();
         self.show();
+    }
+
+    /// Moves `window`'s Landing off the Remote `remote`, which the phone can
+    /// no longer speak with, to the one chosen before it that `speaks` says it
+    /// can, else to another held that it can, in the order they were paired:
+    /// no choice, so nothing remembered changes. Answers where to, by its
+    /// key's fingerprint, where it moved: it stays where there is nowhere
+    /// better, or where it stands elsewhere by now.
+    fn send_on(
+        &self,
+        window: &WindowLanding,
+        remote: &str,
+        speaks: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let remembered = locked(&self.remembered);
+        let held = self.held();
+        let next = remembered
+            .remotes
+            .iter()
+            .filter(|chosen| find(&held, chosen).is_some())
+            .chain(held.iter().map(|stored| &stored.remote.fingerprint))
+            .find(|next| *next != remote && speaks(next))?
+            .clone();
+        let moved = window.place.send_if_modified(|place| {
+            let there = place.remote.as_deref() == Some(remote);
+            if there {
+                place.sent_to(next.clone());
+            }
+            there
+        });
+        drop(remembered);
+        self.show();
+        moved.then_some(next)
     }
 
     /// What the scene keeps of where `window`'s Landing stands now, as a plain

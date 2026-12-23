@@ -495,7 +495,6 @@ async fn a_landing_leaves_a_remote_too_old_for_the_one_chosen_before_and_the_nex
     pair(&phone, &attic, "attic").await;
     pair(&phone, &desk, "desk").await;
     pair(&phone, &lab, "lab").await;
-    phone.choose_workspace("desk", "shaman").await;
     phone.choose_workspace("lab", "notes").await;
     let draft = phone.landing_until(|_| true).await.draft;
     phone
@@ -507,7 +506,8 @@ async fn a_landing_leaves_a_remote_too_old_for_the_one_chosen_before_and_the_nex
     let desk_key = reference(&phone, "desk").await;
     let reading = other.open(&format!("{desk_key}/{mapped}"));
     let frame = reading.frame_until(|frame| frame.composer.is_some()).await;
-    // The lab is the one last chosen again, by the window standing there.
+    // The lab is the one last chosen, after the desk.
+    phone.choose_workspace("desk", "shaman").await;
     phone.choose_workspace("lab", "notes").await;
 
     let lab = lab.restarted_speaking(OLDER).await;
@@ -524,7 +524,11 @@ async fn a_landing_leaves_a_remote_too_old_for_the_one_chosen_before_and_the_nex
         "what is written goes with it"
     );
     assert_eq!(other.landing_origin().await, stands("attic", None));
-    assert_eq!(other.notice_until(|_| true).await, None, "no move of its own");
+    assert_eq!(
+        other.notice_until(|_| true).await,
+        None,
+        "no move of its own"
+    );
     assert_eq!(
         reading.frame_until(|_| true).await.place,
         frame.place,
@@ -590,7 +594,14 @@ async fn a_landing_leaves_a_remote_too_old_for_any_other_that_can_be_spoken_with
             })
         }
     };
-    phone.listing_until(|listing| listing.unreachable.len() == 1).await;
+    phone
+        .listing_until(|listing| {
+            listing
+                .unreachable
+                .iter()
+                .any(|row| row.sheet.hint == UnreachableHint::UpdateServer)
+        })
+        .await;
     let lab = lab.restarted_speaking(OLDER).await;
     let landing = phone
         .landing_until(|landing| too_old("lab")(landing) && too_old("desk")(landing))

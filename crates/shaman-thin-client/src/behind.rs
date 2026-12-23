@@ -87,6 +87,12 @@ impl Behind {
         format!("{}. Nothing begins there until then.", self.apart(named))
     }
 
+    /// Said in the window whose Landing left the Remote `named` for it, with
+    /// where a Session begun there now begins, as `begins_in` says it.
+    pub fn landing_left(self, named: &str, begins_in: &str) -> String {
+        format!("{}. {begins_in}", self.apart(named))
+    }
+
     /// Said where the conversation of a Session not yet read would be.
     pub fn unread(self, named: &str) -> String {
         format!(
@@ -156,6 +162,7 @@ mod tests {
                 behind.pairing_refused(),
                 behind.composer_line("desk"),
                 behind.landing_line("desk"),
+                behind.landing_left("desk", "New sessions begin in lab"),
                 behind.unread("desk"),
                 behind.tree_unread("desk"),
                 behind.tag(),

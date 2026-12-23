@@ -1943,6 +1943,26 @@ impl Listings {
             })
     }
 
+    /// Which side was too old for the other as the Remote whose key's
+    /// fingerprint is `fingerprint` last answered anything, where one was.
+    pub fn behind(&self, fingerprint: &str) -> Option<Behind> {
+        let state = self.shared.lock();
+        let followed = state
+            .remotes
+            .iter()
+            .find(|followed| followed.answered.fingerprint == fingerprint)?;
+        // As it answered, which what is shown of it follows a moment after.
+        *followed.reach.behind().borrow()
+    }
+
+    /// Whether the phone can speak with the Remote whose key's fingerprint is
+    /// `fingerprint`, within reach or not, as far as it last answered.
+    pub fn speaks(&self, fingerprint: &str) -> bool {
+        self.machine(fingerprint).is_some()
+            && !self.pairing_ended(fingerprint)
+            && self.behind(fingerprint).is_none()
+    }
+
     /// Asks the Remote whose key's fingerprint is `fingerprint`, one side
     /// having been too old for the other, how it stands now: within
     /// `deadline`, refused naming the side to update unless it answers as one
