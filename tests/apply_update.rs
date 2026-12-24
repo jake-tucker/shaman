@@ -510,7 +510,8 @@ struct Faults {
     /// Whether the Server, and so its helper, knows no graphical session at all.
     headless: bool,
     /// Publishes a tiny valid archive carrying placeholder payloads instead of full debug
-    /// binaries, for tests that stage or check a release without ever executing v2.
+    /// binaries, for tests that stage or check a release without ever executing v2. The stager runs
+    /// the `shaman` it carries, a script, so Windows publishes the full binaries all the same.
     lightweight_v2: bool,
 }
 
@@ -529,6 +530,7 @@ struct Rig {
 
 impl Rig {
     async fn new(kind: InstallKind, faults: Faults) -> Self {
+        let lightweight_v2 = faults.lightweight_v2 && cfg!(unix);
         std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).unwrap();
         sweep_abandoned_rigs();
         // Removed as the rig is dropped, after `servers` has taken down everything launched from it.
@@ -563,7 +565,7 @@ impl Rig {
         let config_file = root.path().join("update-config.json");
         let mut binaries = serde_json::Map::new();
         binaries.insert(identity_hex(&original()), json!({ "version": V1 }));
-        if !faults.lightweight_v2 {
+        if !lightweight_v2 {
             binaries.insert(
                 identity_hex(&v2()),
                 json!({ "version": V2, "fault_mode": faults.v2.unwrap_or("healthy") }),
@@ -578,7 +580,7 @@ impl Rig {
                     "fault_mode": if faults.standin_refuses_close { "refuse_close" } else { "healthy" },
                 }),
             );
-            if !faults.lightweight_v2 {
+            if !lightweight_v2 {
                 binaries.insert(
                     identity_hex(&standin_v2()),
                     json!({ "version": V2, "role": "standin_desktop" }),
@@ -606,7 +608,7 @@ impl Rig {
             "apply_faults": faults.apply_faults,
         });
         std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        let published = if faults.lightweight_v2 {
+        let published = if lightweight_v2 {
             lightweight_release_archive(kind)
         } else {
             cached_release_archive(kind)
@@ -973,8 +975,7 @@ fn write_desktop_extras(target: &Path) {
 }
 
 /// A tiny valid release archive for tests that check or stage v2 without ever executing it beyond
-/// the stager's `shaman --version` smoke check.
-#[cfg(unix)]
+/// the stager's `shaman --version` smoke check, which runs a script here, as Unix alone can.
 fn lightweight_release_archive(kind: InstallKind) -> CachedArchive {
     let (_, archive_kind) = archive_name(kind, "v0.2.0");
     let smoke_shaman = format!("#!/bin/sh\nprintf 'shaman {V2}\\n'\n").into_bytes();
@@ -1019,11 +1020,6 @@ fn lightweight_release_archive(kind: InstallKind) -> CachedArchive {
         sha256,
         size,
     }
-}
-
-#[cfg(not(unix))]
-fn lightweight_release_archive(kind: InstallKind) -> CachedArchive {
-    cached_release_archive(kind)
 }
 
 /// Writes `entries` (each either a file path on disk or inline bytes) directly into an archive at
