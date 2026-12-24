@@ -13,4 +13,4 @@ Rendering used to rebuild the entire transcript (markdown parse, line wrapping, 
 - `apply_update` now mutates the snapshot in place (no defensive clone per streamed update). It validates the whole batch against the snapshot first and only then applies it, so a refused batch leaves the snapshot untouched for every caller and none needs to clone for atomicity.
 - The cache is keyed by revision plus a generation counter bumped on snapshot replacement, so correctness never depends on revisions being unique across re-attachments.
 - Anything that changes transcript rendering inputs outside the Session snapshot, provisional prompts, or width must be added to the cache key, or stale frames will render.
-- `tests/transcript_perf.rs` (`--ignored`) is the timing harness that guards this: warm/scroll/streaming frames should stay well under a millisecond in release builds.
+- `crates/shaman-tui/tests/tui_local/transcript_perf.rs` (`--ignored`) is the timing harness that guards this: warm/scroll/streaming frames should stay well under a millisecond in release builds.

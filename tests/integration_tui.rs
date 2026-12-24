@@ -6,6 +6,5 @@ mod github {
     pub mod git_actions;
 }
 
-mod transcript_perf;
-#[path = "tui_rendering/main.rs"]
-mod tui_rendering;
+#[path = "tui_served/main.rs"]
+mod tui_served;

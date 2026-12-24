@@ -1,6 +1,6 @@
 //! What a frame costs the window as a long Message streams in and a long Transcript scrolls, through Rune's headless
 //! runtime: the view, layout, text shaping and paint list on the CPU, with nothing drawn on a GPU. Each event lands as
-//! the run hands it, by the one function that lands it. It prints medians and gates nothing, as `tests/transcript_perf.rs`
+//! the run hands it, by the one function that lands it. It prints medians and gates nothing, as `crates/shaman-tui/tests/tui_local/transcript_perf.rs`
 //! is for the TUI. What streams is shaped as an Agent writes, headings, prose, lists, code and tables, as the prototype
 //! that chose Rune streamed it (`prototype/rune-transcript`), so its numbers stand beside that one's.
 //!

@@ -235,6 +235,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_home_reached_through_a_link_is_known_by_where_it_stands() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let alias = root.path().join("home-alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+
+        assert_eq!(
+            super::workspace_paths_from_home(Some(&alias))
+                .home
+                .as_deref(),
+            super::canonical(&home).unwrap().to_str()
+        );
+    }
+
     #[test]
     fn a_canonical_reading_resolves_the_waypoints_a_spelling_took() {
         let directory = tempfile::tempdir().expect("create a directory to read");

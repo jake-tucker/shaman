@@ -1,0 +1,560 @@
+//! The reasoning-effort cycle binding and its optimistic selection overlay.
+
+use crate::support::{
+    model_descriptor, rendered_application_rows, rendered_application_rows_at,
+    selected_session_snapshot, type_terminal_text, workspace_dir,
+};
+use crossterm::event::{Event as InputEvent, KeyCode, KeyEvent, KeyModifiers};
+use shaman_managed_client::SessionEvent;
+use shaman_protocol::{
+    AgentSelection, AgentSelectionOperationId, LandingChoice, ModelAvailability, ModelCatalog,
+    ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor,
+    ModelOptionId, ModelOptionKind, ModelOptionRole, ModelOptionValue, ProviderCatalogStatus,
+    ProviderId, ProviderModelCatalog, SessionChange, SessionId, SessionRevision, SessionUpdate,
+};
+use shaman_tui::{
+    Application, ApplicationEvent, ApplicationTransition, CommandId, command_for_terminal_event,
+};
+
+fn cycling_choice(id: &str, label: &str, availability: ModelAvailability) -> ModelOptionChoice {
+    ModelOptionChoice {
+        id: ModelOptionChoiceId::new(id),
+        label: label.to_owned(),
+        description: None,
+        availability,
+    }
+}
+
+fn cycling_model(choices: Vec<ModelOptionChoice>, default: &str) -> ModelDescriptor {
+    let mut model = model_descriptor(
+        "codex",
+        "gpt-cycle",
+        "Cycling GPT",
+        true,
+        ModelAvailability::Available,
+    );
+    model.options = vec![
+        ModelOptionDescriptor {
+            id: ModelOptionId::new("reasoning_effort"),
+            label: "Reasoning".to_owned(),
+            description: None,
+            role: ModelOptionRole::ReasoningEffort,
+            kind: ModelOptionKind::Select {
+                choices,
+                default: ModelOptionChoiceId::new(default),
+            },
+        },
+        ModelOptionDescriptor {
+            id: ModelOptionId::new("fast"),
+            label: "Fast".to_owned(),
+            description: None,
+            role: ModelOptionRole::Speed,
+            kind: ModelOptionKind::Toggle { default: false },
+        },
+    ];
+    model
+}
+
+fn cycling_effort_ladder() -> Vec<ModelOptionChoice> {
+    vec![
+        cycling_choice("low", "Low", ModelAvailability::Available),
+        cycling_choice("medium", "Medium", ModelAvailability::Available),
+        cycling_choice("high", "High", ModelAvailability::Available),
+    ]
+}
+
+fn cycling_selection(effort: &str) -> AgentSelection {
+    AgentSelection {
+        provider: ProviderId::new("codex"),
+        model: ModelId::new("gpt-cycle"),
+        options: vec![
+            shaman_protocol::ModelOptionSelection {
+                id: ModelOptionId::new("reasoning_effort"),
+                value: ModelOptionValue::Select {
+                    choice: ModelOptionChoiceId::new(effort),
+                },
+            },
+            shaman_protocol::ModelOptionSelection {
+                id: ModelOptionId::new("fast"),
+                value: ModelOptionValue::Toggle { enabled: false },
+            },
+        ],
+    }
+}
+
+fn warm_model_catalog(application: &mut Application, model: ModelDescriptor) {
+    let ApplicationTransition::ListModels(request) = application
+        .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+            shaman_tui::SemanticCommandId::ModelList,
+        )))
+        .expect("open model picker to warm the catalog")
+    else {
+        panic!("Model picker should request the catalog");
+    };
+    let provider = model.provider.clone();
+    application
+        .handle_event(ApplicationEvent::ModelsListed {
+            request,
+            catalog: ModelCatalog {
+                providers: vec![ProviderModelCatalog {
+                    display_name: provider.to_string(),
+                    provider,
+                    models: vec![model],
+                    status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
+                    kind: None,
+                    capabilities: None,
+                }],
+            },
+        })
+        .expect("cache the model catalog");
+    application
+        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )))
+        .expect("close the warmed model picker");
+}
+
+fn press_reasoning_cycle(application: &mut Application) -> ApplicationTransition {
+    application
+        .handle_terminal_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL,
+        )))
+        .expect("press Ctrl+T")
+}
+
+fn reasoning_summary(application: &Application) -> String {
+    rendered_application_rows_at(application, 100, 16).join("\n")
+}
+
+fn assert_reasoning_summary(application: &Application, effort: &str) {
+    let summary = reasoning_summary(application);
+    assert_reasoning_summary_text(&summary, effort);
+}
+
+fn assert_reasoning_summary_text(summary: &str, effort: &str) {
+    let expected = format!("codex · Cycling GPT · {effort} · Off");
+    assert!(
+        summary.contains(&expected),
+        "the footer omitted {expected:?}: {summary}"
+    );
+}
+
+#[test]
+fn ctrl_t_dispatches_one_semantic_reasoning_cycle_without_a_slash_name() {
+    assert_eq!(
+        command_for_terminal_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL,
+        ))),
+        Some(CommandId::InvokeSemantic(
+            shaman_tui::SemanticCommandId::ModelOptionReasoningCycle,
+        ))
+    );
+    assert_eq!(
+        shaman_tui::SemanticCommandId::ModelOptionReasoningCycle.as_str(),
+        "model.option.reasoning.cycle"
+    );
+
+    let mut application = Application::default();
+    type_terminal_text(&mut application, "/");
+    let autocomplete = rendered_application_rows_at(&application, 100, 40).join("\n");
+    assert!(autocomplete.contains("/options  Configure model"));
+    assert!(!autocomplete.contains("Cycle reasoning effort"));
+}
+
+#[test]
+fn reasoning_cycle_advances_provider_order_wrapping_through_the_default() {
+    let mut application = Application::default();
+    warm_model_catalog(
+        &mut application,
+        cycling_model(cycling_effort_ladder(), "medium"),
+    );
+
+    // The landing default starts at Medium, so advertised order continues High,
+    // and the explicit default participates as an ordinary choice on the wrap.
+    for (effort, summary) in [("high", "High"), ("low", "Low"), ("medium", "Medium")] {
+        let ApplicationTransition::RememberLandingChoice(LandingChoice::AgentSelection(chosen)) =
+            press_reasoning_cycle(&mut application)
+        else {
+            panic!("each landing choice is remembered as it is made");
+        };
+        assert_eq!(
+            chosen
+                .options
+                .iter()
+                .find(|option| option.id == ModelOptionId::new("reasoning_effort"))
+                .map(|option| &option.value),
+            Some(&ModelOptionValue::Select {
+                choice: ModelOptionChoiceId::new(effort),
+            })
+        );
+        assert_reasoning_summary(&application, summary);
+    }
+}
+
+/// Cycles on the Landing, which changes no choice made there and saves none.
+#[track_caller]
+fn cycles_nothing(application: &mut Application) {
+    let before = application.client_model().landing_agent_selection();
+    application.take_asked_again();
+    assert_eq!(
+        press_reasoning_cycle(application),
+        ApplicationTransition::Continue
+    );
+    assert!(
+        application.take_asked_again().is_empty(),
+        "nothing is saved"
+    );
+    assert_eq!(application.client_model().landing_agent_selection(), before);
+}
+
+#[test]
+fn reasoning_cycle_reports_unavailable_effort_without_mutation() {
+    let mut single = Application::default();
+    warm_model_catalog(
+        &mut single,
+        cycling_model(
+            vec![
+                cycling_choice("medium", "Medium", ModelAvailability::Available),
+                cycling_choice("high", "High", ModelAvailability::Unavailable),
+            ],
+            "medium",
+        ),
+    );
+    cycles_nothing(&mut single);
+    let rows = reasoning_summary(&single);
+    assert!(rows.contains("Cycling GPT has no alternate reasoning effort choice"));
+
+    let mut without = Application::default();
+    let mut model = cycling_model(Vec::new(), "medium");
+    model.options.remove(0);
+    warm_model_catalog(&mut without, model);
+    cycles_nothing(&mut without);
+    assert!(reasoning_summary(&without).contains("Cycling GPT has no reasoning effort option"));
+}
+
+#[test]
+fn reasoning_cycle_without_a_cached_catalog_requests_models_and_reports() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            selected_session_snapshot(SessionId::new(), workspace.path(), cycling_selection("low")),
+        ))
+        .expect("attach selected session");
+
+    assert!(matches!(
+        press_reasoning_cycle(&mut application),
+        ApplicationTransition::ListModels(_)
+    ));
+    assert!(reasoning_summary(&application).contains("No concrete model is loaded yet"));
+    // Nothing is pending, so Session navigation stays available.
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                shaman_tui::SemanticCommandId::SessionList,
+            )))
+            .expect("navigate after the concise report"),
+        ApplicationTransition::ListSessions(_)
+    ));
+}
+
+#[test]
+fn rapid_reasoning_cycles_coalesce_to_one_serialized_latest_selection() {
+    let workspace = workspace_dir();
+    let session_id = SessionId::new();
+    let mut application = Application::new(workspace.path(), Default::default());
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            selected_session_snapshot(session_id, workspace.path(), cycling_selection("low")),
+        ))
+        .expect("attach selected session");
+    warm_model_catalog(
+        &mut application,
+        cycling_model(cycling_effort_ladder(), "medium"),
+    );
+
+    let ApplicationTransition::UpdateAgentSelection {
+        session: first_session,
+        request: first_request,
+    } = press_reasoning_cycle(&mut application)
+    else {
+        panic!("the first cycle should dispatch one selection request");
+    };
+    assert_eq!(first_session.origin, shaman_protocol::Origin::Local);
+    assert_eq!(first_session.session_id, session_id);
+    assert_eq!(first_request.selection, cycling_selection("medium"));
+    assert_reasoning_summary(&application, "Medium");
+
+    // Later presses coalesce while the first request stays in flight.
+    assert_eq!(
+        press_reasoning_cycle(&mut application),
+        ApplicationTransition::Continue
+    );
+    assert_reasoning_summary(&application, "High");
+    assert_eq!(
+        press_reasoning_cycle(&mut application),
+        ApplicationTransition::Continue
+    );
+    assert_reasoning_summary(&application, "Low");
+
+    type_terminal_text(&mut application, "must wait");
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))
+            .expect("block prompt submission while selections settle"),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                shaman_tui::SemanticCommandId::SessionList,
+            )))
+            .expect("block session navigation while selections settle"),
+        ApplicationTransition::Continue
+    );
+
+    // Settling the first request flushes only the coalesced latest selection.
+    let ApplicationTransition::UpdateAgentSelection {
+        session: flushed_session,
+        request: flushed_request,
+    } = application
+        .handle_event(ApplicationEvent::AgentSelectionUpdated {
+            operation_id: first_request.operation_id,
+            selection: cycling_selection("medium"),
+        })
+        .expect("settle the first selection request")
+    else {
+        panic!("settling should flush the coalesced latest selection");
+    };
+    assert_eq!(flushed_session.origin, shaman_protocol::Origin::Local);
+    assert_eq!(flushed_session.session_id, session_id);
+    assert_eq!(flushed_request.selection, cycling_selection("low"));
+    assert_ne!(flushed_request.operation_id, first_request.operation_id);
+    assert_reasoning_summary(&application, "Low");
+
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AgentSelectionUpdated {
+                operation_id: flushed_request.operation_id,
+                selection: cycling_selection("low"),
+            })
+            .expect("settle the coalesced selection"),
+        ApplicationTransition::Continue
+    );
+    assert_reasoning_summary(&application, "Low");
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                shaman_tui::SemanticCommandId::SessionList,
+            )))
+            .expect("navigate once every selection settled"),
+        ApplicationTransition::ListSessions(_)
+    ));
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::SubmitSteer))
+            .expect("submit once every selection settled"),
+        ApplicationTransition::AdmitPrompt { .. }
+    ));
+}
+
+#[test]
+fn stale_selection_results_cannot_overwrite_newer_intent_or_roll_back() {
+    let workspace = workspace_dir();
+    let session_id = SessionId::new();
+    let mut application = Application::new(workspace.path(), Default::default());
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            selected_session_snapshot(session_id, workspace.path(), cycling_selection("low")),
+        ))
+        .expect("attach selected session");
+    warm_model_catalog(
+        &mut application,
+        cycling_model(cycling_effort_ladder(), "medium"),
+    );
+
+    let ApplicationTransition::UpdateAgentSelection {
+        request: first_request,
+        ..
+    } = press_reasoning_cycle(&mut application)
+    else {
+        panic!("the first cycle should dispatch one selection request");
+    };
+    assert_eq!(
+        press_reasoning_cycle(&mut application),
+        ApplicationTransition::Continue
+    );
+    assert_reasoning_summary(&application, "High");
+
+    // Stale settlements for unknown operations change nothing.
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AgentSelectionUpdated {
+                operation_id: AgentSelectionOperationId::new(),
+                selection: cycling_selection("high"),
+            })
+            .expect("ignore a stale success"),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AgentSelectionUpdateFailed {
+                operation_id: AgentSelectionOperationId::new(),
+                error: "stale failure".to_owned(),
+            })
+            .expect("ignore a stale failure"),
+        ApplicationTransition::Continue
+    );
+    let unaffected = reasoning_summary(&application);
+    assert_reasoning_summary_text(&unaffected, "High");
+    assert!(!unaffected.contains("stale failure"));
+
+    // An earlier failure must not roll back the newer queued selection.
+    let ApplicationTransition::UpdateAgentSelection {
+        request: retried_request,
+        ..
+    } = application
+        .handle_event(ApplicationEvent::AgentSelectionUpdateFailed {
+            operation_id: first_request.operation_id,
+            error: "Effort rejected early".to_owned(),
+        })
+        .expect("supersede the early failure")
+    else {
+        panic!("the queued selection should dispatch after the failure");
+    };
+    assert_eq!(retried_request.selection, cycling_selection("high"));
+    let superseded = reasoning_summary(&application);
+    assert_reasoning_summary_text(&superseded, "High");
+    assert!(!superseded.contains("Effort rejected early"));
+
+    // Failing the latest remaining selection reveals the authoritative state.
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AgentSelectionUpdateFailed {
+                operation_id: retried_request.operation_id,
+                error: "Effort rejected".to_owned(),
+            })
+            .expect("fail the latest remaining selection"),
+        ApplicationTransition::Continue
+    );
+    assert!(reasoning_summary(&application).contains("Effort rejected"));
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                shaman_tui::SemanticCommandId::SessionList,
+            )))
+            .expect("navigate after the rollback"),
+        ApplicationTransition::ListSessions(_)
+    ));
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
+                shaman_tui::SemanticCommandId::ModelOptions,
+            )))
+            .expect("reopen rolled-back options"),
+        ApplicationTransition::ListModels(_)
+    ));
+    assert!(
+        rendered_application_rows(&application)
+            .join("\n")
+            .contains("Reasoning · Low")
+    );
+}
+
+#[test]
+fn authoritative_updates_slide_beneath_the_optimistic_overlay_until_settled() {
+    let workspace = workspace_dir();
+    let session_id = SessionId::new();
+    let mut application = Application::new(workspace.path(), Default::default());
+    application
+        .handle_event(ApplicationEvent::SessionAttached(
+            selected_session_snapshot(session_id, workspace.path(), cycling_selection("low")),
+        ))
+        .expect("attach selected session");
+    warm_model_catalog(
+        &mut application,
+        cycling_model(cycling_effort_ladder(), "medium"),
+    );
+
+    let ApplicationTransition::UpdateAgentSelection {
+        request: first_request,
+        ..
+    } = press_reasoning_cycle(&mut application)
+    else {
+        panic!("the first cycle should dispatch one selection request");
+    };
+    assert_eq!(
+        press_reasoning_cycle(&mut application),
+        ApplicationTransition::Continue
+    );
+
+    // Another client's authoritative change lands beneath the local overlay.
+    let mut remote = cycling_selection("low");
+    remote.options[1].value = ModelOptionValue::Toggle { enabled: true };
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::Updated(
+            SessionUpdate {
+                session_id,
+                revision: SessionRevision(2),
+                changes: vec![SessionChange::AgentSelectionChanged { selection: remote }],
+            },
+        )))
+        .expect("apply another client's authoritative selection");
+    let overlaid = reasoning_summary(&application);
+    assert_reasoning_summary_text(&overlaid, "High");
+    assert!(!overlaid.contains("codex · Cycling GPT · High · On"));
+
+    let ApplicationTransition::UpdateAgentSelection {
+        request: flushed_request,
+        ..
+    } = application
+        .handle_event(ApplicationEvent::AgentSelectionUpdated {
+            operation_id: first_request.operation_id,
+            selection: cycling_selection("medium"),
+        })
+        .expect("settle the first selection request")
+    else {
+        panic!("settling should flush the coalesced latest selection");
+    };
+    assert_eq!(flushed_request.selection, cycling_selection("high"));
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AgentSelectionUpdated {
+                operation_id: flushed_request.operation_id,
+                selection: cycling_selection("high"),
+            })
+            .expect("settle the coalesced selection"),
+        ApplicationTransition::Continue
+    );
+    assert_reasoning_summary(&application, "High");
+
+    // Once local work settles, server acceptance order is authoritative.
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::Updated(
+            SessionUpdate {
+                session_id,
+                revision: SessionRevision(3),
+                changes: vec![SessionChange::AgentSelectionChanged {
+                    selection: cycling_selection("medium"),
+                }],
+            },
+        )))
+        .expect("apply the first accepted selection");
+    assert_reasoning_summary(&application, "Medium");
+    application
+        .handle_event(ApplicationEvent::Session(SessionEvent::Updated(
+            SessionUpdate {
+                session_id,
+                revision: SessionRevision(4),
+                changes: vec![SessionChange::AgentSelectionChanged {
+                    selection: cycling_selection("high"),
+                }],
+            },
+        )))
+        .expect("apply the last accepted selection");
+    assert_reasoning_summary(&application, "High");
+}

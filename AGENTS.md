@@ -33,6 +33,10 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   `cargo nextest run --locked --test integration -E 'test(/^session::/)'` (thin-client integration). Using `--test <target>`
   in place of `--tests` builds only that test binary (a nextest `-E` filter alone still builds every test binary) while
   keeping the exact feature set of the full suite.
+- Test what the TUI draws and does by itself in `crates/shaman-tui/tests/tui_local`, run with `cargo nextest run --locked
+  --test tui_local`: it builds no Server, so an edit to the TUI is tested in seconds. A TUI test that starts a Server goes
+  in `tests/tui_served`, part of the root package's `integration_tui`. `tests/support/drawn.rs` is shared by both, so it
+  names nothing of the root package.
 - Passing `-p <crate>` (such as `cargo nextest run --locked --tests -p shaman-tui` for TUI unit tests) scopes feature
   unification to that crate and drops workspace features (`getrandom/std`, `schema`, `test-support`), which changes `ring`
   and recompiles the TLS, HTTP, and `shaman-*` stack. Repeat the same `-p <crate>` loop while iterating on that crate,
