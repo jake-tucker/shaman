@@ -54,20 +54,11 @@ tracing = "0.1"
 uniffi = { version = "=0.32.2", default-features = false }
 
 [dev-dependencies]
-# A real Serving Server in process, which the core pairs with in its tests.
-shaman-server = { path = "../shaman-server" }
-# Marks the integration test binary as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
-# executable without hashing the whole of it.
-shaman-build-id = { path = "../shaman-build-id" }
 # A signer whose key the test holds apart from it, as the app holds a phone's.
 shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
-# A real Relay in process, which a phone and a Serving Server log in at and are joined through.
-shaman-relay = { path = "../shaman-relay" }
 # `testing::ScriptedTransport`, which a listing is asked for over where no Server answers.
 shaman-client = { path = "../shaman-client", features = ["test-support"] }
 # `Session::for_tests`, which the listing's tests build what a Remote answers from.
 shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
-# What a test's Sidekick calls the Broker's Tools by, as an Agent's harness does.
-reqwest = { version = "0.12.23", default-features = false, features = ["json"] }
 tempfile = "3.21.0"
 tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }

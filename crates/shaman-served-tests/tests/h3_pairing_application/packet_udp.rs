@@ -785,7 +785,6 @@ async fn transitions(mut sub: Subscription<'_>, _linux_mtu: bool) {
                 // A replacement has dropped the original observer already.
                 s.retired.notified().await;
                 if _linux_mtu {
-                    #[cfg(feature = "test-support")]
                     super::nat_lab::reject_oversized_return(serve, sub.fixture.udp.unwrap()).await;
                 } else {
                     s.short_return.store(true, Ordering::Relaxed);
@@ -873,7 +872,6 @@ async fn app_open_after_udp_retirement_requests_fresh_reflection_on_the_same_rel
     automatic_udp(None, check_resume).await;
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipv6_punch_keeps_the_reflected_tuple_and_wildcard_listener() {
     if std::net::UdpSocket::bind("[::1]:0").is_ok()
@@ -887,7 +885,6 @@ async fn ipv6_punch_keeps_the_reflected_tuple_and_wildcard_listener() {
     }
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ipv4_punch_over_websocket_started_client_promotes_to_punched_direct() {
     shaman_pairing::traversal::enable_history();
@@ -906,11 +903,9 @@ struct AutomaticPair<'a> {
     outgoing: PacketPath,
     serving: PacketRoutes,
     udp: shaman_pairing::relay::PacketCarrier,
-    #[cfg(feature = "test-support")]
     endpoints: Option<(SocketAddr, SocketAddr)>,
 }
 
-#[cfg(feature = "test-support")]
 fn attach_v6(routes: &PacketRoutes) -> SocketAddr {
     let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
     let port = socket.local_addr().unwrap().port();
@@ -922,7 +917,6 @@ fn attach_v6(routes: &PacketRoutes) -> SocketAddr {
     (std::net::Ipv6Addr::LOCALHOST, port).into()
 }
 
-#[cfg(feature = "test-support")]
 fn attach_v4_client(routes: &PacketRoutes) -> SocketAddr {
     let socket = std::net::UdpSocket::bind(loopback_v4()).unwrap();
     let addr = socket.local_addr().unwrap();
@@ -933,7 +927,6 @@ fn attach_v4_client(routes: &PacketRoutes) -> SocketAddr {
     addr
 }
 
-#[cfg(feature = "test-support")]
 fn attach_dual_stack_or_v4_server(routes: &PacketRoutes) -> SocketAddr {
     let socket = std::net::UdpSocket::bind("[::]:0")
         .ok()
@@ -952,19 +945,14 @@ fn attach_dual_stack_or_v4_server(routes: &PacketRoutes) -> SocketAddr {
 #[derive(Clone, Copy)]
 enum AutomaticMode {
     Default,
-    #[cfg(feature = "test-support")]
     Ipv6(SocketAddr),
-    #[cfg(feature = "test-support")]
     Ipv4Detached,
 }
 
 async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(AutomaticPair<'_>)) {
     let mode = match relay {
         None => AutomaticMode::Default,
-        #[cfg(feature = "test-support")]
         Some(addr) => AutomaticMode::Ipv6(addr),
-        #[cfg(not(feature = "test-support"))]
-        Some(_) => AutomaticMode::Default,
     };
     automatic_udp_with_mode(mode, check).await;
 }
@@ -972,9 +960,7 @@ async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(Automa
 async fn automatic_udp_with_mode(mode: AutomaticMode, check: impl AsyncFnOnce(AutomaticPair<'_>)) {
     let relay = match mode {
         AutomaticMode::Default => None,
-        #[cfg(feature = "test-support")]
         AutomaticMode::Ipv6(addr) => Some(addr),
-        #[cfg(feature = "test-support")]
         AutomaticMode::Ipv4Detached => None,
     };
     timeout(TEST_TIMEOUT, async {
@@ -1020,7 +1006,6 @@ async fn automatic_udp_with_mode(mode: AutomaticMode, check: impl AsyncFnOnce(Au
                 .attach_listener(std::net::UdpSocket::bind(loopback_v4()).unwrap())
                 .unwrap();
         }
-        #[cfg(feature = "test-support")]
         let endpoints = match mode {
             AutomaticMode::Default => None,
             AutomaticMode::Ipv6(_) => Some((attach_v6(&calling), attach_v6(&serving))),
@@ -1069,7 +1054,6 @@ async fn automatic_udp_with_mode(mode: AutomaticMode, check: impl AsyncFnOnce(Au
             outgoing,
             serving,
             udp,
-            #[cfg(feature = "test-support")]
             endpoints,
         })
         .await;
@@ -1083,7 +1067,6 @@ async fn automatic_udp_with_mode(mode: AutomaticMode, check: impl AsyncFnOnce(Au
     .unwrap_or_else(|_| panic!("{}", shaman_pairing::traversal::history()));
 }
 
-#[cfg(feature = "test-support")]
 async fn check_ipv6(pair: AutomaticPair<'_>) {
     let AutomaticPair {
         harness,
@@ -1181,7 +1164,6 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
     assert_eq!(tuple, noq::FourTuple::new(server_addr, Some(local.ip())));
 }
 
-#[cfg(feature = "test-support")]
 async fn check_ipv4_detached(pair: AutomaticPair<'_>) {
     let AutomaticPair {
         harness,
@@ -1324,7 +1306,6 @@ async fn check_withdrawal(pair: AutomaticPair<'_>) {
     let server_paths = incoming.server().unwrap();
     let serving_udp = server_paths.relay_udp(incoming.route().owner).unwrap();
     assert!(*serving_udp.borrow());
-    #[cfg(feature = "test-support")]
     let mut updates = {
         use shaman_pairing::{TransportFeature::DirectProbes, probes::PATH};
         let H3UpdatesOpenOutcome::Stream(mut updates) = conn.open_updates().await.unwrap() else {
@@ -1379,7 +1360,6 @@ async fn check_withdrawal(pair: AutomaticPair<'_>) {
         !*serving_udp.borrow(),
         "detach synchronously retires the shared leg"
     );
-    #[cfg(feature = "test-support")]
     assert!(
         !timeout(Duration::from_secs(2), updates.next())
             .await

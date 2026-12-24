@@ -6,8 +6,9 @@
 //! Uses synthetic identities, synthetic provider fixtures, injectable
 //! millisecond-scale timers, and anonymous evidence only.
 
+#[path = "../../../shaman-quic/tests/common/mod.rs"]
 mod common;
-#[path = "common/packet_fixture.rs"]
+#[path = "../../../shaman-quic/tests/common/packet_fixture.rs"]
 mod packet_fixture;
 
 use std::{
@@ -3877,14 +3878,7 @@ async fn http2_and_http3_attribution_parity_forged_headers_and_sidekick_gating()
     harness.shutdown().await;
 }
 
-#[cfg(feature = "test-support")]
-#[path = "common/nat_lab.rs"]
 mod nat_lab;
-
-#[path = "common/packet_application.rs"]
 mod packet_application;
-
-#[path = "common/packet_replacement.rs"]
 mod packet_replacement;
-#[path = "common/packet_udp.rs"]
 mod packet_udp;

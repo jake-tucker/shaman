@@ -1,7 +1,7 @@
 //! The frame for each state an open Session's foot draws: the bar Working
 //! and Monitoring, the composer steering, queuing and Unreachable, and the
 //! Prompts queued and being sent, and the Intervention presented or waiting
-//! behind "Review". A real Serving Server is read in `tests/integration/session.rs`.
+//! behind "Review". A real Serving Server is read in `shaman-served-tests`'s `tests/thin_client/session.rs`.
 
 use shaman_protocol::{
     Activity, ActivityId, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, Prompt,

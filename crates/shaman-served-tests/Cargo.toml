@@ -1,0 +1,59 @@
+[package]
+name = "shaman-served-tests"
+# Never published; it holds tests alone.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# What the crates a Client is built from do against a real Server in the test's own process. Cargo gives a crate's
+# dev-dependencies to every test it has, so were the Server a dev-dependency of those crates, a unit test of theirs that
+# never starts one would wait for it to be compiled. The tests that start one are here instead, a target for each crate
+# they test but `shaman-quic`, which has two.
+
+[dev-dependencies]
+# A real Server in process, and a real Relay a Server and a phone log in at and are joined through.
+shaman-server = { path = "../shaman-server" }
+shaman-relay = { path = "../shaman-relay", features = ["test-support"] }
+# What is tested against them.
+shaman-client-runtime = { path = "../shaman-client-runtime" }
+shaman-quic = { path = "../shaman-quic", features = ["test-support"] }
+shaman-thin-client = { path = "../shaman-thin-client", features = ["test-support"] }
+# Marks the test binaries as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
+# executable without hashing the whole of it.
+shaman-build-id = { path = "../shaman-build-id" }
+shaman-client = { path = "../shaman-client", features = ["test-support"] }
+shaman-client-model = { path = "../shaman-client-model" }
+shaman-icons = { path = "../shaman-icons" }
+shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
+shaman-invite = { path = "../shaman-invite" }
+# A signer whose key the test holds apart from it, as the app holds a phone's.
+shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
+shaman-protocol = { path = "../shaman-protocol", features = ["test-support"] }
+shaman-relay-protocol = { path = "../shaman-relay-protocol" }
+shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
+anyhow = "1.0.99"
+async-trait = "0.1"
+# What the fake GitHub Shaman's own suites share is served with, and what it digests a Git LFS object by.
+axum = "0.8.4"
+ring = "0.17.14"
+base64 = "0.22.1"
+bytes = "1.12.1"
+futures-util = "0.3.31"
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.11.0", features = ["client", "http2"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+noq = { version = "=1.7.0", default-features = false, features = ["runtime-tokio", "ring", "bloom"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+# What a test's Sidekick calls the Broker's Tools by, as an Agent's harness does.
+reqwest = { version = "0.12.23", default-features = false, features = ["json"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1.0.143"
+socket2 = "0.6.5"
+tempfile = "3.21.0"
+tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
+tower-service = "0.3.3"
+tracing = "0.1"
+uuid = { version = "1.18.1", features = ["v4"] }

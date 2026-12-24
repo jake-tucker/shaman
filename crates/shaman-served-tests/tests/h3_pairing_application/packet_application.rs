@@ -11,7 +11,6 @@ async fn packet_pairing_enrolment_health_and_stream_handoff() {
     .unwrap();
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_shutdown() {
     shaman_pairing::traversal::enable_history();
@@ -35,10 +34,9 @@ async fn relay_start_retries_on_network_change_then_obeys_viewing_and_serving_sh
     }
 }
 
-#[cfg(feature = "test-support")]
 use super::nat_lab;
 
-#[cfg(all(feature = "test-support", any(target_os = "linux", windows)))]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires unprivileged Linux user namespaces, nftables and netem (WSL on Windows)"]
 async fn linux_nat_stream_handoffs() {
@@ -82,15 +80,12 @@ async fn linux_nat_stream_handoffs() {
 #[derive(Clone, Copy, PartialEq)]
 enum PacketCase {
     Handoff,
-    #[cfg(feature = "test-support")]
     Retry,
     Denied,
     Exchange,
-    #[cfg(feature = "test-support")]
     Superseded,
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_traversal_stops_when_client_policy_denies_the_answer() {
     timeout(TEST_TIMEOUT, packet_application(PacketCase::Denied, None))
@@ -98,7 +93,6 @@ async fn relay_traversal_stops_when_client_policy_denies_the_answer() {
         .unwrap();
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_traversal_retries_transient_http_failures_with_fresh_offers() {
     timeout(TEST_TIMEOUT, packet_application(PacketCase::Exchange, None))
@@ -106,7 +100,6 @@ async fn relay_traversal_retries_transient_http_failures_with_fresh_offers() {
         .unwrap();
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_traversal_reassesses_supersession_immediately_only_once() {
     timeout(
@@ -359,7 +352,6 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         .await
         .unwrap();
     assert_eq!(health.protocol_version, PROTOCOL_VERSION);
-    #[cfg(feature = "test-support")]
     if case != PacketCase::Handoff {
         use shaman_pairing::{CustomCarrier, PacketDemand, TransportFeature, TransportSupport};
         use shaman_quic::packet::shared::probes::ProbeTimings;
@@ -1079,7 +1071,6 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
     assert_eq!(carrier.kind(), shaman_pairing::CarrierKind::Http3DirectQuic);
     checkpoint("returned-direct", available).await;
 
-    #[cfg(feature = "test-support")]
     let (_dispatch, probe_owner, reflection) = {
         use shaman_pairing::{TransportFeature, TransportSupport};
         use shaman_quic::packet::shared::{Port, probes::ProbeTimings};
@@ -1278,7 +1269,6 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         .find(|r| r.owner.is_relay() && r.is_validated_permitted_survivor())
         .unwrap();
     let path = route.path_id;
-    #[cfg(feature = "test-support")]
     {
         assert!(server.primary().borrow().is_punched_direct());
         assert!(
@@ -1304,7 +1294,6 @@ async fn packet_application(case: PacketCase, _network: Option<(&str, bool)>) {
         }
     }
     assert_eq!(server.snapshot().await.unwrap().active_primary, Some(path));
-    #[cfg(feature = "test-support")]
     {
         assert!(server.probe_owner().is_none());
         let request = shaman_pairing::probes::ProbeOffer {
@@ -1430,7 +1419,6 @@ async fn check_traversal_demand(
     report(1);
     let (tx, mut attempts) = tokio::sync::mpsc::channel(4);
     let cooldown = Duration::from_millis(200);
-    #[cfg(feature = "test-support")]
     let reflect = || {
         let evidence = _port
             .test_reflection("192.0.2.5:4001".parse().unwrap(), std::time::Instant::now())
@@ -1440,7 +1428,6 @@ async fn check_traversal_demand(
             .record_test_reflection(evidence)
             .unwrap();
     };
-    #[cfg(feature = "test-support")]
     reflect();
     assert_eq!(
         ProbeTimings::default().punch_retry,
@@ -1475,7 +1462,6 @@ async fn check_traversal_demand(
         timeout(cooldown * 3, attempts.recv()).await.unwrap(),
         Some(1)
     );
-    #[cfg(feature = "test-support")]
     {
         // A stale ready flag must not skip the delay, even on resubscription.
         assert!(timeout(quiet, attempts.recv()).await.is_err());

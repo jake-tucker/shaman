@@ -36,24 +36,15 @@ tokio = { version = "1.47.1", default-features = false, features = ["rt", "sync"
 tower-service = "0.3.3"
 
 [dev-dependencies]
-shaman-thin-client = { path = "../shaman-thin-client", features = ["test-support"] }
 shaman-relay = { path = "../shaman-relay", features = ["test-support"] }
 axum = "0.8.4"
-hyper = { version = "1.11.0", features = ["client", "http2"] }
-hyper-util = { version = "0.1.20", features = ["tokio"] }
 # Enables `noq-proto`'s stock `rustls` adapter in tests alone so regression tests can reproduce
 # both stock QUIC configuration failures directly alongside Shaman's production TLS boundary.
 noq-proto = { version = "=1.7.0", default-features = false, features = ["rustls-ring", "bloom"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
-reqwest = { version = "0.12.23", default-features = false, features = ["json"] }
-# Mounts Shaman's exact real Axum/Tower pairing application, local Session API,
-# posture ceilings, administration guards, and HTTP/2 Serving listener in isolated
-# HTTP/3 integration tests without pulling any QUIC crates into shipping builds (#1185).
-shaman-server = { path = "../shaman-server" }
 shaman-identity = { path = "../shaman-identity", features = ["test-support"] }
 shaman-pairing = { path = "../shaman-pairing", features = ["test-support"] }
 shaman-tls = { path = "../shaman-tls", features = ["test-support"] }
 tempfile = "3.21.0"
 tokio = { version = "1.47.1", features = ["macros", "net", "process", "io-util", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
-uuid = { version = "1.18.1", features = ["v4"] }

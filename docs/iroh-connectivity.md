@@ -35,7 +35,7 @@ Three operations can look identical in the UI. [One relay leg can switch from UD
 
 ## Where the designs diverge
 
-iroh races addresses inside a single QUIC handshake. Shaman races ways to reach the application, including transports that cannot share a QUIC handshake. The [queue pressure test](../crates/shaman-quic/tests/common/packet_replacement.rs) reserves every transmit slot on a live relay leg and waits for a rejected QUIC packet. An authenticated direct connection on that same endpoint completed in all 20 runs while the queue remained full.
+iroh races addresses inside a single QUIC handshake. Shaman races ways to reach the application, including transports that cannot share a QUIC handshake. The [queue pressure test](../crates/shaman-served-tests/tests/h3_pairing_application/packet_replacement.rs) reserves every transmit slot on a live relay leg and waits for a rejected QUIC packet. An authenticated direct connection on that same endpoint completed in all 20 runs while the queue remained full.
 
 The two projects also put traversal at different layers. iroh uses noq’s extension. Shaman exchanges candidates inside an [enrolled pairing](adr/0122-forward-quic-packets-and-help-peers-open-a-direct-path.md), where listener state, proxy rules, network generation and the lifetime of each offer are already available. Before moving that exchange down into QUIC, we would need to show that those checks still apply to every outgoing probe and that closing the listener cuts existing punched paths. I would keep the current exchange unless that work delivers a measured improvement.
 
@@ -71,7 +71,7 @@ First count how often two healthy direct paths actually coexist. If rare, skip t
 
 A phone can keep its IP and receive data while outbound UDP disappears. No interface event is required. Experiment 1 cannot be expected to fix this. The [Phase 4 fixture](validation/phase-4-udp-traversal.md#L145-L163) measured p95 of **1,025 ms to output** and **1,051 ms to control** under silent outbound loss, against a [provisional 500 ms investigation threshold](validation/phase-4-udp-traversal.md#L223). These are historical figures. Later changes including `754690aee` added [bounded recovery and explicit return-path coordination](../crates/shaman-relay-protocol/unstable-3.md#L206-L224).
 
-Repeat the [one-way loss and quiet receiver cases](../crates/shaman-quic/tests/common/packet_udp.rs) on current code before tuning timers. Separate time to detect the miss, time to change each leg and time to deliver the next application update. Vary the cut relative to the 500 ms check interval. Report idle check traffic too. [iroh’s path event stream](https://github.com/n0-computer/iroh/blob/395220b7901c9457534049d3f16dc75652155199/iroh/src/endpoint/connection.rs#L1200-L1232) is a useful model for correlating transitions with measurements.
+Repeat the [one-way loss and quiet receiver cases](../crates/shaman-served-tests/tests/h3_pairing_application/packet_udp.rs) on current code before tuning timers. Separate time to detect the miss, time to change each leg and time to deliver the next application update. Vary the cut relative to the 500 ms check interval. Report idle check traffic too. [iroh’s path event stream](https://github.com/n0-computer/iroh/blob/395220b7901c9457534049d3f16dc75652155199/iroh/src/endpoint/connection.rs#L1200-L1232) is a useful model for correlating transitions with measurements.
 
 ## What to leave alone
 
@@ -116,9 +116,9 @@ The counts use 20 runs per fixture. A run counts once if the pair ever appeared.
 
 ## Local results for silent loss
 
-The [ordinary regression](../crates/shaman-quic/tests/common/packet_udp.rs) uses a shortened 260 ms interval. Twenty runs on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. That timing cannot be compared directly with the production interval below.
+The [ordinary regression](../crates/shaman-served-tests/tests/h3_pairing_application/packet_udp.rs) uses a shortened 260 ms interval. Twenty runs on the unchanged `18b60dfd5` build measured p95 of 26 ms to output and 920 ms to control during active one-way loss. That timing cannot be compared directly with the production interval below.
 
-The [manual profile](../crates/shaman-quic/tests/common/packet_loss.rs) uses 500 ms checks, a 2 s size recheck and two UDP legs on one authenticated HTTP/3 connection. It cuts one direction without a network notification. For each row, the table gives nearest-rank p95 milliseconds **from the cut** across 20 runs at each of four offsets on macOS arm64. The first loss column measures the first dropped check. Local switch records when the affected leg stops sending over UDP. Confirmation records when the relay acknowledges the request to send replies over WebSocket.
+The [manual profile](../crates/shaman-served-tests/tests/h3_pairing_application/packet_loss.rs) uses 500 ms checks, a 2 s size recheck and two UDP legs on one authenticated HTTP/3 connection. It cuts one direction without a network notification. For each row, the table gives nearest-rank p95 milliseconds **from the cut** across 20 runs at each of four offsets on macOS arm64. The first loss column measures the first dropped check. Local switch records when the affected leg stops sending over UDP. Confirmation records when the relay acknowledges the request to send replies over WebSocket.
 
 | Loss, 80 samples each | First lost check | Detected | Local switch | Relay confirmed | Live output | Control |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -142,7 +142,7 @@ Run `cargo nextest run --locked --test h3_pairing_application --run-ignored only
 
 An isolated build of `136360c40` on macOS arm64 tried four actions at the [relay reply](../crates/shaman-relay-protocol/unstable-3.md#L217-L224). That reply acknowledges the request for framed returns. Older relays can echo the request without acting on it. Only the peer can acknowledge a QUIC packet. All runs used one QUIC path on loopback. They do not measure other paths sharing the connection, internet latency or mobile networks.
 
-Each trial kept [one authenticated HTTP/3 connection](../crates/shaman-quic/tests/common/packet_udp.rs#L589-L721) open. The active cases used the manual profile’s requests and offsets, rotating the order of the methods. The two extra cases cut server sends at 0 and 250 ms, ten trials per offset, without a concurrent health request. The last case discarded the first outgoing QUIC datagram after the relay reply, before the WebSocket queue. Each cell gives nearest-rank p95 **milliseconds from the relay reply**, calculated from individual waits.
+Each trial kept [one authenticated HTTP/3 connection](../crates/shaman-served-tests/tests/h3_pairing_application/packet_udp.rs#L589-L721) open. The active cases used the manual profile’s requests and offsets, rotating the order of the methods. The two extra cases cut server sends at 0 and 250 ms, ten trials per offset, without a concurrent health request. The last case discarded the first outgoing QUIC datagram after the relay reply, before the WebSocket queue. Each cell gives nearest-rank p95 **milliseconds from the relay reply**, calculated from individual waits.
 
 | Loss and outcome | Trials per action | No signal | [Path ping](../patches/noq/src/path.rs#L323-L327) | [Network change](../patches/noq-proto/src/connection/mod.rs#L6696-L6838) | Guarded probe |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -179,7 +179,7 @@ A full congestion window or another lost packet can still leave the sender waiti
 
 On macOS arm64, the sender probe cut about 800 ms from p95 recovery during active one-way UDP loss. **Detection still took about one second at p95**, above the 500 ms investigation threshold.
 
-The [manual profile](../crates/shaman-quic/tests/common/packet_loss.rs) compared `a768ae655` with the implementation in `9f2591052`. The two debug builds ran in pairs with alternating launch order. Each used a single QUIC path, a loopback relay and one authenticated HTTP/3 subscription. Each row covers 80 trials per build, 20 at each of the four offsets above. The times are nearest-rank p95 milliseconds. Each wait from the relay reply was measured within its own trial.
+The [manual profile](../crates/shaman-served-tests/tests/h3_pairing_application/packet_loss.rs) compared `a768ae655` with the implementation in `9f2591052`. The two debug builds ran in pairs with alternating launch order. Each used a single QUIC path, a loopback relay and one authenticated HTTP/3 subscription. Each row covers 80 trials per build, 20 at each of the four offsets above. The times are nearest-rank p95 milliseconds. Each wait from the relay reply was measured within its own trial.
 
 | Loss and outcome | From cut before | From cut with probe | From relay reply before | From relay reply with probe |
 | --- | ---: | ---: | ---: | ---: |

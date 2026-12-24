@@ -6,7 +6,7 @@
 //! Prompt, and stay in it when its Server is replaced.
 
 /// The fake GitHub Shaman's own suites drive its Forge transport with.
-#[path = "../../../tests/support/fake_github.rs"]
+#[path = "../../../../tests/support/fake_github.rs"]
 #[allow(dead_code)]
 mod fake_github;
 mod support;

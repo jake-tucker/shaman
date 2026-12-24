@@ -1,6 +1,6 @@
 //! How the listing reads what each Remote answered: the merge, the order,
 //! the split into the active and the shelf, and every word and glyph a row
-//! carries. A real Serving Server is read in `tests/integration/listing.rs`.
+//! carries. A real Serving Server is read in `shaman-served-tests`'s `tests/thin_client/listing.rs`.
 
 use std::{
     path::{Path, PathBuf},

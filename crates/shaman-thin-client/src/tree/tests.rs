@@ -1,7 +1,7 @@
 //! The tree's sheet in the Subagents Section's order and words, what an open
 //! Session's frame takes from it, where a Subagent can be stopped alone, and
 //! that a tree is read in one stream for as long as any Session of it is
-//! open. A real Serving Server is read in `tests/integration/subagents.rs`.
+//! open. A real Serving Server is read in `shaman-served-tests`'s `tests/thin_client/subagents.rs`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 

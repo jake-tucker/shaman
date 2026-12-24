@@ -1,7 +1,7 @@
 //! How a Session's Transcript reads as a conversation: each Turn's work
 //! behind one card, what a Turn Fold keeps outside standing outside it, and
 //! every word a card, a bubble and a Compaction carry. A real Serving Server
-//! is read in `tests/integration/session.rs`.
+//! is read in `shaman-served-tests`'s `tests/thin_client/session.rs`.
 
 use std::path::PathBuf;
 

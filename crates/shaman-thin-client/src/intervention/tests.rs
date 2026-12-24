@@ -1,6 +1,6 @@
 //! Which of a Session's own Interventions presents itself, and what an
 //! Approval's sheet says of each kind of thing asked. A real Serving Server
-//! raises one in `tests/integration/session.rs`.
+//! raises one in `shaman-served-tests`'s `tests/thin_client/session.rs`.
 
 use std::path::PathBuf;
 

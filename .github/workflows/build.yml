@@ -386,13 +386,13 @@ jobs:
       # enrolment (`h3_pairing_application`), path exhaustion & both multipath schedulers
       # (`multipath_coordination`), direct UDP/racing (`direct_udp_and_racing`, `direct_quic_racing`),
       # subscription recovery & single-publisher fencing (`connection_recovery`), and thin-client
-      # recovery + uncertain-prompt duplicate safety (`shaman-thin-client` `recovery::` / `drafts::`)
+      # recovery + uncertain-prompt duplicate safety (`shaman-served-tests` `thin_client` `recovery::` / `drafts::`)
       # (#1180-#1191).
       - name: Verify Phase 2 direct HTTP/3, multipath, recovery, and thin-client regressions
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: |
           cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E '(package(shaman-quic) & (binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation) | binary(h3_pairing_application) | binary(multipath_coordination) | binary(direct_udp_and_racing))) | (package(shaman-pairing) & (binary(connection_recovery) | binary(direct_quic_racing))) | (package(shaman-thin-client) & binary(integration) & (test(/^recovery::/) | test(/^drafts::/)))'
+            -E '(package(shaman-quic) & (binary(stock_failures_and_validation) | binary(security_and_facts) | binary(strategy_suite_matrix) | binary(suspended_signing_and_admission) | binary(pre_validation_budget_and_loss) | binary(h3_streams_and_cancellation) | binary(multipath_coordination))) | (package(shaman-served-tests) & (binary(h3_pairing_application) | binary(direct_udp_and_racing))) | (package(shaman-pairing) & (binary(connection_recovery) | binary(direct_quic_racing))) | (package(shaman-served-tests) & binary(thin_client) & (test(/^recovery::/) | test(/^drafts::/)))'
 
       - name: Run repeatable Phase 2 direct HTTP/3 verification and seeded simulation harness
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}

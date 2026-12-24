@@ -30,7 +30,7 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   graph: run binaries, examples, and integration tests from the workspace root with `--bin <name>`, `--example <name>`,
   or `--test <target>` **without `-p`**, e.g. `cargo run --locked --bin shaman-pairing-wire -- check`,
   `cargo nextest run --locked --test integration_forge -E 'test(/^issues_integration::/)'`, or
-  `cargo nextest run --locked --test integration -E 'test(/^session::/)'` (thin-client integration). Using `--test <target>`
+  `cargo nextest run --locked --test thin_client -E 'test(/^session::/)'` (the thin client against a Server). Using `--test <target>`
   in place of `--tests` builds only that test binary (a nextest `-E` filter alone still builds every test binary) while
   keeping the exact feature set of the full suite.
 - The root package is the `shaman` executable, its test stub and the end-to-end tests, and holds no library. The Server,
@@ -41,6 +41,9 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   --test tui_local`: it builds no Server, so an edit to the TUI is tested in seconds. A TUI test that starts a Server goes
   in `tests/tui_served`, part of the root package's `integration_tui`. `tests/support/drawn.rs` is shared by both, so it
   names nothing of the root package.
+- `shaman-client-runtime`, `shaman-quic` and `shaman-thin-client` never depend on `shaman-server`, not as a
+  dev-dependency either, so their tests build without it. A test of theirs that starts a Server goes in
+  `crates/shaman-served-tests`.
 - Passing `-p <crate>` (such as `cargo nextest run --locked --tests -p shaman-tui` for TUI unit tests) scopes feature
   unification to that crate and drops workspace features (`getrandom/std`, `schema`, `test-support`), which changes `ring`
   and recompiles the TLS, HTTP, and `shaman-*` stack. Repeat the same `-p <crate>` loop while iterating on that crate,
