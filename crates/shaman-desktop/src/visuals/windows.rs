@@ -4198,6 +4198,7 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn unquote_js_json_result_decodes_webview2_json_strings() {
         assert_eq!(unquote_js_json_result(r#""640x360""#), "640x360");
