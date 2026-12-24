@@ -199,6 +199,10 @@ impl Drop for SharedSockets {
 }
 
 impl Binding {
+    pub(super) fn is_ipv4(&self) -> bool {
+        self.local.is_ipv4()
+    }
+
     pub(super) fn supports_addr(&self, addr: SocketAddr) -> bool {
         self.dual_stack || self.local.is_ipv4() == addr.ip().to_canonical().is_ipv4()
     }
@@ -333,12 +337,11 @@ impl Binding {
         send: impl FnOnce() -> Poll<io::Result<()>>,
     ) -> Poll<io::Result<()>> {
         let access = self.access.lock().unwrap();
-        if tx
-            .src_ip
-            .is_none_or(|ip| self.local.is_unspecified() || ip == self.local)
-            && access
-                .as_ref()
-                .is_some_and(|a| self.permitted(a, Kind::Quic, tx.destination))
+        if tx.src_ip.is_none_or(|ip| {
+            self.local.is_unspecified() || ip.to_canonical() == self.local.to_canonical()
+        }) && access
+            .as_ref()
+            .is_some_and(|a| self.permitted(a, Kind::Quic, tx.destination))
         {
             send()
         } else {

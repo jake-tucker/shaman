@@ -972,12 +972,26 @@ impl AsyncUdpSocket for Detached {
     ) -> Poll<io::Result<usize>> {
         let mut listener = self.0.lock().unwrap();
         listener.reader = Some(cx.waker().clone());
+        let endpoint_v6 = listener.fixed.is_none_or(|addr| addr.is_ipv6());
         match &mut listener.socket {
             Some(socket) => {
                 let count = std::task::ready!(socket.poll_recv(cx, bufs, meta))?;
-                if let Some(shared) = &listener.shared {
-                    for (buf, m) in bufs.iter_mut().zip(&mut meta[..count]) {
+                for (buf, m) in bufs.iter_mut().zip(&mut meta[..count]) {
+                    if let Some(shared) = &listener.shared {
                         shared.port.binding.receive(buf, m);
+                    }
+                    if endpoint_v6 && m.len > 0 {
+                        if let SocketAddr::V4(v4) = m.addr {
+                            m.addr = SocketAddr::V6(std::net::SocketAddrV6::new(
+                                v4.ip().to_ipv6_mapped(),
+                                v4.port(),
+                                0,
+                                0,
+                            ));
+                        }
+                        if let Some(std::net::IpAddr::V4(v4)) = m.dst_ip {
+                            m.dst_ip = Some(std::net::IpAddr::V6(v4.to_ipv6_mapped()));
+                        }
                     }
                 }
                 Poll::Ready(Ok(count))
@@ -1012,6 +1026,25 @@ impl UdpSender for ListenerSender {
         let Some(socket) = socket else {
             return Poll::Ready(Ok(()));
         };
+        let socket_v4 = shared
+            .as_ref()
+            .map(|s| s.port.binding.is_ipv4())
+            .unwrap_or_else(|| socket.local_addr().is_ok_and(|addr| addr.is_ipv4()));
+        let mapped_tx = if socket_v4 {
+            let destination =
+                SocketAddr::new(tx.destination.ip().to_canonical(), tx.destination.port());
+            let src_ip = tx.src_ip.map(|ip| ip.to_canonical());
+            Some(udp::Transmit {
+                destination,
+                ecn: tx.ecn,
+                contents: tx.contents,
+                segment_size: tx.segment_size,
+                src_ip,
+            })
+        } else {
+            None
+        };
+        let tx = mapped_tx.as_ref().unwrap_or(tx);
         let mut send = || {
             senders
                 .entry(self.1)

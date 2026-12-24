@@ -499,8 +499,14 @@ impl PacketRoutes {
                 );
                 let mut port = shared.port.relay_port().ok()?;
                 #[cfg(any(test, feature = "test-support"))]
-                let sources = shared.test_sources.clone().or(sources);
-                if let Some(sources) = sources.filter(|_| shared.local.ip().is_unspecified()) {
+                let sources = if relay.is_ipv6() {
+                    shared.test_sources.clone().or(sources)
+                } else {
+                    sources
+                };
+                if let Some(sources) =
+                    sources.filter(|_| relay.is_ipv6() && shared.local.ip().is_unspecified())
+                {
                     port.configure_sources(&mut shared.sources, sources);
                 }
                 return Some(Transport::Shared(port));

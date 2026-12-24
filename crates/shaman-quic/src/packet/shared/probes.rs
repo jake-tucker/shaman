@@ -347,21 +347,20 @@ impl Probes {
 
     /// Consume one matching response only on the endpoint that received it.
     pub(crate) fn claim(&mut self, tuple: noq::FourTuple, now: Instant) -> Option<RouteOwner> {
+        let remote = SocketAddr::new(tuple.remote().ip().to_canonical(), tuple.remote().port());
         if self.current(now)
             && let Some(path) = self.running.as_ref().and_then(|attempt| {
                 attempt
                     .paths
                     .iter()
-                    .find(|p| p.remote == tuple.remote() && p.verified)
+                    .find(|p| p.remote == remote && p.verified)
             })
         {
             // A different local destination must neither consume the
             // verified return nor bypass punched-path policy as direct.
-            if self.sockets[path.index]
-                .source
-                .as_ref()
-                .is_some_and(|s| !s.matches_destination(tuple.local_ip()))
-            {
+            if self.sockets[path.index].source.as_ref().is_some_and(|s| {
+                !s.matches_destination(tuple.local_ip().map(|ip| ip.to_canonical()))
+            }) {
                 return None;
             }
             self.cancel();

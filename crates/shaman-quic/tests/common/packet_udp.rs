@@ -887,6 +887,13 @@ async fn ipv6_punch_keeps_the_reflected_tuple_and_wildcard_listener() {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ipv4_punch_over_websocket_started_client_promotes_to_punched_direct() {
+    shaman_pairing::traversal::enable_history();
+    automatic_udp_with_mode(AutomaticMode::Ipv4Detached, check_ipv4_detached).await;
+}
+
 use shaman_pairing::CustomCarrier;
 use shaman_quic::packet::{PacketPath, PacketRoutes};
 
@@ -915,7 +922,61 @@ fn attach_v6(routes: &PacketRoutes) -> SocketAddr {
     (std::net::Ipv6Addr::LOCALHOST, port).into()
 }
 
+#[cfg(feature = "test-support")]
+fn attach_v4_client(routes: &PacketRoutes) -> SocketAddr {
+    let socket = std::net::UdpSocket::bind(loopback_v4()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    routes.attach_listener(socket).unwrap();
+    // Enable loopback reflection acceptance in tests; IPv6 test sources are
+    // never applied to IPv4 sockets.
+    routes.set_test_sources("2001:db8::1".parse().unwrap(), vec![]);
+    addr
+}
+
+#[cfg(feature = "test-support")]
+fn attach_dual_stack_or_v4_server(routes: &PacketRoutes) -> SocketAddr {
+    let socket = std::net::UdpSocket::bind("[::]:0")
+        .ok()
+        .and_then(|s| {
+            let sock_ref = socket2::SockRef::from(&s);
+            let _ = sock_ref.set_only_v6(false);
+            sock_ref.only_v6().ok().filter(|v6| !*v6).map(|_| s)
+        })
+        .unwrap_or_else(|| std::net::UdpSocket::bind(loopback_v4()).unwrap());
+    let port = socket.local_addr().unwrap().port();
+    routes.attach_listener(socket).unwrap();
+    routes.set_test_sources("2001:db8::1".parse().unwrap(), vec![]);
+    (std::net::Ipv4Addr::LOCALHOST, port).into()
+}
+
+#[derive(Clone, Copy)]
+enum AutomaticMode {
+    Default,
+    #[cfg(feature = "test-support")]
+    Ipv6(SocketAddr),
+    #[cfg(feature = "test-support")]
+    Ipv4Detached,
+}
+
 async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(AutomaticPair<'_>)) {
+    let mode = match relay {
+        None => AutomaticMode::Default,
+        #[cfg(feature = "test-support")]
+        Some(addr) => AutomaticMode::Ipv6(addr),
+        #[cfg(not(feature = "test-support"))]
+        Some(_) => AutomaticMode::Default,
+    };
+    automatic_udp_with_mode(mode, check).await;
+}
+
+async fn automatic_udp_with_mode(mode: AutomaticMode, check: impl AsyncFnOnce(AutomaticPair<'_>)) {
+    let relay = match mode {
+        AutomaticMode::Default => None,
+        #[cfg(feature = "test-support")]
+        AutomaticMode::Ipv6(addr) => Some(addr),
+        #[cfg(feature = "test-support")]
+        AutomaticMode::Ipv4Detached => None,
+    };
     timeout(TEST_TIMEOUT, async {
         let harness = RealPairingHarness::start("packet-udp").await;
         let signer = harness.seam.identity_signer().await.unwrap();
@@ -954,13 +1015,20 @@ async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(Automa
         let (server, serving) =
             PacketRoutes::websocket(Some(tls.clone().into_noq_server_config())).unwrap();
 
-        if relay.is_none() {
+        if matches!(mode, AutomaticMode::Default) {
             serving
                 .attach_listener(std::net::UdpSocket::bind(loopback_v4()).unwrap())
                 .unwrap();
         }
         #[cfg(feature = "test-support")]
-        let endpoints = relay.map(|_| (attach_v6(&calling), attach_v6(&serving)));
+        let endpoints = match mode {
+            AutomaticMode::Default => None,
+            AutomaticMode::Ipv6(_) => Some((attach_v6(&calling), attach_v6(&serving))),
+            AutomaticMode::Ipv4Detached => Some((
+                attach_v4_client(&calling),
+                attach_dual_stack_or_v4_server(&serving),
+            )),
+        };
         let (binder, _cut) = harness.seam.multipath_h3_binder();
         let handle = H3PairingServer::start(
             server,
@@ -984,7 +1052,7 @@ async fn automatic_udp(relay: Option<SocketAddr>, check: impl AsyncFnOnce(Automa
             .await
             .unwrap();
 
-        if relay.is_none() {
+        if matches!(mode, AutomaticMode::Default) {
             assert!(
                 !health
                     .transport_support
@@ -1111,6 +1179,48 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
         .network_path()
         .unwrap();
     assert_eq!(tuple, noq::FourTuple::new(server_addr, Some(local.ip())));
+}
+
+#[cfg(feature = "test-support")]
+async fn check_ipv4_detached(pair: AutomaticPair<'_>) {
+    let AutomaticPair {
+        harness,
+        fixture,
+        peer,
+        conn,
+        incoming,
+        outgoing,
+        ..
+    } = pair;
+    let server = incoming.server().unwrap();
+    while !server.can_respond() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let carrier = shaman_quic::DirectH3Carrier::with_test_packet(conn.clone(), outgoing);
+    let observations = shaman_pairing::network_report::NetworkObservations::default();
+    observations.network_changed(1);
+    carrier.set_packet_demand(shaman_pairing::PacketDemand {
+        relay: Some(fixture.address.clone()),
+        ways: super::packet_application::test_joins(peer),
+        server: harness.server_pin,
+        upgrades: true,
+        standby: RelayStandby::Proactive,
+        foreground: true,
+        network: 1,
+        observations: observations.clone(),
+        changes: Arc::new(tokio::sync::watch::Sender::new(0)),
+    });
+    while !carrier.has_validated_backup() || !server.primary().borrow().is_punched_direct() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        conn.check_health().await.unwrap(),
+        H3HealthCheckOutcome::Compatible(_)
+    ));
+    let snapshot = server.snapshot().await.unwrap();
+    let path = snapshot.active_primary.unwrap();
+    let remote = snapshot.routes.iter().find(|r| r.path_id == path).unwrap();
+    assert!(remote.owner.is_punched_direct());
 }
 
 async fn check_resume(pair: AutomaticPair<'_>) {
