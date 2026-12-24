@@ -90,6 +90,20 @@ mod tests {
         Payload { root, shaman }
     }
 
+    /// Where a 64-bit Mach-O header's `reserved` field stands: nothing reads it, so the code still loads as code.
+    const RESERVED: usize = 28;
+
+    /// Where the code for each architecture that `binary` carries begins.
+    fn architectures(binary: &[u8]) -> Vec<usize> {
+        let word = |at: usize| u32::from_be_bytes(binary[at..at + 4].try_into().unwrap()) as usize;
+        const UNIVERSAL: usize = 0xcafe_babe;
+        if word(0) != UNIVERSAL {
+            return vec![0];
+        }
+        // Each architecture's entry is five words, the third of them its offset.
+        (0..word(4)).map(|entry| word(8 + entry * 20 + 8)).collect()
+    }
+
     fn ad_hoc() -> CodeRequirements {
         CodeRequirements {
             bare: "identifier \"ai.shaman.cli\"".to_owned(),
@@ -118,10 +132,13 @@ mod tests {
     fn an_app_whose_carried_shaman_was_changed_is_refused() {
         let directory = tempfile::tempdir().unwrap();
         let payload = fake_app(directory.path());
+        verify(&payload, InstallKind::Desktop, &ad_hoc()).unwrap();
         let mut bytes = std::fs::read(&payload.shaman).unwrap();
-        // A byte of its code, which the signature's hashes cover, rather than of the signature appended after it.
-        let inside = bytes.len() / 3;
-        bytes[inside] ^= 0xff;
+        // A byte of each architecture's code, which its signature's hashes cover, rather than of the signature
+        // appended after it or of the padding between architectures.
+        for start in architectures(&bytes) {
+            bytes[start + RESERVED] ^= 0xff;
+        }
         std::fs::write(&payload.shaman, bytes).unwrap();
         assert!(verify(&payload, InstallKind::Desktop, &ad_hoc()).is_err());
     }
