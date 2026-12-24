@@ -1434,7 +1434,16 @@ async fn exercise_refusal_and_heal(
         UpgradeFirst::Peer => (&peer_api, &server_api),
     };
     assert_relay_state(upgraded, &relay_addr, "logged_in", "during refusal").await?;
-    assert_relay_state(preceding, &relay_addr, "unreachable", "during refusal").await?;
+    // It tries a relay that went away once more, after its backoff, before it
+    // calls it unreachable.
+    wait_for_relay_state(
+        preceding,
+        &relay_addr,
+        "unreachable",
+        "during refusal",
+        timeout,
+    )
+    .await?;
 
     // (3) grants & (4) revocations (revoked peer not resurrected; tombstone intact)
     let peers_after_refusal = read_cli_peers(&server_node)?;
@@ -1692,9 +1701,16 @@ async fn begin_relay_login(api: &LoopbackApi, relay_addr: &str) -> Result<String
         )
         .await
         .context("start relay login")?;
-    let user_code = lead
-        .pointer("/standing/begun/login/user_code")
-        .or_else(|| lead.pointer("/standing/under_way/login/user_code"))
+    let login = lead
+        .pointer("/standing/begun/login")
+        .or_else(|| lead.pointer("/standing/under_way/login"));
+    // A release older than the login's instructions gives its code beside them.
+    let user_code = login
+        .and_then(|login| {
+            login
+                .pointer("/instructions/user_code")
+                .or_else(|| login.get("user_code"))
+        })
         .and_then(Value::as_str)
         .context("relay login lead missing user_code")?;
     Ok(user_code.to_owned())
@@ -1720,16 +1736,23 @@ async fn log_in_node_at_relay(
 }
 
 async fn wait_for_login(api: &LoopbackApi, relay_addr: &str, timeout: Duration) -> Result<()> {
+    wait_for_relay_state(api, relay_addr, "logged_in", "awaiting login", timeout).await
+}
+
+async fn wait_for_relay_state(
+    api: &LoopbackApi,
+    relay_addr: &str,
+    expected: &str,
+    context_label: &str,
+    timeout: Duration,
+) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if assert_relay_state(api, relay_addr, "logged_in", "awaiting login")
-            .await
-            .is_ok()
-        {
+        let Err(unmet) = assert_relay_state(api, relay_addr, expected, context_label).await else {
             return Ok(());
-        }
+        };
         if tokio::time::Instant::now() >= deadline {
-            bail!("timed out waiting for relay login at {relay_addr} to settle");
+            return Err(unmet.context(format!("timed out waiting on the relay at {relay_addr}")));
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
