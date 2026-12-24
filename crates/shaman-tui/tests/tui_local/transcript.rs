@@ -12518,6 +12518,7 @@ fn a_passed_over_message_on_the_model_its_selection_is_named_for_names_no_model(
 fn model_mention_in_a_reply_is_highlighted_and_copies_as_written() {
     let workspace = workspace_dir();
     let mut app = connected_application(workspace.path());
+    pin_release_copy(&mut app);
     let reference = "model:my_provider/org/opus[1m]";
     app.handle_event(ApplicationEvent::SessionAttached(command_run_snapshot(
         SessionId::new(),
