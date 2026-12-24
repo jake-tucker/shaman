@@ -342,7 +342,7 @@ jobs:
           "$dir/cache-tests${{ matrix.exe }}"
 
       # A thin Client links the crates it shares with the Server on iOS, so each is checked here for the device and the
-      # simulator, and joins the list as it leaves the root crate.
+      # simulator, and joins the list as it leaves the Server's.
       - name: Check the shared crates for iOS
         if: runner.os == 'macOS'
         run: |
@@ -416,7 +416,7 @@ jobs:
           SHAMAN_REQUIRE_NATIVE_MDNS: "1"
         run: |
           cargo nextest run --locked --tests --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E '(package(shaman-pairing-wire) & (binary(binary_fixtures) | binary(floor_compatibility))) | (package(shaman-pairing) & (binary(invite_v2) | binary(interactive_v1) | binary(hostname_dial) | binary(pairing_updates) | binary(phase_1_system))) | (package(shaman-thin-client) & test(lan_discovery)) | (package(shaman) & test(/lan_discovery::tests::/))'
+            -E '(package(shaman-pairing-wire) & (binary(binary_fixtures) | binary(floor_compatibility))) | (package(shaman-pairing) & (binary(invite_v2) | binary(interactive_v1) | binary(hostname_dial) | binary(pairing_updates) | binary(phase_1_system))) | (package(shaman-thin-client) & test(lan_discovery)) | (package(shaman-server) & test(/lan_discovery::tests::/))'
 
       - name: Run repeatable Phase 1 system and seeded verification harness
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
@@ -429,7 +429,7 @@ jobs:
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && runner.os == 'Windows' }}
         run: |
           cargo nextest run --locked --lib --no-fail-fast --target "$TARGET" --no-tests=fail \
-            -E 'package(shaman) & (test(windows_dpapi) | test(windows_software_ksp) | test(windows_pq_backend_probe))'
+            -E 'package(shaman-server) & (test(windows_dpapi) | test(windows_software_ksp) | test(windows_pq_backend_probe))'
 
       # The Linux TPM's tests are ignored where they run by default, as they need swtpm on PATH (ADR-0097); each starts an
       # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side. Runs on both

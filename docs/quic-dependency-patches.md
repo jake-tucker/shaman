@@ -261,7 +261,7 @@ Covered in `crates/shaman-quic/tests/suspended_signing_and_admission.rs`, `crate
 - `locally_reset_streams_do_not_leak_noq_stopped_watchers`
 - All tests in `multipath_coordination.rs`
 - `crates/shaman-quic/src/lib.rs` (`performance_tests::quic_path_stats_exposes_real_smoothed_rtt_and_excludes_probe_only_traffic`, `performance_tests::quic_path_remote_address_reports_live_path_socket_and_none_for_unknown_path`)
-- `src/serving/peer_activity.rs` (`incoming_direct_quic_socket_correlates_and_updates_across_handoff`, `#1288`)
+- `crates/shaman-server/src/serving/peer_activity.rs` (`incoming_direct_quic_socket_correlates_and_updates_across_handoff`, `#1288`)
 
 ### Conditions for retiring this patch
 

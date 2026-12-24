@@ -739,7 +739,7 @@ mod tests {
     #[test]
     fn the_dry_run_documented_is_read_as_the_runbook_says() {
         let runbook = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/release-signing.md"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/release-signing.md"),
         )
         .unwrap();
         let dry_run = &runbook[runbook

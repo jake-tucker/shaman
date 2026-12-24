@@ -22,7 +22,7 @@ use crate::provider::{
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/copilot_file_changes"
+    "/../../tests/fixtures/copilot_file_changes"
 );
 
 /// Fields holding JSON-encoded strings inside telemetry, where a Windows workspace path needs

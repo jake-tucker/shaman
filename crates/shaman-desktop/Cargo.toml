@@ -1,6 +1,6 @@
 [package]
 name = "shaman-desktop"
-# The workspace's version, which the root package shares, so the app and the `shaman` it carries name one release.
+# The workspace's version, which the executable shares, so the app and the `shaman` it carries name one release.
 version.workspace = true
 edition = "2024"
 publish = false
@@ -36,7 +36,7 @@ shaman-pairing = { path = "../shaman-pairing" }
 shaman-client-runtime = { path = "../shaman-client-runtime" }
 # The runtime the Server's start runs on, on a thread of its own beside Rune's.
 tokio = { version = "1.47.1", features = ["net", "rt", "sync", "time"] }
-# Resolves the path the app runs from, and its user's temporary directory, as the root package resolves a path,
+# Resolves the path the app runs from, and its user's temporary directory, as the Server resolves a path,
 # naming a Windows path as it was named rather than as a verbatim `\\?\` one.
 dunce = "1.0.5"
 # Logs the shell environment read's outcome, timing, exit status and stderr head (never a value).
@@ -85,8 +85,10 @@ shaman-relay = { path = "../shaman-relay" }
 # Present a real terminal frame alongside the desktop when racing notice claims.
 ratatui = "0.29.0"
 # A real Server, in the Server-backed tests' own process and in the one their start launches. A test's alone: what
-# ships never depends on the root package (ADR-0083).
-shaman = { path = "../.." }
+# ships never depends on the Server's crate (ADR-0083).
+shaman-server = { path = "../shaman-server" }
+# The terminal client, which a Session is shared with, or a notice raced against, beside the window. A test's alone too.
+shaman-tui = { path = "../shaman-tui" }
 # The marker that gives the Server-backed tests' executable, which is also the `shaman` they start, a build of its
 # own.
 shaman-build-id = { path = "../shaman-build-id" }

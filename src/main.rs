@@ -13,9 +13,9 @@ use shaman::{
     },
     program::on_the_heap,
     server::{self, ServerConfig},
-    tui,
     wsl_helpers::{self, WslKeepArguments},
 };
+use shaman_tui as tui;
 
 // Keep the marker in allocated storage so stripping debug information preserves
 // it. Taking its address in main also prevents linker garbage collection.

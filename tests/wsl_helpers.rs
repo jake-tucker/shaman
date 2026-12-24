@@ -1041,7 +1041,7 @@ async fn wsl_enable_serving_keeps_lan_off_when_not_serving_and_preserves_active_
 async fn linux_identity_status_json_tailors_wsl2_no_hardware_hint_without_mutating_policy() {
     if Path::new("/dev/tpmrm0").exists() {
         // Real TPM hardware present on this host; `NoHardware` hint is covered
-        // unconditionally by unit tests in `src/serving/hardware.rs`.
+        // unconditionally by unit tests in `crates/shaman-server/src/serving/hardware.rs`.
         return;
     }
 

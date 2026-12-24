@@ -2,5 +2,5 @@
 # guide snapshots, their manifests, and licence notices so Git for Windows'
 # `core.autocrlf=true` never alters LF bytes and breaks length or SHA-256
 # verification.
-assets/visual-libs/** -text
-assets/visual-guides/** -text
+crates/shaman-server/assets/visual-libs/** -text
+crates/shaman-server/assets/visual-guides/** -text

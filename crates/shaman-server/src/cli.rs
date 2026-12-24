@@ -1303,7 +1303,7 @@ fn print_invite(
 }
 
 #[cfg(test)]
-#[path = "../tests/support/qr_code.rs"]
+#[path = "../../../tests/support/qr_code.rs"]
 mod qr_code;
 
 #[cfg(test)]

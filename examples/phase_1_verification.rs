@@ -37,7 +37,6 @@ use hyper::{
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Serialize;
-use shaman::tui::InviteQrCode;
 use shaman_identity::{
     CanonicalIdentity, Fingerprint, IdentityKind, testing::deterministic_signer,
 };
@@ -74,6 +73,7 @@ use shaman_protocol::{
     PROTOCOL_FLOOR, PROTOCOL_VERSION, PeerCapability, PeerGrant, PostureCeiling, Remote,
     RemoteStatus, Way,
 };
+use shaman_tui::InviteQrCode;
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},

@@ -282,7 +282,7 @@ fn viewed_path(events: &[Value]) -> String {
 fn every_capture_of_codexs_app_server_is_run() {
     let directory = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/tool_call_pictures/codex"
+        "/../../tests/fixtures/tool_call_pictures/codex"
     );
     let on_disk = std::fs::read_dir(directory)
         .expect("read the Codex captures")

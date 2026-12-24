@@ -11,9 +11,9 @@ use shaman::{
         PROTOCOL_FLOOR, RemoteStatus, Workspace,
     },
     server::{PairingProtocol, ServerTimings},
-    tui::{Application, HeadlessRun, TerminalFacts},
 };
 use shaman_client_model::client::{AgentInView, ClientModel};
+use shaman_tui::{Application, HeadlessRun, TerminalFacts};
 
 use crate::{
     support::{

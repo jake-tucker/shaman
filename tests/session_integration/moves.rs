@@ -43,8 +43,8 @@ use shaman::{
         MoveNote, ProviderEvent, ProviderResumeState, ProviderSubagentId, ProviderWatchId, Report,
     },
     server::{RunningServer, ServerConfig, ServerTimings},
-    tui::{Application, ApplicationEvent, ApplicationTransition, CommandId},
 };
+use shaman_tui::{Application, ApplicationEvent, ApplicationTransition, CommandId};
 use tokio::time::timeout;
 
 const PROVIDER: &str = "controlled";

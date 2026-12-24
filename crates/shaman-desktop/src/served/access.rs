@@ -85,11 +85,11 @@ fn a_peer_is_listed_edited_and_removed_live_from_the_settings_view() {
     }
 
     // Hold a confirmed pause in transit while the desktop saves a different edit.
-    use shaman::tui::{
+    use shaman_client_model::access::{PeerAnswer, PeerAsk};
+    use shaman_tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId,
         SemanticCommandId as Action,
     };
-    use shaman_client_model::access::{PeerAnswer, PeerAsk};
     let mut stream = tokio
         .block_on(ManagedClient::connect(studio.client_config()))
         .unwrap();
@@ -308,8 +308,8 @@ fn a_window_follows_what_a_remote_lets_it_do_as_its_owner_changes_it() {
 #[test]
 fn terminal_and_window_follow_the_same_access_across_replacement() {
     use futures_util::FutureExt;
-    use shaman::tui::{Application, ApplicationEvent};
     use shaman_client_model::client::ClientModel;
+    use shaman_tui::{Application, ApplicationEvent};
 
     let tokio = runtime();
     let start = |channel| {
@@ -451,7 +451,7 @@ fn terminal_and_window_follow_the_same_access_across_replacement() {
 
 #[test]
 fn terminal_and_window_trade_offline_remote_edits() {
-    use shaman::tui::{Application, ApplicationEvent, CommandId, SemanticCommandId};
+    use shaman_tui::{Application, ApplicationEvent, CommandId, SemanticCommandId};
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("local-edits"));
     let studio = tokio.block_on(TestServer::start("offline-studio"));
@@ -644,8 +644,8 @@ async fn lose_apply_reply(
 
 #[test]
 fn attached_clients_review_pastes_independently_without_contacting_the_issuer() {
-    use shaman::tui::{Application, ApplicationEvent, ApplicationTransition, CommandId};
     use shaman_client_model::invite::Review;
+    use shaman_tui::{Application, ApplicationEvent, ApplicationTransition, CommandId};
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("private-invite-review"));
     let mut stream = tokio
@@ -1105,8 +1105,8 @@ fn click_offer(window: &mut Served, key: &str) {
 #[test]
 fn terminal_and_window_follow_confirmed_withdrawal_and_reverse_completion() {
     use futures_util::FutureExt;
-    use shaman::tui::{Application, ApplicationEvent};
     use shaman_client_model::client::ClientModel;
+    use shaman_tui::{Application, ApplicationEvent};
     let tokio = runtime();
 
     for complete in [false, true] {
@@ -1186,7 +1186,7 @@ fn terminal_and_window_follow_confirmed_withdrawal_and_reverse_completion() {
 
 #[test]
 fn terminal_and_window_check_an_interrupted_reverse_pairing_after_restart() {
-    use shaman::tui::{
+    use shaman_tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId as Id,
     };
     let tokio = runtime();
@@ -1291,7 +1291,7 @@ fn terminal_and_window_check_an_interrupted_reverse_pairing_after_restart() {
 
 #[test]
 fn terminal_claims_once_and_both_clients_follow_offline_offer_answers() {
-    use shaman::tui::{
+    use shaman_tui::{
         Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId as Id,
     };
     let tokio = runtime();
@@ -1462,11 +1462,11 @@ fn window_observes_a_terminal_invite_and_races_spend_with_checked_replacement() 
 fn race_live_invite(terminal_issues: bool) {
     use crate::run::own::OwnAnswer;
     use futures_util::FutureExt;
-    use shaman::tui::{Application, ApplicationEvent};
-    use shaman::tui::{ApplicationTransition, CommandId, SemanticCommandId as Id};
     use shaman_client_model::access::PeerAnswer;
     use shaman_client_model::invite_ways::IssueFailure;
     use shaman_protocol::{IssueInviteRequest, Way};
+    use shaman_tui::{Application, ApplicationEvent};
+    use shaman_tui::{ApplicationTransition, CommandId, SemanticCommandId as Id};
     let tokio = runtime();
     let local = tokio.block_on(TestServer::start("invite-both"));
     let address = tokio.block_on(local.enable_serving());

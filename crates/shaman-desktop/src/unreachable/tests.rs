@@ -1361,7 +1361,7 @@ fn account_mismatch_offers_review_on_the_sidebar_and_retry_opens_the_existing_ac
 fn desktop_and_terminal_claim_the_same_lapse_and_only_the_winner_displays_it() {
     use crate::run::{OwnAnswer, OwnRequest};
     use crate::testing::{hand_own, land, server};
-    use shaman::tui::{Application, ApplicationEvent};
+    use shaman_tui::{Application, ApplicationEvent};
     let (mut rt, _, mut replies, _, _) = open_remote_working_session();
     let mut app = Application::default();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();

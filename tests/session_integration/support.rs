@@ -573,7 +573,7 @@ pub async fn receive_managed_client_initial_state(client: &mut ManagedClient) {
 /// to the Server like any client's. Whatever it hands its reader back — a
 /// withdrawn Prompt in its composer — is what that reader would send next.
 pub struct Reader {
-    application: shaman::tui::Application,
+    application: shaman_tui::Application,
     subscription: shaman::managed_client::SessionSubscription,
     revision: SessionRevision,
     client: ManagedClient,
@@ -593,10 +593,10 @@ impl Reader {
         receive_managed_client_initial_state(&mut client).await;
         let (subscription, snapshot) = subscribe(&client, session_id).await;
         let launched_in = tempfile::tempdir().expect("create a launch directory");
-        let mut application = shaman::tui::Application::new(launched_in.path(), Default::default());
+        let mut application = shaman_tui::Application::new(launched_in.path(), Default::default());
         let revision = snapshot.revision;
         application
-            .handle_event(shaman::tui::ApplicationEvent::SessionAttached(snapshot))
+            .handle_event(shaman_tui::ApplicationEvent::SessionAttached(snapshot))
             .expect("open the Session");
         Self {
             application,
@@ -611,8 +611,8 @@ impl Reader {
     /// new does, seeing nothing more of it until they come back.
     pub fn leave(&mut self) {
         self.application
-            .handle_event(shaman::tui::ApplicationEvent::Command(
-                shaman::tui::CommandId::InvokeSemantic(shaman::tui::SemanticCommandId::SessionNew),
+            .handle_event(shaman_tui::ApplicationEvent::Command(
+                shaman_tui::CommandId::InvokeSemantic(shaman_tui::SemanticCommandId::SessionNew),
             ))
             .expect("leave for the Landing");
     }
@@ -624,7 +624,7 @@ impl Reader {
         self.subscription = subscription;
         self.revision = snapshot.revision;
         self.application
-            .handle_event(shaman::tui::ApplicationEvent::SessionAttached(snapshot))
+            .handle_event(shaman_tui::ApplicationEvent::SessionAttached(snapshot))
             .expect("open the Session again");
     }
 
@@ -634,7 +634,7 @@ impl Reader {
             let update = next_session_update(&mut self.subscription).await;
             self.revision = update.revision;
             self.application
-                .handle_event(shaman::tui::ApplicationEvent::Session(
+                .handle_event(shaman_tui::ApplicationEvent::Session(
                     SessionEvent::Updated(update),
                 ))
                 .expect("follow the Session");
@@ -645,8 +645,8 @@ impl Reader {
     /// the reader asked for.
     pub fn write_and_send(&mut self, text: &str) -> shaman::protocol::AdmitPromptRequest {
         self.application
-            .handle_event(shaman::tui::ApplicationEvent::Command(
-                shaman::tui::CommandId::InsertText(text.to_owned()),
+            .handle_event(shaman_tui::ApplicationEvent::Command(
+                shaman_tui::CommandId::InsertText(text.to_owned()),
             ))
             .expect("write a Prompt");
         self.send().expect("a written Prompt is sent")
@@ -657,12 +657,12 @@ impl Reader {
     pub fn send(&mut self) -> Option<shaman::protocol::AdmitPromptRequest> {
         match self
             .application
-            .handle_event(shaman::tui::ApplicationEvent::Command(
-                shaman::tui::CommandId::SubmitSteer,
+            .handle_event(shaman_tui::ApplicationEvent::Command(
+                shaman_tui::CommandId::SubmitSteer,
             ))
             .expect("send the composer")
         {
-            shaman::tui::ApplicationTransition::AdmitPrompt { request, .. } => Some(request),
+            shaman_tui::ApplicationTransition::AdmitPrompt { request, .. } => Some(request),
             _ => None,
         }
     }
@@ -673,12 +673,12 @@ impl Reader {
     /// client sends nothing itself.
     pub fn interrupt(&mut self) -> bool {
         for command in [
-            shaman::tui::CommandId::RequestInterrupt,
-            shaman::tui::CommandId::ConfirmInterrupt,
+            shaman_tui::CommandId::RequestInterrupt,
+            shaman_tui::CommandId::ConfirmInterrupt,
         ] {
-            if let shaman::tui::ApplicationTransition::InterruptSession { .. } = self
+            if let shaman_tui::ApplicationTransition::InterruptSession { .. } = self
                 .application
-                .handle_event(shaman::tui::ApplicationEvent::Command(command))
+                .handle_event(shaman_tui::ApplicationEvent::Command(command))
                 .expect("press for an interrupt")
             {
                 return true;
@@ -708,7 +708,7 @@ impl Reader {
             .status();
         assert!(status.is_success(), "the Server admits it: {status}");
         self.application
-            .handle_event(shaman::tui::ApplicationEvent::PromptAdmissionSucceeded {
+            .handle_event(shaman_tui::ApplicationEvent::PromptAdmissionSucceeded {
                 session: shaman::protocol::SessionReference::new(
                     shaman::protocol::Origin::Local,
                     session_id,

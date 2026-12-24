@@ -1,7 +1,7 @@
 //! Shared LAN discovery TXT `q` codec, interface-confined on-link validation,
 //! and memory-only candidate cache (Spec #1168, ADR-0120, #1174, #1175).
 //!
-//! Shared by both desktop platforms (fed by the root crate's `mdns-sd`
+//! Shared by both desktop platforms (fed by `shaman-server`'s `mdns-sd`
 //! adapter) and iOS (`shaman-thin-client` fed by Swift `NWBrowser` +
 //! `DNSServiceResolve` + `DNSServiceGetAddrInfo` over UniFFI).
 //!

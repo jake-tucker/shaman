@@ -29,7 +29,7 @@ use crate::provider::{ProviderActivityId, ProviderEvent};
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/claude_file_changes"
+    "/../../tests/fixtures/claude_file_changes"
 );
 
 /// The field of a stream event holding a piece of a tool's input as JSON text, in which a path

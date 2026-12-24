@@ -18,9 +18,9 @@ use shaman::{
         SessionSnapshot, TextSpan, Turn, TurnId, TurnStatus,
     },
     server::{AgentOutput, ServerConfig},
-    tui::{
-        Application, ApplicationEvent, ApplicationTransition, CommandId, command_for_terminal_event,
-    },
+};
+use shaman_tui::{
+    Application, ApplicationEvent, ApplicationTransition, CommandId, command_for_terminal_event,
 };
 use uuid::Uuid;
 

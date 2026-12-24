@@ -7,7 +7,7 @@
 //! Claude's adapter starts a Turn by writing the Prompt to the loop's stdin,
 //! but it first asks the CLI to change its permission mode where the
 //! Session's posture says another than the loop runs under, and waits on that
-//! answer (`begin_loop` in `src/provider/claude/session.rs`). A posture
+//! answer (`begin_loop` in `crates/shaman-server/src/provider/claude/session.rs`). A posture
 //! pinned while the first Turn works, whose live change the CLI refuses, is
 //! asked for again as the next Turn starts, and this script holds that
 //! answer: a steer sent meanwhile waits through the start, standing in the
@@ -25,7 +25,7 @@
 //! refused-again, interrupted, lost-connection and taken-back cases, each of
 //! which begins with a steer its Provider refused, have nothing to wait; the
 //! Codex and Copilot suites run every one, and the store's own tests hold the
-//! rule with no Provider at all (`src/sessions/waiting_steers_tests.rs`).
+//! rule with no Provider at all (`crates/shaman-server/src/sessions/waiting_steers_tests.rs`).
 
 use crate::claude_integration::support::{
     CLAUDE_MODELS, ScriptedClaude, crashing_errand_preamble, discovery_arms, interrupt_arm,

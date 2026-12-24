@@ -579,7 +579,7 @@ async fn the_fixture_of_every_spelling_is_read_images_first_and_its_links_past_t
     write(root, "work/app/docs/reference.png", &png_of(600, 60));
     let markdown = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/message_pictures/spellings.md"
+        "/../../tests/fixtures/message_pictures/spellings.md"
     ))
     .expect("read the fixture of Markdown");
     // The fixture's absolute paths name the machine's own `/tmp/acme`, which
@@ -630,7 +630,7 @@ mod probe {
         serde_json::from_str(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/message_pictures/probe_0822.json"
+                "/../../tests/fixtures/message_pictures/probe_0822.json"
             ))
             .expect("read the probe's captures"),
         )

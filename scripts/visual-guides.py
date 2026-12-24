@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Maintenance and verification tool for Shaman's reviewed visual guide snapshots
-(`assets/visual-guides/`).
+(`crates/shaman-server/assets/visual-guides/`).
 
 Subcommands:
   verify
-      Verifies `assets/visual-guides/manifest.json` structure, pinned metadata,
+      Verifies `crates/shaman-server/assets/visual-guides/manifest.json` structure, pinned metadata,
       LF-only checked-in snapshot byte lengths and SHA-256 digests, absence of
-      stray files under `assets/visual-guides/`, absence of worked fenced code
+      stray files under `crates/shaman-server/assets/visual-guides/`, absence of worked fenced code
       blocks, and 1-for-1 alignment of per-library topics with
-      `assets/visual-libs/manifest.json`.
+      `crates/shaman-server/assets/visual-libs/manifest.json`.
 
   stamp
       Normalizes checked-in guide Markdown files to LF line endings and updates
@@ -32,8 +32,8 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_GUIDES_DIR = REPO_ROOT / "assets" / "visual-guides"
-DEFAULT_LIBS_DIR = REPO_ROOT / "assets" / "visual-libs"
+DEFAULT_GUIDES_DIR = REPO_ROOT / "crates" / "shaman-server" / "assets" / "visual-guides"
+DEFAULT_LIBS_DIR = REPO_ROOT / "crates" / "shaman-server" / "assets" / "visual-libs"
 MANIFEST_FILENAME = "manifest.json"
 SUPPORTED_SCHEMA_VERSION = 1
 
@@ -372,13 +372,13 @@ def main(argv: list[str] | None = None) -> int:
         "--guides-dir",
         type=Path,
         default=DEFAULT_GUIDES_DIR,
-        help="Path to assets/visual-guides directory",
+        help="Path to crates/shaman-server/assets/visual-guides directory",
     )
     parser.add_argument(
         "--libs-dir",
         type=Path,
         default=DEFAULT_LIBS_DIR,
-        help="Path to assets/visual-libs directory for version/hash cross-checks",
+        help="Path to crates/shaman-server/assets/visual-libs directory for version/hash cross-checks",
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("verify", help="Verify manifest, hashes, notices, and library alignment")

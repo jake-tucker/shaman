@@ -17,8 +17,8 @@ use shaman::{
     },
     provider::CodexRuntime,
     server::ServerConfig,
-    tui::{Application, ApplicationEvent},
 };
+use shaman_tui::{Application, ApplicationEvent};
 use std::{process::Stdio, sync::Arc};
 use tokio::{
     process::{Child, Command},

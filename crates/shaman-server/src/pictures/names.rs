@@ -99,7 +99,7 @@ mod tests {
     fn the_fixture_reads_to_the_names_it_expects() {
         let directory = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/message_pictures"
+            "/../../tests/fixtures/message_pictures"
         );
         let markdown = std::fs::read_to_string(format!("{directory}/spellings.md"))
             .expect("read the fixture of Markdown");

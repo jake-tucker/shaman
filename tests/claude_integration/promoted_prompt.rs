@@ -7,7 +7,7 @@
 //! Every case runs here, but a scripted Claude cannot show a promoted steer
 //! waiting on its Agent: the adapter records a steer delivered as soon as it
 //! is written to the loop's stdin (`steer_turn` in
-//! `src/provider/claude/session.rs`), so "given at once" and "delivered" are
+//! `crates/shaman-server/src/provider/claude/session.rs`), so "given at once" and "delivered" are
 //! the same moment under Claude, and a case reads both as one. This scripted
 //! CLI reports no message's lifecycle, so every `result` settles the Turn,
 //! as it does for a CLI that reports none.

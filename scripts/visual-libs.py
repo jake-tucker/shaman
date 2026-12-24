@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Maintenance tool for Shaman's bundled visual libraries (`assets/visual-libs/`).
+"""Maintenance tool for Shaman's bundled visual libraries (`crates/shaman-server/assets/visual-libs/`).
 
 Subcommands:
   verify [--upstream]
-      Verifies `assets/visual-libs/manifest.json` structure, pinned metadata,
+      Verifies `crates/shaman-server/assets/visual-libs/manifest.json` structure, pinned metadata,
       checked-in asset & licence byte lengths and SHA-256 digests, and ensures
-      no untracked stray files sit under `assets/visual-libs/`.
+      no untracked stray files sit under `crates/shaman-server/assets/visual-libs/`.
       With `--upstream`, also downloads each library's pinned npm tarball,
       checks its `tarball_bytes` and `tarball_sha256`, and verifies every
       extracted asset and licence file byte-for-byte against the checked-in copy.
@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_LIBS_DIR = REPO_ROOT / "assets" / "visual-libs"
+DEFAULT_LIBS_DIR = REPO_ROOT / "crates" / "shaman-server" / "assets" / "visual-libs"
 MANIFEST_FILENAME = "manifest.json"
 SUPPORTED_SCHEMA_VERSION = 1
 
@@ -347,7 +347,7 @@ def validate_manifest_and_files(
                         f"{lib_id}.assets[{aidx}].required_assets: unknown companion key `{req}`"
                     )
 
-    # Flag any untracked stray files under assets/visual-libs/.
+    # Flag any untracked stray files under crates/shaman-server/assets/visual-libs/.
     for path in sorted(libs_dir.rglob("*")):
         if path.is_file():
             rel = path.relative_to(libs_dir).as_posix()
@@ -418,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         "--libs-dir",
         type=Path,
         default=DEFAULT_LIBS_DIR,
-        help="Path to the bundled visual libraries directory (default: assets/visual-libs).",
+        help="Path to the bundled visual libraries directory (default: crates/shaman-server/assets/visual-libs).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

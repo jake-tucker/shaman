@@ -1640,10 +1640,10 @@ async fn a_prompt_the_composer_builds_around_a_pasted_image_is_admitted_as_bound
     use shaman::{
         managed_client::{ManagedClient, ManagedClientConfig},
         protocol::Origin,
-        tui::{
-            Application, ApplicationEvent, ApplicationTransition, ClipboardRead, CommandId,
-            SemanticCommandId, TerminalFacts,
-        },
+    };
+    use shaman_tui::{
+        Application, ApplicationEvent, ApplicationTransition, ClipboardRead, CommandId,
+        SemanticCommandId, TerminalFacts,
     };
 
     let state_dir = tempfile::tempdir().expect("create isolated state directory");

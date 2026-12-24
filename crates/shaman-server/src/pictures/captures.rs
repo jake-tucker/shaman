@@ -52,7 +52,7 @@ pub(crate) fn id_of(name: &str, sha256_prefix: &str) -> AttachmentId {
 /// Every event of the capture `name` as the probe committed it.
 fn elided(name: &str) -> Vec<Value> {
     let path = format!(
-        "{}/tests/fixtures/tool_call_pictures/{name}.jsonl",
+        "{}/../../tests/fixtures/tool_call_pictures/{name}.jsonl",
         env!("CARGO_MANIFEST_DIR")
     );
     let text =
@@ -257,7 +257,7 @@ fn every_picture_a_capture_held_is_restored_as_bytes_of_its_kind_and_length() {
         "the same bytes are restored the same wherever they stood"
     );
     let raw = std::fs::read_to_string(format!(
-        "{}/tests/fixtures/tool_call_pictures/claude/mcp-two-pictures.jsonl",
+        "{}/../../tests/fixtures/tool_call_pictures/claude/mcp-two-pictures.jsonl",
         env!("CARGO_MANIFEST_DIR")
     ))
     .unwrap();

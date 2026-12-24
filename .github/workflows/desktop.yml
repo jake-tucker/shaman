@@ -54,6 +54,8 @@ on:
       - crates/shaman-relay-protocol/**
       # The signed release manifest, which names the desktop archives each release carries for its updater.
       - crates/shaman-release-manifest/**
+      # The Server, which the Server-backed tests run.
+      - crates/shaman-server/**
       - crates/shaman-text/**
       - crates/shaman-tls/**
       - crates/shaman-tui/**
@@ -61,13 +63,8 @@ on:
       - patches/rustls/**
       - patches/noq-proto/**
       - patches/noq/**
-      # The root package, which the Server-backed tests run a Server of: what it is built from.
-      - src/**
-      # The GitHub its issues test stands in.
+      # The GitHub the Server-backed issues test stands in.
       - tests/support/fake_github.rs
-      - migrations/**
-      - build.rs
-      - build/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -196,7 +193,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # A cache of its own beside `build.yml`'s, since it builds Rune and builds the root package's crates
+          # A cache of its own beside `build.yml`'s, since it builds Rune and builds the Server's crates
           # differently.
           key: desktop-${{ matrix.target }}
           cache-on-failure: true

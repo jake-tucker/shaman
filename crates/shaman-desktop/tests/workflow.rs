@@ -1,6 +1,6 @@
 //! `desktop.yml` runs on a pull request that touches the app's crate or any crate of the workspace it depends on, so
-//! each such crate must be among the workflow's `paths`. What ships never depends on the root package (ADR-0083); a
-//! test may take it as a dev-dependency, and then the workflow runs on a change to Shaman's own source too.
+//! each such crate must be among the workflow's `paths`. What ships never depends on the Server's crate or the root
+//! package (ADR-0083); a test may take the Server's as a dev-dependency, and then the workflow runs on a change to it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,10 +15,6 @@ fn root() -> PathBuf {
         .canonicalize()
         .unwrap()
 }
-
-/// What the root package is built from beside the workspace's manifest and lock: its source, the migrations
-/// `embed_migrations!` compiles into it, and the build script that seals its updater, with what it decides by.
-const ROOT_PACKAGE_SOURCES: [&str; 4] = ["src/**", "migrations/**", "build.rs", "build/**"];
 
 /// A package of the workspace: the directory it is in, and the workspace packages it depends on by kind.
 struct Package {
@@ -113,14 +109,17 @@ fn workflow_paths() -> Vec<String> {
 }
 
 #[test]
-fn what_ships_never_depends_on_the_root_package() {
+fn what_ships_never_depends_on_the_server_or_the_root_package() {
     let workspace = workspace();
     let mut shipped = BTreeSet::new();
     shipped_closure(&workspace, "shaman-desktop", &mut shipped);
-    assert!(
-        !shipped.contains("shaman"),
-        "the app depends on the root package in what it ships: {shipped:?}"
-    );
+    for never in ["shaman", "shaman-server"] {
+        assert!(workspace.contains_key(never), "no package is {never}");
+        assert!(
+            !shipped.contains(never),
+            "the app depends on {never} in what it ships: {shipped:?}"
+        );
+    }
 }
 
 #[test]
@@ -135,21 +134,12 @@ fn every_crate_the_app_depends_on_starts_its_workflow() {
     let paths = workflow_paths();
     for name in depended_on {
         let dir = &workspace[&name].dir;
-        let wanted: Vec<String> = if *dir == root {
-            ROOT_PACKAGE_SOURCES.iter().map(|&p| p.to_owned()).collect()
-        } else {
-            let relative = dir.strip_prefix(&root).unwrap();
-            vec![format!(
-                "{}/**",
-                relative.to_string_lossy().replace('\\', "/")
-            )]
-        };
-        for wanted in wanted {
-            assert!(
-                paths.contains(&wanted),
-                "desktop.yml does not run when {wanted} changes, though the app depends on {name}: {paths:?}"
-            );
-        }
+        let relative = dir.strip_prefix(&root).unwrap();
+        let wanted = format!("{}/**", relative.to_string_lossy().replace('\\', "/"));
+        assert!(
+            paths.contains(&wanted),
+            "desktop.yml does not run when {wanted} changes, though the app depends on {name}: {paths:?}"
+        );
     }
 }
 

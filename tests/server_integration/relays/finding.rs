@@ -721,7 +721,7 @@ async fn a_hostname_carrying_terminal_escapes_is_drawn_safely() {
         "nothing left of a name, it is named by its fingerprint"
     );
 
-    let mut application = shaman::tui::Application::default();
+    let mut application = shaman_tui::Application::default();
     crate::support::drawn::access_snapshot(&mut application);
     crate::support::drawn::type_terminal_text(&mut application, "/pair");
     let request = match application
@@ -734,11 +734,11 @@ async fn a_hostname_carrying_terminal_escapes_is_drawn_safely() {
         .expect("open /pair")
         .transition
     {
-        shaman::tui::ApplicationTransition::BeginPairing(request) => request,
+        shaman_tui::ApplicationTransition::BeginPairing(request) => request,
         other => panic!("/pair looks for machines, not {other:?}"),
     };
     application
-        .handle_event(shaman::tui::ApplicationEvent::Discovery(
+        .handle_event(shaman_tui::ApplicationEvent::Discovery(
             request,
             shaman_client_model::discovery::Answer::Listing(
                 shaman_client_model::discovery::LoginSnapshot::logged_in(vec![lying.clone()]),
@@ -746,7 +746,7 @@ async fn a_hostname_carrying_terminal_escapes_is_drawn_safely() {
         ))
         .unwrap();
     application
-        .handle_event(shaman::tui::ApplicationEvent::Discovery(
+        .handle_event(shaman_tui::ApplicationEvent::Discovery(
             request,
             shaman_client_model::discovery::Answer::Report(machines),
         ))

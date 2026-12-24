@@ -8671,10 +8671,6 @@ fn interactive_retry_starts_a_fresh_owner_on_the_same_relay() {
 
 mod exchange_matrix {
     use super::*;
-    use shaman::tui::{
-        Application, ApplicationEvent as Event, ApplicationTransition as Transition, CommandId,
-        SemanticCommandId as Id,
-    };
     use shaman_client_model::{
         discovery::{Answer, LoginSnapshot},
         interactive::Update,
@@ -8683,6 +8679,10 @@ mod exchange_matrix {
     use shaman_protocol::{
         InviteText, Relay, RelayListing, RelayMachine, RelayMachines, RelayMachinesAnswer,
         RelayState, Way, interactive_pairing::*,
+    };
+    use shaman_tui::{
+        Application, ApplicationEvent as Event, ApplicationTransition as Transition, CommandId,
+        SemanticCommandId as Id,
     };
     use uuid::Uuid;
     const RELAY: &str = "https://office.example";

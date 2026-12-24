@@ -1816,9 +1816,9 @@ fn remote_removal_starts_on_cancel_and_rejects_a_reused_name() {
 
 #[test]
 fn the_same_removal_recovers_only_the_drafts_written_in_each_client() {
-    use shaman::tui::{Application, ApplicationEvent, CommandId, SemanticCommandId as Id};
     use shaman_client_model::draft::DraftKey;
     use shaman_protocol::{Origin, RemoteStatus};
+    use shaman_tui::{Application, ApplicationEvent, CommandId, SemanticCommandId as Id};
 
     let (Opened { mut rt, .. }, mut replies) = on_paired_peers(&[laptop()]);
     let remote = fixtures::remote("studio", &laptop().fingerprint, RemoteStatus::Available);

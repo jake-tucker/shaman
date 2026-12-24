@@ -17,9 +17,9 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{LandingChoice, SessionTimestamp},
     server::ServerTimings,
-    tui::{Application, HeadlessRun, TerminalFacts},
 };
 use shaman_client_model::pull_request_work::CONFIRMS_AFTER_MS;
+use shaman_tui::{Application, HeadlessRun, TerminalFacts};
 
 use crate::{
     github::git_actions::{ORIGIN_URL, UserClone, open_on, opens, spelled},

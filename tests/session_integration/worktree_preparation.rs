@@ -608,9 +608,9 @@ async fn a_branch_named_as_the_prefix_does_not_refuse_every_name() {
 #[tokio::test]
 async fn the_tui_prepares_a_worktree_named_from_its_prompt_and_starts_its_session_there() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-    use shaman::{
-        managed_client::ManagedEvent,
-        tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
+    use shaman::managed_client::ManagedEvent;
+    use shaman_tui::{
+        Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId,
     };
     let temp = tempfile::tempdir().unwrap();
     let root = shaman::paths::canonical(temp.path()).unwrap();

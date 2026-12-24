@@ -110,10 +110,10 @@ Inspected vendored T3 revision `8b2838e0e` under `references/t3code`.
 
 ## Shaman first-Prompt integration findings
 
-- Every supported Provider's Skill IDs include the Execution Directory, even for globally installed Skills (`src/provider/{codex,copilot,claude}/skills.rs`). Discovery requires the directory to exist (`src/skill_catalog.rs`), so a source-checkout Skill binding cannot simply be sent in a newly created Worktree.
+- Every supported Provider's Skill IDs include the Execution Directory, even for globally installed Skills (`crates/shaman-server/src/provider/{codex,copilot,claude}/skills.rs`). Discovery requires the directory to exist (`crates/shaman-server/src/skill_catalog.rs`), so a source-checkout Skill binding cannot simply be sent in a newly created Worktree.
 - General stale-Skill handling retains the draft and requires editing or choosing the Skill again. New-Worktree preparation is an explicit exception: resolve requested canonical names automatically in the destination Catalog (ADR-0014).
 - Editing text or Skill bindings changes Prompt identity. If Worktree preparation has already succeeded, corrected submissions must be able to reuse that same prepared Worktree independently of Prompt identity.
-- Existing Session creation validates Skills before admission and again before native delivery. Once a Session/first Prompt is admitted, Provider startup failures produce a failed Turn rather than undoing the Session (`src/server.rs`, `src/provider/orchestration.rs`). The preparation boundary must fit those semantics.
+- Existing Session creation validates Skills before admission and again before native delivery. Once a Session/first Prompt is admitted, Provider startup failures produce a failed Turn rather than undoing the Session (`crates/shaman-server/src/server.rs`, `crates/shaman-server/src/provider/orchestration.rs`). The preparation boundary must fit those semantics.
 
 ## Git layout and removal findings
 

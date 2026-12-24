@@ -20,7 +20,7 @@ use super::{NativeCorrelation, project_native_notification};
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/codex_file_changes"
+    "/../../tests/fixtures/codex_file_changes"
 );
 
 /// A correlation holding the native Turn `turn` of the thread `thread` at

@@ -23,7 +23,9 @@ use shaman::{
         ProviderToolCallStatus, ToolCallInput,
     },
     server::{ServerConfig, ServerTimings},
-    tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
+};
+use shaman_tui::{
+    Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId,
 };
 use tokio::time::{Duration, timeout};
 

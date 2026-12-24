@@ -12,8 +12,8 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{AgentId, AgentIdentity, AgentSelection, LandingChoice, ModelId, ProviderId},
     server::ServerTimings,
-    tui::{Application, HeadlessRun, TerminalFacts},
 };
+use shaman_tui::{Application, HeadlessRun, TerminalFacts};
 
 use crate::support::{
     deadlines::PROGRESS_DEADLINE,

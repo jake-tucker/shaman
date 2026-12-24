@@ -1,7 +1,7 @@
 //! Two independently attached clients share only the real local server.
 use super::*;
 use crate::settings::SETTINGS_LIST_KEY;
-use shaman::tui::{
+use shaman_tui::{
     Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId,
 };
 

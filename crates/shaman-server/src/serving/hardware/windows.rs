@@ -5872,7 +5872,7 @@ mod tests {
         }
 
         let vectors: Vectors = serde_json::from_str(include_str!(
-            "../../../crates/shaman-identity/tests/fixtures/rfc_vectors.json"
+            "../../../../shaman-identity/tests/fixtures/rfc_vectors.json"
         ))
         .unwrap();
         let b64 = base64::engine::general_purpose::STANDARD;

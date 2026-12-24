@@ -2,8 +2,9 @@
 name = "shaman"
 version.workspace = true
 edition = "2024"
-# Seals the updater at compile time; see `build.rs`.
 build = "build.rs"
+# The library is `crates/shaman-server`; this package is the executable, the test stub beside it and the end-to-end tests.
+autolib = false
 # Group related suites into explicit targets so a focused run builds only its own test binary.
 autotests = false
 # `cargo run` runs Shaman, not the test stub beside it.
@@ -74,6 +75,7 @@ members = [
     "crates/shaman-relay",
     "crates/shaman-relay-address",
     "crates/shaman-relay-protocol",
+    "crates/shaman-server",
     "crates/shaman-text",
     "crates/shaman-thin-client",
     "crates/shaman-tls",
@@ -86,7 +88,7 @@ exclude = [
     "patches/noq-proto",
     "patches/noq",
 ]
-# The Relay, the protocol it shares with the Server and the way a Relay's address is written beneath it, the protocol
+# The Server, the Relay, the protocol the two share and the way a Relay's address is written beneath it, the protocol
 # every Client shares with the Server, the readers and commands every Client reads a Server with, the model both Clients
 # draw from and the runtime they run on, what finds, starts and keeps a machine's own Server, the redeeming side of a
 # Pairing and the schema of its wire, the text and private-file helpers they share, the Icon Catalog every Client draws
@@ -111,14 +113,15 @@ default-members = [
     "crates/shaman-relay",
     "crates/shaman-relay-address",
     "crates/shaman-relay-protocol",
+    "crates/shaman-server",
     "crates/shaman-text",
     "crates/shaman-thin-client",
     "crates/shaman-tls",
     "crates/shaman-tui",
 ]
 
-# Shaman's version, which the root package and the desktop app share, so one release names one number for both. The
-# release workflow bumps it here. Every other crate keeps a version of its own: the Relay's is released apart
+# Shaman's version, which the executable, the Server and the desktop app share, so one release names one number for all.
+# The release workflow bumps it here. Every other crate keeps a version of its own: the Relay's is released apart
 # (ADR-0047), and the rest are never released alone.
 [workspace.package]
 version = "0.7.2"
@@ -130,126 +133,28 @@ pulldown-cmark = { version = "0.13.4", default-features = false }
 
 [features]
 # Compiles the updater's test override into a release build, for a dry run against a release served locally
-# (`docs/release-signing.md`). A build stamped `SHAMAN_RELEASE_TRACK` refuses it; see `build.rs`.
-updater-test-override = []
+# (`docs/release-signing.md`). The library is what is sealed, and refuses it as `crates/shaman-server/build.rs` says.
+updater-test-override = ["shaman-server/updater-test-override"]
 
+# The executable is the library's commands beside the terminal client, and nothing else: what a change to either builds
+# is its own crate and this one.
 [dependencies]
 shaman-build-id = { path = "crates/shaman-build-id" }
-shaman-client = { path = "crates/shaman-client" }
-shaman-client-model = { path = "crates/shaman-client-model" }
-shaman-icons = { path = "crates/shaman-icons" }
-shaman-identity = { path = "crates/shaman-identity" }
-shaman-managed-client = { path = "crates/shaman-managed-client" }
-shaman-pairing = { path = "crates/shaman-pairing" }
-shaman-protocol = { path = "crates/shaman-protocol" }
-shaman-private-files = { path = "crates/shaman-private-files" }
-shaman-quic = { path = "crates/shaman-quic" }
-shaman-relay-protocol = { path = "crates/shaman-relay-protocol" }
-# Verifies a release's signed manifest before an update is staged (ADR-0098), without the release tooling.
-shaman-release-manifest = { path = "crates/shaman-release-manifest", default-features = false }
-shaman-text = { path = "crates/shaman-text" }
-shaman-tls = { path = "crates/shaman-tls" }
+# The library, `shaman`: the Server and every command but the terminal client.
+shaman-server = { path = "crates/shaman-server" }
 shaman-tui = { path = "crates/shaman-tui" }
-async-trait = "0.1"
 anyhow = "1.0.99"
-axum = "0.8.4"
-base64 = "0.22.1"
-blake3 = "1.8.2"
-# Unpacks the `.tar.bz2` and `.tbz2` archives an ACP Registry install downloads. Its default backend is pure Rust,
-# so nothing is compiled from C.
-bzip2 = "0.6.1"
-# The transport under the Client's readers speaks the `http` crate's requests and responses, with `bytes` bodies, so one
-# set of readers runs over loopback and, later, a Pairing.
-bytes = "1.12.1"
 clap = { version = "4.5.46", features = ["derive"] }
-crossterm = "0.28.1"
-dirs = "6.0.0"
-diesel = { version = "2", features = ["sqlite"] }
-diesel_migrations = "2"
-# Canonicalizes without the Windows verbatim prefix Git refuses; see `src/paths.rs`.
-dunce = "1.0.5"
-# Unpacks the `.tar.gz` and `.tgz` archives an ACP Registry install downloads, on its pure-Rust defaults.
-flate2 = "1.1.9"
-fs2 = "0.4.3"
-futures-util = "0.3.31"
-http = "1.5.0"
-# The Serving side's server, over a direct way and over a Relay way.
-http-body-util = "0.1.5"
-hyper = { version = "1.11.0", features = ["client", "http1", "http2", "server"] }
-hyper-util = { version = "0.1.20", features = ["client-legacy", "client-proxy", "http1", "http2", "service", "tokio"] }
-if-addrs = "0.15.0"
-# Pure-Rust per-interface mDNS/DNS-SD adapter for macOS, Windows, and Linux (including headless Linux
-# without Avahi/D-Bus; ADR-0120, #1174). Kept out of `shaman-pairing` and `shaman-thin-client` so iOS
-# uses native Bonjour/NWBrowser alone.
-mdns-sd = { version = "0.23.0", default-features = false, features = ["async"] }
-libsqlite3-sys = { version = "0.38.2", features = ["bundled"] }
-pulldown-cmark = { workspace = true }
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
-# The HKDF, HMAC, AEAD and randomness a short Invite's exchange takes from what the Pairing's TLS is already built on
-# (ADR-0065), so nothing new is compiled for them.
-ring = "0.17.14"
-rmcp = { version = "3.4.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
-# `system-proxy` reads the operating system's HTTP proxy, which a Server honours on its way to a Relay;
-# loopback and direct Pairing dials opt out of every proxy.
-reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-# Outbound HTTPS (the ACP Registry and models.dev pricing) is verified against the operating system's trust store,
-# so a company's TLS-inspecting proxy trusted there is trusted for it too. Already built for shaman-pairing.
-rustls-platform-verifier = "0.7.1"
-serde = { version = "1.0.219", features = ["derive"] }
-serde_json = { version = "1.0.143", features = ["preserve_order"] }
-shlex = "2"
-# Reads static OS version and total RAM for Serving health metadata (and finds/kills test processes).
-# Only its system feature: without its default GPU/component features it avoids heavy platform probes.
-sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
-# Builds the hunks of a Claude File Change from the file it edits and the strings it replaces, as Claude
-# reports them (ADR-0085). Pure Rust, with no dependencies at its defaults.
-similar = "3.2.1"
-socket2 = "0.6.5"
-subtle = "2.6.1"
-tempfile = "3.21.0"
-# Reads the tar archives an ACP Registry install downloads. Without its defaults it reads no extended attributes, so
-# none of an archive's lands on a file Shaman unpacks.
-tar = { version = "0.4.46", default-features = false }
-time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
-tokio = { version = "1.47.1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
-# Speaks Chrome DevTools Protocol over loopback WebSocket to sandboxed Chrome Headless Shell,
-# and stands in for a Relay's WebSocket in tests.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
-# What a layer over the routes in `route_table` is bound by, as axum's own `Router::route_layer` names it.
-tower-layer = "0.3.3"
-tower-service = "0.3.3"
 tracing = "0.1"
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-unicode-segmentation = "1.13.3"
-uuid = { version = "1.18.1", features = ["serde", "v4"] }
-# Wipes the copy of a Server identity key a call to the platform credential store is made with.
-zeroize = "1.9.0"
-x509-parser = "0.18.1"
-# Reads the `.zip` archives an ACP Registry install downloads, inflating only, through the flate2 above.
-zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
-# Reads the YAML frontmatter of the `.agents/skills/*/SKILL.md` files an ACP Provider's Skill Catalog is discovered
-# from (ADR 0014). Pure Rust; without its defaults it compiles no input-encoding detection.
-yaml-rust2 = { version = "0.11.1", default-features = false }
-jsonc-parser = { version = "0.33.1", features = ["cst", "serde"] }
-copilot-sdk = { version = "2.0.12", default-features = false }
-# The reader's local time zone, which the Usage Metrics calendar cuts days at: `tz-system` reads the system zone on
-# every platform, `tzdb-zoneinfo` the system tzdb on Unix, and `tzdb-bundle-platform` bundles the tzdb on Windows, which
-# keeps none. The `time` crate's local offset is unreliable in a multithreaded process.
-jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
+# What the end-to-end tests and the examples use, of the workspace and beyond it.
 [dev-dependencies]
-# Rendering and attachment fixtures.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+shaman-icons = { path = "crates/shaman-icons" }
+shaman-relay-protocol = { path = "crates/shaman-relay-protocol" }
+shaman-release-manifest = { path = "crates/shaman-release-manifest", default-features = false }
 # Evaluates Mermaid rendering in the manual visual authoring rubric (`tests/visual_authoring_eval`).
 mmdflux = { version = "2.6.1", default-features = false }
-qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 ratatui = { version = "0.29.0", features = ["unstable-rendered-line-info"] }
-unicode-width = "=0.2.0"
-# The package's paused-clock tests also run when -p shaman selects it alone.
-tokio = { version = "1.47.1", features = ["test-util"] }
 # What a Relay test stands in for: the machine's name a Server tells a Relay.
 hostname = "0.4.1"
 # The protocol's fixtures, such as `Session::for_tests`, which Shaman's own tests build Sessions from.
@@ -273,60 +178,66 @@ shaman-tls = { path = "crates/shaman-tls", features = ["test-support"] }
 shaman-pairing-wire = { path = "crates/shaman-pairing-wire" }
 # A real Relay in-process, which the Relay tests drive a Server against.
 shaman-relay = { path = "crates/shaman-relay" }
-# What the Secure Enclave answers, which the Secure Enclave store's tests answer as on every platform, where a stand-in
-# for the chip answers in its place.
-shaman-macos-enclave = { path = "crates/shaman-macos-enclave" }
-# Marks the test binaries the way `src/main.rs` marks Shaman's, so a Server a test starts in-process identifies its
-# executable without hashing the whole of it; see `tests/support/build_id.rs`.
-shaman-build-id = { path = "crates/shaman-build-id" }
 # The Copilot fixtures answer the SDK's own protocol handshake, so they read the version it speaks
 # from the crate rather than pinning a literal that silently rots on an upgrade.
 copilot-sdk = { version = "2.0.12", default-features = false }
 portable-pty = "0.9.0"
-# The Claude fixtures verify the spawn-time session identifier is a well-formed UUID.
-uuid = "1.18.1"
 # Reads a QR code drawn for an Invite back to the Invite, as a phone's scanner would. Without its defaults it compiles no
 # image decoder.
 rqrr = { version = "0.11.0", default-features = false }
-# The TPM 2.0 frames a Linux TPM's store speaks (ADR-0097), which its tests answer on every platform, where a stand-in
-# for the TPM answers in its place.
-tpm2-protocol = "~1.2.5"
+# Rendering and attachment fixtures.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+async-trait = "0.1"
+axum = "0.8.4"
+base64 = "0.22.1"
+blake3 = "1.8.2"
+bytes = "1.12.1"
+crossterm = "0.28.1"
+diesel = { version = "2", features = ["sqlite"] }
+dunce = "1.0.5"
+flate2 = "1.1.9"
+fs2 = "0.4.3"
+futures-util = "0.3.31"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.11.0", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1.20", features = ["client-legacy", "client-proxy", "http1", "http2", "service", "tokio"] }
+if-addrs = "0.15.0"
+pulldown-cmark = { workspace = true }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17.14"
+rmcp = { version = "3.4.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = { version = "1.0.143", features = ["preserve_order"] }
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
+subtle = "2.6.1"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3.21.0"
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tower-service = "0.3.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1.9.0"
+zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
+jsonc-parser = { version = "0.33.1", features = ["cst", "serde"] }
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+tokio = { version = "1.47.1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
+uuid = { version = "1.18.1", features = ["serde", "v4"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# A Secret Service of the tests' own, which the Linux identity store is tested against over a peer-to-peer connection.
-zbus = { version = "5.19.0", default-features = false, features = ["tokio", "p2p"] }
-
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
-# Hears a Server process's shutdown signals on a thread of its own, apart from the runtime's; see
-# `server::ProcessCutoff`. Already built for crossterm.
-signal-hook = "0.3.18"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Keeps the Server identity key in the Secret Service (ADR-0050), over zbus, a D-Bus client written in Rust, so the
-# release binaries link no libdbus, with the session's encryption done in Rust rather than OpenSSL. zbus runs on the
-# tokio Shaman already builds, and Shaman connects it to the bus itself, so a connection given up on never blocks.
-secret-service = { version = "5.2.0", features = ["rt-tokio-crypto-rust"] }
-zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
-# Speaks TPM 2.0 to /dev/tpmrm0, where a Server keeps a hardware-backed identity key (ADR-0097): `no_std`, with no
-# dependencies of its own, so nothing links tpm2-tss and nothing is built from C.
-tpm2-protocol = "~1.2.5"
-
-# The login keychain a Server keeps its identity key in on macOS (ADR-0050), through Keychain Services' item
-# API. Both are already built for rustls-platform-verifier. The Secure Enclave a Server keeps a hardware-backed
-# identity key in (ADR-0097), through the workspace's Swift bridge over CryptoKit.
-[target.'cfg(target_os = "macos")'.dependencies]
+# What `examples/pq_apple_harness.rs` makes and reads a key in the Secure Enclave with.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 core-foundation = "0.10.1"
 security-framework = { version = "3.7.0", default-features = false }
 shaman-macos-enclave = { path = "crates/shaman-macos-enclave" }
-# Network.framework delivers the current path to a block on a dispatch queue.
-block2 = "0.6.2"
-dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 
-[target.'cfg(windows)'.dependencies]
-# The default internet connection's data cost and background restrictions.
-windows = { version = "0.62.2", features = ["Networking_Connectivity"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 # The binaries that ship, built only by CI for a release tag (`cargo build --profile dist`). Stripping drops symbol
 # names nothing reads, and thin LTO across Cargo's default 16 codegen units keeps release builds fast and within CI
@@ -350,7 +261,7 @@ lto = "thin"
 # variables, build with `CARGO_PROFILE_DEV_DEBUG=full`.
 #
 # rustc compiles an incremental crate as one codegen unit or two for each module, and above a limit, 256 unless set here,
-# merges the smallest until they fit. The root crate has some 2,300, and which are merged turns on their sizes: one added
+# merges the smallest until they fit. The Server's has some 2,300, and which are merged turns on their sizes: one added
 # statement moved well over a hundred to other units, and each was compiled again. Under a limit no crate reaches, an edit
 # compiles the units it changed. CI builds nothing incrementally, where more units only cost time, so its workflows set 16.
 [profile.dev]

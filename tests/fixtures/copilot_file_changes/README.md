@@ -2,13 +2,13 @@
 
 Each `<name>.jsonl` is a sequence of `SessionEvent` messages from GitHub Copilot CLI **1.0.114**
 (driven through `copilot-sdk` 2.0.1 as Shaman drives it), one JSON object a line.
-`src/provider/copilot/projection/file_change_diff_tests.rs` runs every one through Shaman's
+`crates/shaman-server/src/provider/copilot/projection/file_change_diff_tests.rs` runs every one through Shaman's
 Copilot projection and compares what it keeps of each File Change's diffs with
 `<name>.expected.json`, keyed by the `toolCallId` the File Change records. It gives the File
 Change's events in order (`started`, `proposed` and `settled`), each set of diffs proposed in
 turn, how it settled (`completed`, `failed` or `interrupted`), and the diffs reported as it
 settled. The shape is the one every Provider's fixtures of File Change diffs share, in
-`src/file_diffs/fixtures.rs`.
+`crates/shaman-server/src/file_diffs/fixtures.rs`.
 
 The captures were recorded on 2026-11-27 in `probe/790-copilot-write-reports` against Copilot CLI
 1.0.114 on macOS:

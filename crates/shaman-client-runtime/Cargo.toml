@@ -39,7 +39,7 @@ http = "1.5.0"
 # What a test's scripted Provider streams its events as.
 futures-util = "0.3.31"
 # A real Server in process, with a scripted Provider, which the runtime's tests run a Client against over loopback.
-shaman = { path = "../.." }
+shaman-server = { path = "../shaman-server" }
 # Marks the test binaries as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
 # executable without hashing the whole of it.
 shaman-build-id = { path = "../shaman-build-id" }

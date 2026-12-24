@@ -1,127 +1,21 @@
-//! Seals the updater at compile time (ADR-0099), as `build/seal.rs` decides.
+//! Compiles the executable's half of the updater's test override exactly where the library's build script, which decides
+//! how a build is sealed (ADR-0099), compiles in the library's: see `crates/shaman-server/build.rs`.
 //!
-//! A build stamped `SHAMAN_RELEASE_TRACK` — CI's release builds alone — is an official release, `cfg(shaman_release_build)`,
-//! and compiles out the updater's test override, `cfg(shaman_updater_test_override)`, which every other build compiles
-//! in: a local build, which updates itself from nothing, and one asking for it by the `updater-test-override` feature,
-//! for a dry run against a release served locally. A release build asking for the override is refused, here and in
-//! `src/updater/access.rs`, so no binary that could follow a release carries a way to redirect it; so is a macOS
-//! release build naming no `SHAMAN_APPLE_TEAM_ID`, which would install updates whose code signature it never checked.
-//! The target triple a build is for is passed on too, naming the archive of a release it installs.
-//!
-//! Gives the Windows executable the main-thread stack it has on macOS and Linux, too.
-
-#[path = "build/seal.rs"]
-mod seal;
+//! Gives the Windows executables the main-thread stack they have on macOS and Linux, too.
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=build/seal.rs");
-    println!("cargo::rerun-if-env-changed=SHAMAN_RELEASE_TRACK");
-    println!("cargo::rerun-if-env-changed=SHAMAN_APPLE_TEAM_ID");
-    println!("cargo::rustc-check-cfg=cfg(shaman_release_build)");
     println!("cargo::rustc-check-cfg=cfg(shaman_updater_test_override)");
-    let target = std::env::var("TARGET").expect("cargo names the target");
-    let release_track = std::env::var("SHAMAN_RELEASE_TRACK").ok();
-    let apple_team_id = std::env::var("SHAMAN_APPLE_TEAM_ID").ok();
-    let stamp = seal::Stamp {
-        release_track: release_track.as_deref(),
-        override_asked: std::env::var_os("CARGO_FEATURE_UPDATER_TEST_OVERRIDE").is_some(),
-        target: &target,
-        apple_team_id: apple_team_id.as_deref(),
-    };
-    let sealed = seal::seal(stamp).unwrap_or_else(|refused| panic!("{refused}"));
-    if sealed.release_build {
-        println!("cargo::rustc-cfg=shaman_release_build");
-    }
-    if sealed.test_override {
+    // What `shaman-server`'s build script says of its seal, which Cargo hands a package that depends on it.
+    if std::env::var_os("DEP_SHAMAN_SERVER_UPDATER_TEST_OVERRIDE").is_some() {
         println!("cargo::rustc-cfg=shaman_updater_test_override");
     }
-    println!("cargo::rustc-env=SHAMAN_TARGET_TRIPLE={target}");
-    embed_visual_libraries();
-    embed_visual_guides();
     reserve_main_stack();
-}
-
-/// Embeds `assets/visual-libs/` (the checked-in manifest, pinned library assets,
-/// and licence notices) into the binary so library updates require only updating
-/// the manifest and vendored files.
-fn embed_visual_libraries() {
-    embed_asset_tree(
-        "assets/visual-libs",
-        "EMBEDDED_VISUAL_LIB_FILES",
-        "visual_libs_embedded.rs",
-    );
-}
-
-/// Embeds `assets/visual-guides/` (the checked-in manifest, reviewed guide
-/// snapshots, and third-party notices) into the binary with zero runtime
-/// fetching or filesystem access.
-fn embed_visual_guides() {
-    embed_asset_tree(
-        "assets/visual-guides",
-        "EMBEDDED_VISUAL_GUIDE_FILES",
-        "visual_guides_embedded.rs",
-    );
-}
-
-fn embed_asset_tree(rel_root: &str, const_name: &str, out_filename: &str) {
-    use std::fmt::Write as _;
-    use std::path::{Path, PathBuf};
-
-    let manifest_dir = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo names CARGO_MANIFEST_DIR"),
-    );
-    let tree_root = manifest_dir.join(rel_root);
-    println!("cargo::rerun-if-changed={rel_root}");
-
-    fn collect(rel_root: &str, root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()))
-            .map(|entry| entry.expect("read_dir entry"))
-            .collect();
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(root)
-                .expect("entry lies under tree_root")
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            println!("cargo::rerun-if-changed={rel_root}/{rel}");
-            if path.is_dir() {
-                collect(rel_root, root, &path, out);
-            } else if path.is_file() {
-                out.push((rel, path));
-            }
-        }
-    }
-
-    let mut files = Vec::new();
-    collect(rel_root, &tree_root, &tree_root, &mut files);
-    files.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-    let mut generated = format!(
-        "// Generated by build.rs from {rel_root}/.\n\
-         pub(super) const {const_name}: &[(&str, &[u8])] = &[\n",
-    );
-    for (rel, abs) in files {
-        let abs_str = abs
-            .to_str()
-            .unwrap_or_else(|| panic!("non-UTF-8 path in {rel_root}: {}", abs.display()));
-        let _ = writeln!(generated, "    ({rel:?}, include_bytes!({abs_str:?})),");
-    }
-    generated.push_str("];\n");
-
-    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo names OUT_DIR"));
-    std::fs::write(out_dir.join(out_filename), generated)
-        .unwrap_or_else(|err| panic!("write {out_filename}: {err}"));
 }
 
 /// Reserves the executable 8 MiB of main-thread stack on Windows, as macOS and Linux give it.
 ///
-/// `shaman` itself runs on a thread of its own with a stack it chose (`src/program.rs`), its main thread only waiting
+/// `shaman` itself runs on a thread of its own with a stack it chose (`shaman::program`), its main thread only waiting
 /// for it; this is for whatever else runs on a binary's main thread, as the test stub does, which Windows gives 1 MiB
 /// unless the executable asks for more: less than a debug build can need.
 fn reserve_main_stack() {

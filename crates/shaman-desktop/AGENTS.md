@@ -35,9 +35,8 @@ crates/shaman-desktop/ci/check-rune-pins.sh
 ```
 
 When this crate comes to depend on another crate of the workspace, directly or through another, add that crate to
-`desktop.yml`'s `paths`: `tests/workflow.rs` fails until you do. It also fails if what ships depends on the root
-package. The Server-backed tests take `shaman` as a dev-dependency, so what the root package is built from is among the
-paths.
+`desktop.yml`'s `paths`: `tests/workflow.rs` fails until you do. It also fails if what ships depends on the
+Server's crate. The Server-backed tests take `shaman-server` as a dev-dependency, so it is among the paths.
 
 ## Running the window
 
@@ -381,7 +380,7 @@ These stand apart from Rune's lock, each for its reason, and the script lists th
   one patch above Rune's 0.2.129, since Cargo can only move them together. Nothing native builds them.
 - `rustix` 0.38 depends on `windows-sys` 0.52 where Rune's lock has 0.59: no crate this workspace builds asks for
   0.59, so the lock does not hold it, and `rustix`'s range lands on the 0.52 it already holds.
-- `bstr` stands at 1.14.0 above Rune's 1.13.1: `similar`, the root package's, brings it in through an optional
+- `bstr` stands at 1.14.0 above Rune's 1.13.1: `similar`, the Server's, brings it in through an optional
   dependency the lock holds, so it is a crate the rest of the workspace builds and the floor is all the rule asks.
 - `tungstenite` is held at 0.29 alone, where Rune's lock holds 0.28 for `dioxus-devtools`, which nothing here builds.
 

@@ -9,7 +9,7 @@
 //!
 //! It keeps no connection to a Relay and waits at none. That, the choice to
 //! Serve through a Relay, the Notices of a Login that lapsed and the Relays a
-//! Config Document pins are a Server's Serving layer (the root crate's `relays`),
+//! Config Document pins are a Server's Serving layer (`shaman-server`'s `relays`),
 //! built over this and attached through [`RelayHooks`]. What a holder keeps
 //! of each entry beyond what is here rides on the entry: stored beside its
 //! own fields, as an extension this writes as it is and never reads

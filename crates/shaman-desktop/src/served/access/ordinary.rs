@@ -325,10 +325,10 @@ fn two_windows_pair_by_ordinary_invites_remove_independently_and_pair_again() {
 fn interactive_terminal_to_desktop_uses_two_servers_and_waits_for_confirmation() {
     use crate::served::relays::DiscoveryRelay;
     use shaman::managed_client::ManagedEvent;
-    use shaman::tui::{
+    use shaman_protocol::{RelayMachinesAnswer, SettingMutation, interactive_pairing::*};
+    use shaman_tui::{
         Application, ApplicationEvent as Event, ApplicationTransition as Transition, CommandId,
     };
-    use shaman_protocol::{RelayMachinesAnswer, SettingMutation, interactive_pairing::*};
     fn invoke(app: &mut Application, id: Id) -> Transition {
         app.handle_event(Event::Command(CommandId::InvokeSemantic(id)))
             .unwrap()

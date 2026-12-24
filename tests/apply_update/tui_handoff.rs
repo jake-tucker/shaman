@@ -10,7 +10,8 @@ use std::{
     time::Duration,
 };
 
-use shaman::{build_identity, managed_client::ManagedClient, tui::UPDATED};
+use shaman::{build_identity, managed_client::ManagedClient};
+use shaman_tui::UPDATED;
 use tokio::time::{Instant, sleep};
 
 use super::{APPLY_DEADLINE, CHANNEL, Faults, InstallKind, Rig, v2};

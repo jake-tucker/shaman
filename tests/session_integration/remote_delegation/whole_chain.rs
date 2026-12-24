@@ -862,7 +862,7 @@ async fn scanned_invite_grants_only_reviewed_access_until_the_phone_is_removed()
     serving.serve().await;
     let invite = serving.invite_granting(routine_work()).await;
     // Redeem only what a scanner reads, then exercise the grant and removal below.
-    let code = shaman::tui::InviteQrCode::of(&invite).unwrap();
+    let code = shaman_tui::InviteQrCode::of(&invite).unwrap();
     let cells =
         crate::support::qr_code::parse_compact_ansi_lines(&code.compact_ansi_lines()).unwrap();
     let scanned = crate::support::qr_code::read_back_compact(&cells).unwrap();

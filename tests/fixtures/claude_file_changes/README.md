@@ -6,7 +6,7 @@ Shaman wrote to its stdin stands as `{"stdin": …}`: the Prompt beginning the T
 answer to an Approval. `<name>.files.json`, where there is one, names the files of the
 workspace as they stood when the Turn began, by name, with what each held.
 
-`src/provider/claude/projection/file_change_diff_tests.rs` makes a workspace holding those
+`crates/shaman-server/src/provider/claude/projection/file_change_diff_tests.rs` makes a workspace holding those
 files, runs every line through the stream a Claude Session's events come from, and compares
 what it keeps of each File Change's diffs with `<name>.expected.json`. That file is keyed by the
 tool use the File Change records. It gives the File Change's events in order: `started`,
@@ -14,7 +14,7 @@ tool use the File Change records. It gives the File Change's events in order: `s
 the File Change's row, and `settled`. Then it gives each set of diffs proposed, how the change
 settled (`completed`, `failed` or `interrupted`), and the diffs reported as it settled. The
 shape is the one every Provider's fixtures of File Change diffs share, in
-`src/file_diffs/fixtures.rs`.
+`crates/shaman-server/src/file_diffs/fixtures.rs`.
 
 These are captures, from Claude Code **2.1.322** (Homebrew cask), with the Model `haiku`, which
 ran `claude-haiku-5-5`. Three processes each worked in a scratch directory made by `mktemp -d`,

@@ -1,4 +1,4 @@
-/// The marker `src/main.rs` gives Shaman's binary, so a unit test starting a Server
+/// The marker the executable's `src/main.rs` gives Shaman's binary, so a unit test starting a Server
 /// in process identifies the library test binary without hashing the whole of it.
 #[cfg(test)]
 #[used]
@@ -70,4 +70,3 @@ use shaman_pairing as pairing;
 pub use shaman_protocol as protocol;
 pub use shaman_protocol::{approval, questionnaire};
 use shaman_text::{ansi, shown_text};
-pub use shaman_tui as tui;

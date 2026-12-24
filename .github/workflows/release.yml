@@ -1,8 +1,8 @@
 name: Release
 
 # Cuts the next release from main: bumps the workspace's version, in `[workspace.package]` of the root Cargo.toml,
-# which the root package and the desktop app inherit, pushes a `chore(release): vX.Y.Z` commit with its tag, opens a
-# draft release noting the Conventional Commits since the previous one, builds every bare `shaman` target into it,
+# which the executable, the Server and the desktop app inherit, pushes a `chore(release): vX.Y.Z` commit with its tag,
+# opens a draft release noting the Conventional Commits since the previous one, builds every bare `shaman` target into it,
 # each attested, packages the desktop app for each target from those attached bare archives, and signs and attaches
 # the release's updater manifest via `manifest.yml`. Publishing the draft is left to a person; once published, the
 # release is immutable.

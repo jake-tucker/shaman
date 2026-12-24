@@ -11,7 +11,7 @@
 //! through. The redeeming half of the Relays — their entries, the logins
 //! that form Logins there, forgetting one, and dialling, proving and joining
 //! at them — is [`relay`]. The Serving side, the offer to pair back and the
-//! short code stay in the root crate's `serving`, and the Serving layer of the
+//! short code stay in `shaman-server`'s `serving`, and the Serving layer of the
 //! Relays in its `relays`, built over these.
 //!
 //! Nothing here names a web framework, a Server's storage or its Settings:

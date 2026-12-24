@@ -55,7 +55,7 @@ uniffi = { version = "=0.32.2", default-features = false }
 
 [dev-dependencies]
 # A real Serving Server in process, which the core pairs with in its tests.
-shaman = { path = "../.." }
+shaman-server = { path = "../shaman-server" }
 # Marks the integration test binary as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
 # executable without hashing the whole of it.
 shaman-build-id = { path = "../shaman-build-id" }

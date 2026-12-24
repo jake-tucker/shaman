@@ -1,7 +1,7 @@
 //! Everything a Peer may ask of a Serving Server, by route, as this build
 //! speaks it: the Serving listener's own routes, the pairing ceremony among
 //! them, and the routes of the Session API it carries on to its Server's own
-//! (`PEER_ROUTES` in the root crate's `serving` names them, each with the
+//! (`PEER_ROUTES` in `shaman-server`'s `serving` names them, each with the
 //! Capability it takes).
 //!
 //! A route is added here as it is added to the Session API, with what it
