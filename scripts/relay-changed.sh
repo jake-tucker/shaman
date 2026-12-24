@@ -39,10 +39,11 @@ if ! git diff --quiet "$previous" "$current" -- .github/workflows/relay-build.ym
 fi
 
 # The [profile.*] tables of the workspace's manifest, which every build of the Relay takes, but for `size`, which
-# builds the thin Client's core alone; their comments and blank lines aside, which build nothing.
+# builds the thin Client's core alone, and `dev`, which no Relay is released from; their comments and blank lines aside,
+# which build nothing.
 profiles() {
   git show "$1:Cargo.toml" \
-    | awk '/^\[/ { keep = ($0 ~ /^\[profile[].]/ && $0 !~ /^\[profile\.size[].]/) } keep' \
+    | awk '/^\[/ { keep = ($0 ~ /^\[profile[].]/ && $0 !~ /^\[profile\.(size|dev)[].]/) } keep' \
     | grep -Ev '^[[:space:]]*(#|$)'
 }
 if [ "$(profiles "$previous")" != "$(profiles "$current")" ]; then

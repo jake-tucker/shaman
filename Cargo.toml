@@ -348,19 +348,28 @@ lto = "thin"
 # Every test binary links the whole of Shaman, and with full debug information each came to about a gigabyte, so a build
 # spent much of its time writing them out. Line tables keep a panic's file and line; for a debugger's view of
 # variables, build with `CARGO_PROFILE_DEV_DEBUG=full`.
+#
+# rustc compiles an incremental crate as one codegen unit or two for each module, and above a limit, 256 unless set here,
+# merges the smallest until they fit. The root crate has some 2,300, and which are merged turns on their sizes: one added
+# statement moved well over a hundred to other units, and each was compiled again. Under a limit no crate reaches, an edit
+# compiles the units it changed. CI builds nothing incrementally, where more units only cost time, so its workflows set 16.
 [profile.dev]
+codegen-units = 4096
 debug = "line-tables-only"
 # macOS otherwise keeps every object file beside the test binaries, and each rebuild adds a full set without removing
 # the last: hundreds of thousands within a day. Security.framework lists the directory of the program that first checks a
 # certificate, so tests then time out. Without them a panic still names its file and line, and a backtrace those of the
-# libraries, but not of the test's own frames; for those, build with `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked`.
+# libraries, but not of the test's own frames; for those, build with `CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked`,
+# into a target directory of its own, since each build then leaves an object file for every codegen unit.
 split-debuginfo = "off"
 
 # Compile third-party dependencies with optimization and without debug info in dev/test builds.
 # Workspace crates stay unoptimized with line tables for fast incremental builds and full panic
 # locations, while hot dependencies (crypto, hashing, compression, SQLite, Rune layout/text
-# shaping) run at near-release speed and test binaries shrink dramatically.
+# shaping) run at near-release speed and test binaries shrink dramatically. They are never built incrementally, for which
+# rustc's own number of codegen units is 16.
 [profile.dev.package."*"]
+codegen-units = 16
 opt-level = 2
 debug = 0
 

@@ -120,6 +120,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nothing is built incrementally here, so the many codegen units `Cargo.toml` allows for local edits only cost time.
+  CARGO_PROFILE_DEV_CODEGEN_UNITS: "16"
   RELEASE_TAG: ${{ inputs.tag }}
 
 jobs:
