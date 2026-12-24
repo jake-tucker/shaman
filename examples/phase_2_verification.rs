@@ -2380,7 +2380,7 @@ async fn run_return_to_direct_quic(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .iter()
                             .any(|(kind, path, _)| {
-                                *kind == ConnectivityTransitionKind::PathChanged
+                                *kind == ConnectivityTransitionKind::Replaced
                                     && *path == Some(ServingPathKind::DirectQuic)
                             });
                     if upgraded {
