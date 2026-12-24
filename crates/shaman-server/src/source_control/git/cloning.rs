@@ -1244,7 +1244,10 @@ mod tests {
         std::fs::create_dir(&work).unwrap();
         git(&work, &["init", "-b", "main"]);
         std::fs::write(work.join("README.md"), "# atlas\n").unwrap();
-        git(&work, &["add", "README.md"]);
+        // Git for Windows turns on autocrlf system-wide, which would check the
+        // README out of a clone with CRLF.
+        std::fs::write(work.join(".gitattributes"), "* -text\n").unwrap();
+        git(&work, &["add", "."]);
         git(
             &work,
             &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],

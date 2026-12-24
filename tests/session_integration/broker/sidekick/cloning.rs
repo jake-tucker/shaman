@@ -69,7 +69,10 @@ pub(super) fn bare_repository(within: &Path, name: &str) -> PathBuf {
     std::fs::create_dir_all(&work).expect("create the working copy");
     git(&work, &["init", "-b", "main"]);
     std::fs::write(work.join("README.md"), readme(name)).expect("write the README");
-    git(&work, &["add", "README.md"]);
+    // Git for Windows turns on autocrlf system-wide, which would check the
+    // README out of a clone with CRLF.
+    std::fs::write(work.join(".gitattributes"), "* -text\n").expect("write the attributes");
+    git(&work, &["add", "."]);
     git(
         &work,
         &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],

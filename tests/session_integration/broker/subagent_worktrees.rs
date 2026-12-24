@@ -49,6 +49,9 @@ impl Spawning {
         let root = tempfile::tempdir().expect("create the fixtures' root");
         let main = root.path().join("main");
         repository(&main);
+        // Git for Windows turns on autocrlf system-wide, which would check
+        // files out with CRLF.
+        git(&main, &["config", "core.autocrlf", "false"]);
         std::fs::write(main.join("notes.txt"), "committed\n").expect("write a tracked file");
         git(&main, &["add", "notes.txt"]);
         commit(&main, "the Agent's own");
