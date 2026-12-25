@@ -271,6 +271,25 @@ fn working_rails_fade_in_and_out_over_four_seconds_while_other_standings_hold_st
     }
 }
 
+/// A Session may work for hours, so its Rail's fade wakes the window by a timer rather than drawing every frame the
+/// display has.
+#[test]
+fn a_working_rail_does_not_draw_at_the_displays_rate() {
+    for scene in ["sidebar-detailed", "sidebar-balanced"] {
+        let rt = posed(scene);
+        assert!(
+            element(&rt, &part(&rt, 0, "rail")).loop_phase.is_some(),
+            "{scene}: the Rail fades"
+        );
+        assert!(!rt.animating, "{scene}: asks for every display frame");
+        let wake = rt.next_wake().expect("the fade wakes the window");
+        assert!(
+            wake.as_secs_f32() > 1.0 / 60.0 && wake.as_secs_f32() < 1.0 / 20.0,
+            "{scene}: wakes in {wake:?}"
+        );
+    }
+}
+
 #[test]
 fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch() {
     let mut rt = Opening::new().open().rt;
