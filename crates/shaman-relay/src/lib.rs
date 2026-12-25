@@ -38,11 +38,11 @@ use axum::{
     Router,
     extract::connect_info::Connected,
     routing::get,
-    serve::{IncomingStream, Listener},
+    serve::{IncomingStream, Listener, ListenerExt as _, TapIo},
 };
 use shaman_relay_protocol::{ENDPOINT_PATH, SPOKEN, Version, parse_address};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
     task::JoinHandle,
 };
@@ -758,8 +758,17 @@ pub(crate) struct Peer {
     pub(crate) begun: listener::Begun,
 }
 
-impl Connected<IncomingStream<'_, listener::Capped<TcpListener>>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, listener::Capped<TcpListener>>) -> Self {
+/// The connections dialled to the Relay, each sending without delay.
+type Dialled = TapIo<TcpListener, fn(&mut TcpStream)>;
+
+fn send_without_delay(stream: &mut TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!("could not send without delay on a connection: {error}");
+    }
+}
+
+impl Connected<IncomingStream<'_, listener::Capped<Dialled>>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, listener::Capped<Dialled>>) -> Self {
         Self {
             address: *stream.remote_addr(),
             begun: stream.io().begun().clone(),
@@ -767,9 +776,9 @@ impl Connected<IncomingStream<'_, listener::Capped<TcpListener>>> for Peer {
     }
 }
 
-impl Connected<IncomingStream<'_, tls::TlsListener<listener::Capped<TcpListener>>>> for Peer {
+impl Connected<IncomingStream<'_, tls::TlsListener<listener::Capped<Dialled>>>> for Peer {
     fn connect_info(
-        stream: IncomingStream<'_, tls::TlsListener<listener::Capped<TcpListener>>>,
+        stream: IncomingStream<'_, tls::TlsListener<listener::Capped<Dialled>>>,
     ) -> Self {
         Self {
             address: *stream.remote_addr(),
@@ -845,6 +854,9 @@ pub async fn start(
         .await
         .with_context(|| format!("listen at {}", config.listen))?;
     let address = listener.local_addr().context("read the Relay's address")?;
+    // What it carries is small and answered at once, and would otherwise wait
+    // on the other end's delayed acknowledgement.
+    let listener: Dialled = listener.tap_io(send_without_delay);
     let udp = if let Some((bind, public)) = &config.udp {
         let public = validate_udp(&public_address, public)?;
         let socket = tokio::net::UdpSocket::bind(bind)

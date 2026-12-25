@@ -3525,6 +3525,7 @@ async fn backgrounding_pauses_http2_keepalive_pings_and_liveness_without_closing
                 let Ok((tcp, _)) = backend_listener.accept().await else {
                     break;
                 };
+                let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else {
@@ -3596,6 +3597,9 @@ async fn backgrounding_pauses_http2_keepalive_pings_and_liveness_without_closing
                 let Ok(server_tcp) = tokio::net::TcpStream::connect(backend_addr).await else {
                     break;
                 };
+                // A ping answered late reads as one never answered.
+                let _ = client_tcp.set_nodelay(true);
+                let _ = server_tcp.set_nodelay(true);
                 let (mut cr, mut cw) = client_tcp.into_split();
                 let (mut sr, mut sw) = server_tcp.into_split();
                 let counter = Arc::clone(&client_to_server_bytes);

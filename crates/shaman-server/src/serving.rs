@@ -6353,6 +6353,11 @@ fn dialled_to(listener: TcpListener) -> Arrivals {
         loop {
             match listener.accept().await {
                 Ok((stream, network_address)) => {
+                    // Frames are small and answered at once, and would
+                    // otherwise wait on the Peer's delayed acknowledgement.
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::debug!("could not send without delay to a Peer: {error}");
+                    }
                     let local_ip = stream.local_addr().ok().map(|a| a.ip());
                     let arrival = Arrival {
                         stream: Box::new(stream),

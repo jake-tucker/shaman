@@ -101,6 +101,9 @@ impl TestRelay {
                     let Ok(onward) = tokio::net::TcpStream::connect(relay).await else {
                         return;
                     };
+                    // Both ends send without delay, and so does the route.
+                    let _ = accepted.set_nodelay(true);
+                    let _ = onward.set_nodelay(true);
                     let index = {
                         let mut noted = noted.lock().expect("the route's notes");
                         noted.push(Carried {

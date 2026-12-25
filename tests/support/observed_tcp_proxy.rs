@@ -82,6 +82,8 @@ impl ObservedTcpProxy {
                 let Ok((mut inbound, _)) = accepted else {
                     break;
                 };
+                // Both ends send without delay, and so does the route.
+                let _ = inbound.set_nodelay(true);
                 opened.send_modify(|count| *count += 1);
                 let place = *opened.borrow();
                 if *stalled_rx.borrow() {
@@ -131,6 +133,7 @@ impl ObservedTcpProxy {
                         dialled = tokio::net::TcpStream::connect(target) => dialled.ok(),
                     };
                     if let Some(mut outbound) = dialled {
+                        let _ = outbound.set_nodelay(true);
                         let mut stall = false;
                         {
                             let transfer = carry(

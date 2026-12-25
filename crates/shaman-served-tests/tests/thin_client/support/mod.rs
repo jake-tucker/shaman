@@ -1110,6 +1110,9 @@ impl Gate {
                     let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
                         return;
                     };
+                    // Both ends send without delay, and so does the gate.
+                    let _ = inbound.set_nodelay(true);
+                    let _ = outbound.set_nodelay(true);
                     let (mut from_phone, mut to_phone) = inbound.into_split();
                     let (mut from_server, mut to_server) = outbound.into_split();
                     tokio::select! {
