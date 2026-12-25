@@ -153,7 +153,8 @@ printf '#!/bin/sh\nif "%s" --held; then echo held; else echo free; fi >> "%s"\ne
 chmod +x "$WORK/checkout/scripts/"* "$WORK/bin/xcodebuild"
 ios() {
   rm -f "$WORK/ios"
-  PATH="$WORK/bin:$PATH" "$WORK/checkout/scripts/ios-test.sh" "$@" > /dev/null 2>&1 || true
+  # Two clones, whatever number suits this machine.
+  SHAMAN_IOS_CLONES=2 PATH="$WORK/bin:$PATH" "$WORK/checkout/scripts/ios-test.sh" "$@" > /dev/null 2>&1 || true
   sort -u "$WORK/ios"
 }
 [ "$(ios all)" = held ] || fail "the whole run took no slot"
