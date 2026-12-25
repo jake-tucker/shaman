@@ -1287,7 +1287,9 @@ named.
 ```
 
 `behind` says Shaman there is too old to be let in until it is updated. An empty `capabilities` is a peer that is
-paused. `paired_at` and `last_seen_at` are RFC 3339 moments in UTC, each null where it is not recorded.
+paused. `paired_at` and `last_seen_at` are RFC 3339 moments in UTC, each null where it is not recorded. A peer that
+is connected may also have `active_paths`, which lists each kind of path it is connected over and how many connections
+it holds there.
 `shaman serve peers update <peer> --json` prints one line too, the peer as it then is: an object as `peers` holds.
 
 Fields may be added; those here keep their meanings. These shapes belong to the command line and do not follow the

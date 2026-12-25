@@ -346,7 +346,13 @@ async fn peers_are_listed_meant_by_name_or_fingerprint_and_removed() {
         .zip(spelled_out["peers"].as_array().unwrap())
     {
         assert_eq!(
-            peer.as_object().unwrap().keys().collect::<Vec<_>>(),
+            peer.as_object()
+                .unwrap()
+                .keys()
+                // Given only while the peer holds a connection, which one that
+                // has just paired may still be closing.
+                .filter(|key| *key != "active_paths")
+                .collect::<Vec<_>>(),
             [
                 "name",
                 "fingerprint",
