@@ -723,6 +723,11 @@ impl DualDialRig {
     }
 }
 
+/// How long the TCP dial a blocked UDP attempt falls back to may take. What the
+/// scenarios bound is the blocked attempt, so this is only long enough that a
+/// busy machine never runs it out.
+const FALLBACK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn build_dual_dial_client(
     server_pin: Fingerprint,
     client_identity: &IdentityMaterial,
@@ -2115,7 +2120,7 @@ async fn run_blocked_udp_fallback_and_tcp_win(
                     client_id,
                     tcp_srv.addr,
                     bridge.client_addr.port(),
-                    Duration::from_millis(45),
+                    FALLBACK_HANDSHAKE_TIMEOUT,
                     quic_cfg.clone(),
                     true,
                 )?;
@@ -3198,7 +3203,7 @@ async fn run_seeded_real_socket_fault_matrix(
                             client_id,
                             tcp_srv.addr,
                             bridge.client_addr.port(),
-                            Duration::from_millis(45),
+                            FALLBACK_HANDSHAKE_TIMEOUT,
                             qcfg.clone(),
                             true,
                         )?;

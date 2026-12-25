@@ -1,7 +1,7 @@
 //! Compiles the executable's half of the updater's test override exactly where the library's build script, which decides
 //! how a build is sealed (ADR-0099), compiles in the library's: see `crates/shaman-server/build.rs`.
 //!
-//! Gives the Windows executables the main-thread stack they have on macOS and Linux, too.
+//! Gives the Windows executables and examples the main-thread stack they have on macOS and Linux, too.
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -28,4 +28,6 @@ fn reserve_main_stack() {
         _ => "-Wl,--stack,8388608",
     };
     println!("cargo::rustc-link-arg-bins={reserve}");
+    // An example's `main` runs there too, whole verification runs among them.
+    println!("cargo::rustc-link-arg-examples={reserve}");
 }
