@@ -25,7 +25,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use tracing_appender::non_blocking::WorkerGuard;
+use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{
     EnvFilter, Layer,
     filter::{FilterExt, LevelFilter, Targets},
@@ -39,6 +39,11 @@ const LOG_DIR: &str = "log";
 const FILTER_ENV_VAR: &str = "SHAMAN_LOG";
 /// Filter applied when `SHAMAN_LOG` is unset or invalid.
 const DEFAULT_FILTER: &str = "warn,shaman=info";
+/// The lines waiting for the Log's writer before more are dropped. The queue is
+/// allocated whole as logging starts, 32 bytes a line, so the crate's default of
+/// 128,000 costs every process 4 MB; this costs half of one, and rides out the
+/// disk standing still for as long as 16,384 lines take to log.
+const QUEUED_LINES: usize = 16_384;
 /// Per-run Log files kept before the oldest are pruned.
 const RETAINED_LOG_FILES: usize = 20;
 /// A Keeper's Log files kept, counted apart from the rest. A Keeper lasts the
@@ -137,7 +142,11 @@ pub fn init_with_filter_directives(
     protect_current_user_file(&path)?;
     prune_stale_log_files(&log_dir, RETAINED_LOG_FILES);
 
-    let (writer, worker) = tracing_appender::non_blocking(file);
+    // Lossy, so a disk that stands still costs lines of the Log and never holds up what logs them.
+    let (writer, worker) = NonBlockingBuilder::default()
+        .buffered_lines_limit(QUEUED_LINES)
+        .lossy(true)
+        .finish(file);
     let (filter, invalid_directives) = filter_from(directives.as_deref());
     tracing_subscriber::registry()
         .with(

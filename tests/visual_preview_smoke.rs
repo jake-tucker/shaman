@@ -382,7 +382,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         key: "assets/0123456789abcdef.png".to_owned(),
         content_hash: "0123456789abcdef".to_owned(),
         mime_type: "image/png".to_owned(),
-        bytes: Arc::from(swatch_png.as_slice()),
+        bytes: bytes::Bytes::copy_from_slice(&swatch_png),
         kind: shaman::visual_preview::CapturedAssetKind::EmbeddedImage,
     };
     let with_asset_html = r#"<!doctype html>
@@ -810,7 +810,7 @@ async fn real_browser_captures_useful_screenshots_diagnostics_and_enforces_stric
         key: "assets/lazy-below-fold.png".to_owned(),
         content_hash: "fedcba9876543210".to_owned(),
         mime_type: "image/png".to_owned(),
-        bytes: Arc::from(swatch_png.as_slice()),
+        bytes: bytes::Bytes::copy_from_slice(&swatch_png),
         kind: shaman::visual_preview::CapturedAssetKind::EmbeddedImage,
     };
     let incomplete_load_html = r#"<!doctype html>
@@ -1355,7 +1355,7 @@ async fn real_browser_renders_bundled_chartjs_offline_with_animation_suppressed_
             key: binding.key.clone(),
             content_hash: binding.content_hash.clone(),
             mime_type: mime,
-            bytes: Arc::from(bytes),
+            bytes: bytes::Bytes::from(bytes),
             kind,
         });
     }
@@ -2204,7 +2204,7 @@ async fn real_browser_renders_motion_d3_lucide_three_and_katex_offline_and_repla
             key: binding.key.clone(),
             content_hash: binding.content_hash.clone(),
             mime_type: mime,
-            bytes: Arc::from(bytes),
+            bytes: bytes::Bytes::from(bytes),
             kind,
         });
     }

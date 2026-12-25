@@ -1468,7 +1468,7 @@ async fn bundled_chartjs_preview_publish_upgrade_move_dedup_and_final_deletion_l
         key: a_js_binding.key.clone(),
         content_hash: a_js_binding.content_hash.clone(),
         mime_type: fetched_js_mime,
-        bytes: Arc::from(fetched_js_bytes),
+        bytes: bytes::Bytes::from(fetched_js_bytes),
         kind: CapturedAssetKind::BundledLibraryRuntime,
     }];
     assert_eq!(replayed_assets[0].bytes.as_ref(), v1_js_bytes.as_slice());
