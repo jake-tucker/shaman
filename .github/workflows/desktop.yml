@@ -5,9 +5,10 @@ name: Desktop
 #
 # On a pull request or a plain manual run (empty `tag`): runs on the five runners `build.yml` uses — clippy and
 # nextest for the app's crate, the smoke (where the debug executable pictures every scene light and dark through the
-# platform's own GPU backend — Metal, D3D12, Vulkan — each exiting 0 with a picture that is not blank), the release
-# executable refusing what it does not take, and on Linux runners validating the desktop entry and icon files. The
-# pictures are kept for a person or an agent to look at; none is compared. A release does not run these checks again.
+# platform's own GPU backend — Metal, D3D12, Vulkan — each exiting 0 with a picture that is not blank), an executable
+# without Rune's tooling refusing what it does not take, and on Linux runners validating the desktop entry and icon
+# files. The pictures are kept for a person or an agent to look at; none is compared. A release does not run these
+# checks again.
 #
 # Given a tag (from `release.yml` via `workflow_call`, or manually via `workflow_dispatch`), packages
 # `shaman-desktop-<tag>-<target>` for each target in a job of its own: takes `shaman` out of the bare archive already
@@ -143,7 +144,7 @@ jobs:
     if: ${{ !inputs.tag }}
     runs-on: ${{ matrix.runner }}
     # A backstop: each test kills an executable that outlives its deadline, but a build or a step that hangs otherwise
-    # holds a runner for six hours. A cold run builds Rune twice, for debug and release.
+    # holds a runner for six hours.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -237,10 +238,14 @@ jobs:
         if: ${{ !cancelled() && contains(matrix.target, 'linux') }}
         run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(linux_visual_webview)'
 
-      - name: Refuse arguments in a release build
+      - name: Refuse arguments without Rune's tooling
         # Where Rune's `tooling` is off, as in what ships: even Rune's own flags are refused, and nothing is pictured.
+        # A debug build but for that, so only Rune and the app are compiled again. `package` asks the same of the
+        # executable a release ships.
         if: ${{ !cancelled() }}
-        run: cargo nextest run --locked --tests --release -p shaman-desktop --target "$TARGET" -E 'binary(arguments)'
+        run: |
+          cargo nextest run --locked -p shaman-desktop --target "$TARGET" --test arguments \
+            --config crates/shaman-desktop/ci/without-tooling.toml
 
       - name: Validate Linux desktop entry and icons
         # Packages a Linux archive with `scripts/package-desktop.sh`, lands its desktop entry and icons under a
@@ -284,8 +289,8 @@ jobs:
   # `shaman` archives to the draft release. Each target runs in its own job with `fail-fast: false`, takes `shaman`
   # out of the bare archive after verifying its `.sha256`, builds `shaman-desktop` with `--profile dist`, packages via
   # `scripts/package-desktop.sh`, attests the package archives and the packaged `shaman-desktop` executable, and
-  # uploads each archive and its `.sha256`. A re-run skips any target whose desktop files are all attached. Nothing
-  # starts a packaged app in CI.
+  # uploads each archive and its `.sha256`. A re-run skips any target whose desktop files are all attached. CI opens no
+  # window of a packaged app: it starts the executable once, before signing, to see it refuse Rune's flags.
   package:
     name: Package ${{ matrix.target }}
     if: ${{ inputs.tag != '' }}
@@ -507,6 +512,20 @@ jobs:
             unset SHAMAN_APPLE_TEAM_ID
           fi
           cargo build --profile dist --locked --target "$TARGET" --package shaman-desktop
+
+      - name: Refuse Rune's flags in the executable that ships
+        # Before anything is signed. One that took the flag would list its scenes, and one that ignored it would open a
+        # window and never end, which the time allowed here ends.
+        if: steps.existing.outputs.skip != 'true'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          code=0
+          said=$("target/$TARGET/dist/shaman-desktop$EXE" --list-scenes 2>&1) || code=$?
+          if [ "$code" != 2 ] || [[ "$said" != *"takes no arguments of its own"* ]]; then
+            echo "::error::The release's shaman-desktop did not refuse --list-scenes: it exited $code, saying: $said"
+            exit 1
+          fi
 
       - name: Import macOS signing identity and notary key
         id: signing

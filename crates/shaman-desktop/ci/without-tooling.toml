@@ -1,0 +1,6 @@
+# Builds the app as a release does where that decides what it takes: Rune's tooling, and the app's scenes, are compiled
+# in where debug assertions are on. Turning them off for the two packages that ask leaves the rest of a debug build to
+# be used again, where a release build would compile all of it once more. Given to Cargo as `--config`.
+[profile.dev.package]
+rune = { debug-assertions = false }
+shaman-desktop = { debug-assertions = false }
