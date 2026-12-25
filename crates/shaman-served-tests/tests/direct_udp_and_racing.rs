@@ -302,10 +302,15 @@ impl RealServerHarness {
     }
 
     async fn enable_loopback_serving(&self) -> (SocketAddr, SocketAddr) {
+        self.enable_serving_at(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+    }
+
+    async fn enable_serving_at(&self, address: IpAddr) -> (SocketAddr, SocketAddr) {
         for mutation in [
             SettingMutation::ServingPort { value: Some(0) },
             SettingMutation::ServingBindAddress {
-                value: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                value: Some(address),
             },
             SettingMutation::ServingEnabled { value: Some(true) },
         ] {
@@ -2333,6 +2338,22 @@ fn local_network_report_prefers_mapping_evidence_when_both_families_time_out() {
     );
     assert!(!message.contains("full-size"));
     assert!(snapshot.shared_diagnostic_note().is_none());
+}
+
+/// Windows refuses, on a socket bound at one IPv6 address, the IPv4 options QUIC
+/// sets on a dual-stack one, so a Server serving there once opened TCP alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_at_one_ipv6_address_serves_quic_there() {
+    timeout(TEST_TIMEOUT, async {
+        let address = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let serving = RealServerHarness::start_as_shipped("quic-one-ipv6").await;
+        let (tcp, udp) = serving.enable_serving_at(address).await;
+        assert_eq!(tcp.ip(), address);
+        assert_eq!(udp.ip(), address);
+        serving.shutdown().await;
+    })
+    .await
+    .expect("within the test's time");
 }
 
 /// A Server that stops tells each QUIC peer so. The OS says nothing for a UDP

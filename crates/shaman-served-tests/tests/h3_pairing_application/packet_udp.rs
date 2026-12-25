@@ -1129,7 +1129,15 @@ async fn check_ipv6(pair: AutomaticPair<'_>) {
         report().ipv6.direct,
         Some(shaman_protocol::connectivity::DirectProbe::Validated)
     );
-    let other = Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+    // `Endpoint::client` makes an IPv6 socket dual-stack, and Windows refuses the
+    // IPv4 options QUIC then sets on one bound at a single IPv6 address.
+    let other = Endpoint::new(
+        noq::EndpointConfig::default(),
+        None,
+        std::net::UdpSocket::bind("[::1]:0").unwrap(),
+        Arc::new(noq::TokioRuntime),
+    )
+    .unwrap();
     let direct = H3PairingDialTarget::new(&other, harness.server_pin, peer, server_addr);
     let (independent, _) = H3PairingClient::connect_authenticated(&direct)
         .await

@@ -5163,6 +5163,10 @@ fn bind_listener(requested: SocketAddr) -> Result<(TcpListener, OpenTcpListener)
 /// mode. `SO_REUSEADDR` / `SO_REUSEPORT` are deliberately NOT set so occupied
 /// ports fail cleanly (allowing automatic fallback to OS-assigned ports and
 /// explicit `serving.udpPort` failure diagnostics without silent hijacking).
+///
+/// At one IPv6 address it takes that address alone: no IPv4 dialer reaches it,
+/// and Windows refuses there the IPv4 options QUIC sets on a dual-stack socket.
+/// The wildcard and IPv4-mapped addresses are what IPv4 dialers do reach.
 fn bind_one_udp(requested: SocketAddr, dual_stack: bool) -> Result<(std::net::UdpSocket, bool)> {
     let domain = match requested {
         SocketAddr::V4(_) => socket2::Domain::IPV4,
@@ -5170,6 +5174,11 @@ fn bind_one_udp(requested: SocketAddr, dual_stack: bool) -> Result<(std::net::Ud
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .context("open Serving UDP socket")?;
+    let reached_over_ipv4 = match requested.ip() {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(ip) => ip.is_unspecified() || ip.to_ipv4_mapped().is_some(),
+    };
+    let dual_stack = dual_stack && reached_over_ipv4;
     let mut actual_dual_stack = false;
     if requested.is_ipv6() {
         socket
