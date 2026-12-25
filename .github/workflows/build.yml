@@ -64,6 +64,7 @@ env:
   CARGO_TERM_COLOR: always
   # Nothing is built incrementally here, so the many codegen units `Cargo.toml` allows for local edits only cost time.
   CARGO_PROFILE_DEV_CODEGEN_UNITS: "16"
+  CARGO_INCREMENTAL: "0"
   RELEASE_TAG: ${{ inputs.tag }}
   # The dist profile's thin LTO is for the binaries that ship. Every other run only leaves a binary to try, so it
   # builds the release profile rather than spend LTO's extra minutes on each runner.
@@ -203,10 +204,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config lld
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: pairing-floor-x86_64-unknown-linux-gnu
-          cache-on-failure: true
       - name: Check pairing wire schema and pinned floor manifest
         run: |
           cargo run --locked -p shaman-pairing-wire -- check
@@ -315,11 +312,16 @@ jobs:
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
           fi
 
+      # The repository's caches share 10 GB, and past that GitHub drops whichever was read longest ago, so what may be
+      # kept is budgeted: these checks' and `desktop.yml`'s, for one target of each platform, and from main alone, whose
+      # caches every branch reads. A pull request's would be read by it alone and push main's out, and one release's
+      # would fill the 10 GB by themselves.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.target }}
           # A run whose tests fail still leaves its compiled dependencies for the next.
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' && (runner.arch == 'X64' || runner.os == 'macOS') }}
 
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
@@ -350,29 +352,6 @@ jobs:
           cargo check --locked -p shaman-protocol -p shaman-client -p shaman-invite -p shaman-pairing -p shaman-quic -p shaman-text \
             -p shaman-identity -p shaman-tls -p shaman-private-files -p shaman-icons -p shaman-client-model -p shaman-thin-client \
             --target aarch64-apple-ios --target aarch64-apple-ios-sim
-
-      # rust-cache restores third-party dependencies in bulk. Limit individual
-      # sccache uploads to workspace crates to stay within GitHub's upload limit.
-      # Install after Clippy, which uses its own workspace wrapper.
-      - &install-sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: env.RELEASE_TAG == ''
-        with:
-          version: v0.21.0
-
-      - &enable-sccache
-        name: Enable sccache for workspace crates
-        if: env.RELEASE_TAG == ''
-        run: |
-          mkdir -p "$RUNNER_TEMP/shaman-cache"
-          wrapper="$RUNNER_TEMP/shaman-cache/sccache${{ matrix.exe }}"
-          SHAMAN_SCCACHE="$SCCACHE_PATH${{ matrix.exe }}" rustc --edition=2024 -D warnings scripts/worktree-cache.rs -o "$wrapper"
-          "$wrapper" --version
-          {
-            echo "SCCACHE_GHA_ENABLED=true"
-            echo "RUSTC_WORKSPACE_WRAPPER=$wrapper"
-            echo "CARGO_INCREMENTAL=0"
-          } >> "$GITHUB_ENV"
 
       - name: Test
         # Build the test harnesses and skip linking the examples. Clippy checks all targets above.
@@ -622,14 +601,6 @@ jobs:
       - name: Install Linux build dependencies
         if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
         run: *linux-deps
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: steps.existing.outputs.skip != 'true'
-        with:
-          key: ${{ matrix.target }}
-
-      - *install-sccache
-      - *enable-sccache
 
       - name: Build
         id: build
