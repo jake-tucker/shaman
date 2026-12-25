@@ -197,6 +197,8 @@ jobs:
           # differently.
           key: desktop-${{ matrix.target }}
           cache-on-failure: true
+          # As `build.yml` keeps its own, within what the repository may hold.
+          save-if: ${{ github.ref == 'refs/heads/main' && (runner.arch == 'X64' || runner.os == 'macOS') }}
 
       - uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
         with:
@@ -480,12 +482,6 @@ jobs:
           if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
           fi
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: steps.existing.outputs.skip != 'true'
-        with:
-          key: desktop-dist-${{ matrix.target }}
-          cache-on-failure: true
 
       - name: Build shaman-desktop
         if: steps.existing.outputs.skip != 'true'
