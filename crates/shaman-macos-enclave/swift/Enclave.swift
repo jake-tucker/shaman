@@ -14,6 +14,9 @@
 // identity.
 // Bytes answered are allocated here and given back to `shaman_se_free_bytes`; a key's handle to
 // `shaman_se_free_handle`.
+//
+// Every call that reaches CryptoKit does so within an autorelease pool of its own. A Rust thread has none, so what
+// CryptoKit and Foundation autorelease would otherwise stay until the thread exits, which a Server's do not.
 
 import CryptoKit
 import Foundation
@@ -93,28 +96,32 @@ private func makeAccessControl() throws -> SecAccessControl {
 /// Whether this Mac has a Secure Enclave to keep keys in.
 @_cdecl("shaman_se_is_available")
 public func shamanSeIsAvailable() -> Bool {
-  SecureEnclave.isAvailable
+  autoreleasepool {
+    SecureEnclave.isAvailable
+  }
 }
 
 /// Whether this Mac, running macOS version, and build SDK offer the Secure Enclave API for `algorithm`.
 @_cdecl("shaman_se_algorithm_support")
 public func shamanSeAlgorithmSupport(_ algorithm: Int32) -> Int32 {
-  guard SecureEnclave.isAvailable else { return supportNoSecureEnclave }
-  switch algorithm {
-  case algP256:
-    return supportAvailable
-  case algMlDsa87, algMlDsa65:
-    #if SHAMAN_MACOS_26_SDK
-      if #available(macOS 26.0, *) {
-        return supportAvailable
-      } else {
-        return supportUnsupportedOsVersion
-      }
-    #else
-      return supportMissingSdkSupport
-    #endif
-  default:
-    return supportUnsupportedOsVersion
+  autoreleasepool { () -> Int32 in
+    guard SecureEnclave.isAvailable else { return supportNoSecureEnclave }
+    switch algorithm {
+    case algP256:
+      return supportAvailable
+    case algMlDsa87, algMlDsa65:
+      #if SHAMAN_MACOS_26_SDK
+        if #available(macOS 26.0, *) {
+          return supportAvailable
+        } else {
+          return supportUnsupportedOsVersion
+        }
+      #else
+        return supportMissingSdkSupport
+      #endif
+    default:
+      return supportUnsupportedOsVersion
+    }
   }
 }
 
@@ -136,57 +143,59 @@ public func shamanSeCreateFor(
   _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
   _ outMessageLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
-  guard SecureEnclave.isAvailable else { return unavailable }
-  do {
-    let access = try makeAccessControl()
-    switch algorithm {
-    case algP256:
-      let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
-      give(key.dataRepresentation, outBlob, outBlobLen)
-      give(key.publicKey.derRepresentation, outPublicKey, outPublicKeyLen)
-      return ok
-    case algMlDsa87:
-      #if SHAMAN_MACOS_26_SDK
-        guard #available(macOS 26.0, *) else {
+  autoreleasepool { () -> Int32 in
+    guard SecureEnclave.isAvailable else { return unavailable }
+    do {
+      let access = try makeAccessControl()
+      switch algorithm {
+      case algP256:
+        let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
+        give(key.dataRepresentation, outBlob, outBlobLen)
+        give(key.publicKey.derRepresentation, outPublicKey, outPublicKeyLen)
+        return ok
+      case algMlDsa87:
+        #if SHAMAN_MACOS_26_SDK
+          guard #available(macOS 26.0, *) else {
+            give(
+              Data("Secure Enclave ML-DSA-87 requires macOS 26 or later".utf8),
+              outMessage, outMessageLen)
+            return algorithmUnsupported
+          }
+          let key = try SecureEnclave.MLDSA87.PrivateKey(accessControl: access)
+          give(key.dataRepresentation, outBlob, outBlobLen)
+          give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+          return ok
+        #else
           give(
-            Data("Secure Enclave ML-DSA-87 requires macOS 26 or later".utf8),
+            Data("Secure Enclave ML-DSA-87 requires a macOS 26 or later SDK and OS".utf8),
             outMessage, outMessageLen)
           return algorithmUnsupported
-        }
-        let key = try SecureEnclave.MLDSA87.PrivateKey(accessControl: access)
-        give(key.dataRepresentation, outBlob, outBlobLen)
-        give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
-        return ok
-      #else
-        give(
-          Data("Secure Enclave ML-DSA-87 requires a macOS 26 or later SDK and OS".utf8),
-          outMessage, outMessageLen)
-        return algorithmUnsupported
-      #endif
-    case algMlDsa65:
-      #if SHAMAN_MACOS_26_SDK
-        guard #available(macOS 26.0, *) else {
+        #endif
+      case algMlDsa65:
+        #if SHAMAN_MACOS_26_SDK
+          guard #available(macOS 26.0, *) else {
+            give(
+              Data("Secure Enclave ML-DSA-65 requires macOS 26 or later".utf8),
+              outMessage, outMessageLen)
+            return algorithmUnsupported
+          }
+          let key = try SecureEnclave.MLDSA65.PrivateKey(accessControl: access)
+          give(key.dataRepresentation, outBlob, outBlobLen)
+          give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+          return ok
+        #else
           give(
-            Data("Secure Enclave ML-DSA-65 requires macOS 26 or later".utf8),
+            Data("Secure Enclave ML-DSA-65 requires a macOS 26 or later SDK and OS".utf8),
             outMessage, outMessageLen)
           return algorithmUnsupported
-        }
-        let key = try SecureEnclave.MLDSA65.PrivateKey(accessControl: access)
-        give(key.dataRepresentation, outBlob, outBlobLen)
-        give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
-        return ok
-      #else
-        give(
-          Data("Secure Enclave ML-DSA-65 requires a macOS 26 or later SDK and OS".utf8),
-          outMessage, outMessageLen)
+        #endif
+      default:
+        give(Data("unsupported Secure Enclave algorithm tag \(algorithm)".utf8), outMessage, outMessageLen)
         return algorithmUnsupported
-      #endif
-    default:
-      give(Data("unsupported Secure Enclave algorithm tag \(algorithm)".utf8), outMessage, outMessageLen)
-      return algorithmUnsupported
+      }
+    } catch {
+      return failed(error, outErrorCode, outMessage, outMessageLen)
     }
-  } catch {
-    return failed(error, outErrorCode, outMessage, outMessageLen)
   }
 }
 
@@ -206,63 +215,65 @@ public func shamanSeOpenFor(
   _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
   _ outMessageLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
-  guard SecureEnclave.isAvailable else { return unavailable }
-  let data = Data(bytes: blob, count: blobLen)
-  do {
-    switch algorithm {
-    case algP256:
-      let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
-      give(key.publicKey.derRepresentation, outPublicKey, outPublicKeyLen)
-      outHandle.pointee = Unmanaged.passRetained(
-        Key { message in try key.signature(for: message).derRepresentation }
-      ).toOpaque()
-      return ok
-    case algMlDsa87:
-      #if SHAMAN_MACOS_26_SDK
-        guard #available(macOS 26.0, *) else {
-          give(
-            Data("Secure Enclave ML-DSA-87 requires macOS 26 or later".utf8),
-            outMessage, outMessageLen)
-          return algorithmUnsupported
-        }
-        let key = try SecureEnclave.MLDSA87.PrivateKey(dataRepresentation: data)
-        give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+  autoreleasepool { () -> Int32 in
+    guard SecureEnclave.isAvailable else { return unavailable }
+    let data = Data(bytes: blob, count: blobLen)
+    do {
+      switch algorithm {
+      case algP256:
+        let key = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: data)
+        give(key.publicKey.derRepresentation, outPublicKey, outPublicKeyLen)
         outHandle.pointee = Unmanaged.passRetained(
-          Key { message in try key.signature(for: message) }
+          Key { message in try key.signature(for: message).derRepresentation }
         ).toOpaque()
         return ok
-      #else
-        give(
-          Data("Secure Enclave ML-DSA-87 requires a macOS 26 or later SDK and OS".utf8),
-          outMessage, outMessageLen)
-        return algorithmUnsupported
-      #endif
-    case algMlDsa65:
-      #if SHAMAN_MACOS_26_SDK
-        guard #available(macOS 26.0, *) else {
+      case algMlDsa87:
+        #if SHAMAN_MACOS_26_SDK
+          guard #available(macOS 26.0, *) else {
+            give(
+              Data("Secure Enclave ML-DSA-87 requires macOS 26 or later".utf8),
+              outMessage, outMessageLen)
+            return algorithmUnsupported
+          }
+          let key = try SecureEnclave.MLDSA87.PrivateKey(dataRepresentation: data)
+          give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+          outHandle.pointee = Unmanaged.passRetained(
+            Key { message in try key.signature(for: message) }
+          ).toOpaque()
+          return ok
+        #else
           give(
-            Data("Secure Enclave ML-DSA-65 requires macOS 26 or later".utf8),
+            Data("Secure Enclave ML-DSA-87 requires a macOS 26 or later SDK and OS".utf8),
             outMessage, outMessageLen)
           return algorithmUnsupported
-        }
-        let key = try SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: data)
-        give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
-        outHandle.pointee = Unmanaged.passRetained(
-          Key { message in try key.signature(for: message) }
-        ).toOpaque()
-        return ok
-      #else
-        give(
-          Data("Secure Enclave ML-DSA-65 requires a macOS 26 or later SDK and OS".utf8),
-          outMessage, outMessageLen)
+        #endif
+      case algMlDsa65:
+        #if SHAMAN_MACOS_26_SDK
+          guard #available(macOS 26.0, *) else {
+            give(
+              Data("Secure Enclave ML-DSA-65 requires macOS 26 or later".utf8),
+              outMessage, outMessageLen)
+            return algorithmUnsupported
+          }
+          let key = try SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: data)
+          give(key.publicKey.rawRepresentation, outPublicKey, outPublicKeyLen)
+          outHandle.pointee = Unmanaged.passRetained(
+            Key { message in try key.signature(for: message) }
+          ).toOpaque()
+          return ok
+        #else
+          give(
+            Data("Secure Enclave ML-DSA-65 requires a macOS 26 or later SDK and OS".utf8),
+            outMessage, outMessageLen)
+          return algorithmUnsupported
+        #endif
+      default:
+        give(Data("unsupported Secure Enclave algorithm tag \(algorithm)".utf8), outMessage, outMessageLen)
         return algorithmUnsupported
-      #endif
-    default:
-      give(Data("unsupported Secure Enclave algorithm tag \(algorithm)".utf8), outMessage, outMessageLen)
-      return algorithmUnsupported
+      }
+    } catch {
+      return failed(error, outErrorCode, outMessage, outMessageLen)
     }
-  } catch {
-    return failed(error, outErrorCode, outMessage, outMessageLen)
   }
 }
 
@@ -281,20 +292,24 @@ public func shamanSeSign(
   _ outMessage: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>,
   _ outMessageLen: UnsafeMutablePointer<Int>
 ) -> Int32 {
-  let key = Unmanaged<Key>.fromOpaque(handle).takeUnretainedValue()
-  do {
-    let signature = try key.signBlock(Data(bytes: message, count: messageLen))
-    give(signature, outSignature, outSignatureLen)
-    return ok
-  } catch {
-    return failed(error, outErrorCode, outMessage, outMessageLen)
+  autoreleasepool { () -> Int32 in
+    let key = Unmanaged<Key>.fromOpaque(handle).takeUnretainedValue()
+    do {
+      let signature = try key.signBlock(Data(bytes: message, count: messageLen))
+      give(signature, outSignature, outSignatureLen)
+      return ok
+    } catch {
+      return failed(error, outErrorCode, outMessage, outMessageLen)
+    }
   }
 }
 
 /// Lets go of a key's handle.
 @_cdecl("shaman_se_free_handle")
 public func shamanSeFreeHandle(_ handle: UnsafeMutableRawPointer) {
-  Unmanaged<Key>.fromOpaque(handle).release()
+  autoreleasepool {
+    Unmanaged<Key>.fromOpaque(handle).release()
+  }
 }
 
 /// Lets go of bytes answered by a call above.

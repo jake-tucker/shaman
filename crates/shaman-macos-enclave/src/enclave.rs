@@ -393,6 +393,69 @@ mod tests {
         ));
     }
 
+    /// What `malloc_zone_statistics` answers, as `<malloc/malloc.h>` lays it out.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MallocStatistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+
+    unsafe extern "C" {
+        fn malloc_zone_statistics(zone: *mut c_void, stats: *mut MallocStatistics);
+    }
+
+    /// The heap bytes this process has in use, across every malloc zone.
+    fn heap_in_use() -> usize {
+        let mut stats = MallocStatistics::default();
+        // SAFETY: a null zone asks for all of them together, and `stats` is writable for the call.
+        unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+        stats.size_in_use
+    }
+
+    /// Opening keys and signing on one thread that never ends, as a Server's do, leaves nothing on the heap: a Rust
+    /// thread has no autorelease pool of its own, so whatever CryptoKit autoreleases outside the bridge's pools stays
+    /// until the thread exits.
+    #[test]
+    #[ignore = "uses this Mac's Secure Enclave"]
+    fn secure_enclave_calls_leave_nothing_on_a_long_lived_thread() {
+        const CALLS: usize = 200;
+        // Under a quarter of what one unpooled ML-DSA signature left, and over what the frameworks' own caches wander by.
+        const ALLOWED_PER_CALL: usize = 512;
+        let left_per_call = |call: &dyn Fn()| {
+            for _ in 0..CALLS {
+                call();
+            }
+            let before = heap_in_use();
+            for _ in 0..CALLS {
+                call();
+            }
+            heap_in_use().saturating_sub(before) / CALLS
+        };
+        for algorithm in [
+            KeyAlgorithm::P256,
+            KeyAlgorithm::MlDsa87,
+            KeyAlgorithm::MlDsa65,
+        ] {
+            let created = match create_for(algorithm) {
+                Ok(created) => created,
+                Err(err) if err.kind() == ErrorKind::AlgorithmUnsupported => {
+                    eprintln!("skipping {algorithm}: {err}");
+                    continue;
+                }
+                Err(err) => panic!("unexpected {algorithm} create failure: {err}"),
+            };
+            let key = Key::open_for(algorithm, &created.blob).unwrap();
+            let signing = left_per_call(&|| drop(key.sign(&[7; 2000]).unwrap()));
+            let opening = left_per_call(&|| drop(Key::open_for(algorithm, &created.blob).unwrap()));
+            eprintln!("{algorithm}: {signing} bytes left per signature, {opening} per open");
+            assert!(signing < ALLOWED_PER_CALL, "{algorithm}: {signing} bytes");
+            assert!(opening < ALLOWED_PER_CALL, "{algorithm}: {opening} bytes");
+        }
+    }
+
     /// A blob the chip did not make is refused for good, as it opens or as it first signs, and never signs: as
     /// `CryptoTokenKit` `-3`, the code a blob another Mac's chip made is refused with.
     #[test]
