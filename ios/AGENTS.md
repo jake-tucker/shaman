@@ -388,7 +388,8 @@ there, for a test that wants the simulator as it stands or the app's container r
 
 A full run, `all`, takes an hour and a half or more by the clock on the Mac the app is written on. The hosted tests wait
 for one another's windows (`OneWindowAtATime`), so they take 11 to 12 minutes even in parallel mode. The script says how
-long each run took.
+long each run took. Each simulator's run waits for the Mac's slot for heavy work (`../scripts/heavy.sh`), unless it is
+narrowed to one class or to tests that use no clones.
 
 On clones each test shares the Mac with three more, so a test that waits on a clock fails there and not alone. Look for
 what is to come and let the deadline be long, as it costs nothing where it comes; let nothing depend on how soon the

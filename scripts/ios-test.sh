@@ -28,6 +28,10 @@
 # named to the tests as SHAMAN_POSE in the test runner's environment. A clone boots closed, so no posed run is made on
 # clones.
 #
+# Each xcodebuild waits for a slot for heavy work (scripts/heavy.sh), which every checkout on the Mac shares, and lets
+# it go as it ends, so others take their turn between one simulator and the next. One that `-only-testing:` narrows to
+# what runs on no clones, a class of UI tests, the hosted tests or the package's, waits for none.
+#
 # Everything chosen is run, whatever fails before it, and the script fails if any of it did, or ran no test. A run whose
 # test runner never started, so that no test ran, is run once more. Result
 # bundles are written to ios/build/results, and what xcodebuild builds beside them.
@@ -144,6 +148,10 @@ clones_for() {
   printf '%s\n' ${classes[@]+"${classes[@]}"} | sort -u | head -n "$clones" | grep -c . || true
 }
 
+# What waits for a slot before it runs the command it is given, or nothing for a focused run.
+slot=("$root/scripts/heavy.sh")
+if ! $posed && [ "${#only[@]}" -gt 0 ] && [ "$(clones_for "${only[@]}")" -le 1 ]; then slot=(); fi
+
 # Reads the result bundle: what ran and where, and each failure. Fails where no test ran, as xcodebuild does not.
 report() {
   local summary
@@ -203,7 +211,8 @@ run() {
     status=0
     bundle="$build/results/$simulator-$scheme-$(date +%Y%m%d-%H%M%S)-$$.xcresult"
     echo "== $simulator, $scheme: $bundle" >&2
-    (cd "$directory" && xcodebuild test "${arguments[@]}" -resultBundlePath "$bundle" "$@") || status=$?
+    (cd "$directory" && ${slot[@]+"${slot[@]}"} xcodebuild test "${arguments[@]}" -resultBundlePath "$bundle" "$@") ||
+      status=$?
     # A build that fails may leave no bundle to read.
     if [ -d "$bundle" ] || [ "$status" = 0 ]; then report "$bundle" >&2 || status=1; fi
     if [ "$status" = 0 ] || [ "$tries" = 2 ] || ! runner_failed "$bundle"; then break; fi
@@ -271,7 +280,7 @@ run_posed() {
     -derivedDataPath "$scratch/derived" -quiet)
   if $ad_hoc; then arguments+=("${ad_hoc_signing[@]}"); fi
   # Built before any pose is held, and so the lock on Device Hub.
-  if ! attend xcodebuild build-for-testing "${arguments[@]}" "$@"; then
+  if ! attend "${slot[@]}" xcodebuild build-for-testing "${arguments[@]}" "$@"; then
     failed+=("posed, which did not build")
     return
   fi
@@ -281,7 +290,8 @@ run_posed() {
     bundle="$build/results/posed-$pose-$(date +%Y%m%d-%H%M%S)-$$.xcresult"
     echo "== posed $pose: $bundle" >&2
     status=0
-    attend env TEST_RUNNER_SHAMAN_POSE="$pose" "$root/scripts/ios-pose.sh" "$pose" -- \
+    # The slot before the lock on Device Hub, so that no pose is held while it waits.
+    attend "${slot[@]}" env TEST_RUNNER_SHAMAN_POSE="$pose" "$root/scripts/ios-pose.sh" "$pose" -- \
       xcodebuild test-without-building "${arguments[@]}" -resultBundlePath "$bundle" -parallel-testing-enabled NO \
       "${row[@]}" ${skips[@]+"${skips[@]}"} "$@" || status=$?
     if [ -d "$bundle" ] || [ "$status" = 0 ]; then report "$bundle" >&2 || status=1; fi
