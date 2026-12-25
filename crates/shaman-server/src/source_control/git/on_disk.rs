@@ -2205,14 +2205,17 @@ mod tests {
         let interim = fixture.root.join("topic-rename-interim");
         std::fs::rename(&topic, &interim).unwrap();
         std::fs::rename(&interim, &upper).unwrap();
-        if std::fs::metadata(&topic).is_ok() {
+        let ignores_case = std::fs::metadata(&topic).is_ok();
+        if ignores_case {
             assert_unavailable_without_git(&topic_checkout, "case-renamed").await;
         }
         std::fs::rename(&upper, &interim).unwrap();
         std::fs::rename(&interim, &topic).unwrap();
         let (reading, commands) = counting_git(fixture.adapter.observe(&topic_checkout)).await;
         assert_eq!(reading.availability, SourceControlAvailability::Available);
-        assert_eq!(commands, 1);
+        // Read as unavailable, it is validated again; never read under another
+        // name, it still stands validated.
+        assert_eq!(commands, usize::from(ignores_case));
         // Replacing the checkout with a symlink onto another Worktree makes the
         // stored path non-canonical too.
         std::fs::remove_dir_all(&topic).unwrap();
