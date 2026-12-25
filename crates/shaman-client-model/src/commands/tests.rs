@@ -891,3 +891,20 @@ fn wsl_open_is_gated_to_windows_and_hidden_on_macos_and_linux() {
         );
     }
 }
+
+/// Each command's descriptor is its own entry in the catalog, and a command carrying something else than its entry's
+/// stand-in finds that entry all the same.
+#[test]
+fn every_command_finds_its_own_descriptor() {
+    for command in descriptors() {
+        assert!(
+            std::ptr::eq(descriptor(command.id), command),
+            "{:?}",
+            command.id
+        );
+    }
+    for columns in [1, 77] {
+        let id = SemanticCommandId::SidebarWidthSet { columns };
+        assert_eq!(descriptor(id).id.as_str(), id.as_str());
+    }
+}
