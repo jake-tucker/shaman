@@ -58,6 +58,9 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
 - Keep ordinary test state in `TMPDIR`. For integration tests that stage executables, app bundles or other large
   fixtures, create temporary directories under `env!("CARGO_TARGET_TMPDIR")` so parallel tests don't fill the macOS
   RAM disk. See `tests/apply_update.rs`.
+- When the disk runs short, `scripts/reclaim-build-output.sh` lists the Cargo output of idle worktrees and the simulators
+  of checkouts that are gone, and `--delete` deletes them. Use it in place of `cargo clean`, which also deletes the notes,
+  evidence and packages kept in `target/`.
 - Before changing code in response to a failure, rerun the failing test against the same build. If it fails
   intermittently, compare repeated runs on your change and on the unchanged baseline.
 - Code must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; CI enforces both on every platform Shaman ships for. The toolchain is pinned in `rust-toolchain.toml`; bump it deliberately.
