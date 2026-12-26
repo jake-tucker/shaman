@@ -2009,6 +2009,8 @@ const MEASURE_CONTENT_JS: &str = r#"(() => {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
 
     #[test]
@@ -2095,21 +2097,21 @@ mod tests {
                 key: "assets/deadbeef.png".to_owned(),
                 content_hash: "deadbeef".to_owned(),
                 mime_type: "image/png".to_owned(),
-                bytes: Arc::from(&b"png-bytes"[..]),
+                bytes: Bytes::from_static(&b"png-bytes"[..]),
                 kind: CapturedAssetKind::EmbeddedImage,
             },
             CapturedVisualAsset {
                 key: "libs/chart.js/chart.umd.min.js".to_owned(),
                 content_hash: "cafebabe".to_owned(),
                 mime_type: "application/javascript".to_owned(),
-                bytes: Arc::from(&b"window.Chart = {};"[..]),
+                bytes: Bytes::from_static(&b"window.Chart = {};"[..]),
                 kind: CapturedAssetKind::BundledLibraryRuntime,
             },
             CapturedVisualAsset {
                 key: "libs/chart.js/LICENSE.md".to_owned(),
                 content_hash: "01234567".to_owned(),
                 mime_type: "text/plain; charset=utf-8".to_owned(),
-                bytes: Arc::from(&b"MIT"[..]),
+                bytes: Bytes::from_static(&b"MIT"[..]),
                 kind: CapturedAssetKind::BundledLibraryLicense,
             },
         ]);
