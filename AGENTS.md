@@ -26,6 +26,11 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   of the workspace; its three narrow local patches (`patches/rustls`, `patches/noq-proto`, `patches/noq`) are linked via
   root `Cargo.toml`'s `[patch.crates-io]` beside Rune's git pins (see `docs/quic-dependency-patches.md`).
 - Run tests with `cargo nextest run --locked --tests` (skips building examples and reports per-test timings); `cargo test` also works. Tests must not wait out production-scale delays: timing constants (timeouts, backoff, keepalive) are injectable via builders such as `ManagedClientConfig::with_startup_timeout`, `ServerTimings`, and `CodexRuntime::with_interrupt_request_timeout`, so inject millisecond-scale values instead of sleeping. On macOS, `scripts/test-on-ramdisk.sh` runs the same suite faster, with TMPDIR on a RAM disk. Tests reach loopback Servers through `support::loopback_client()` (`runtime::loopback_http_client()` in `crates/shaman-server/src`), which skips the system HTTP proxy lookup that costs `reqwest::Client::new()` most of a second per test process on macOS.
+- Checkouts share the machine's cores, so run a full suite or a full build in the machine's one slot for heavy work:
+  `scripts/heavy.sh cargo clippy --locked --all-targets -- -D warnings`. It waits its turn, saying who holds the slot, so
+  run it in the background and let it wait. `scripts/test-on-ramdisk.sh` and `scripts/ios-test.sh` take the slot
+  themselves where a run is not focused. Run focused tests and single-crate builds directly, without it. On Windows, where
+  the script does not run, start a full suite or build only once `Get-Process cargo, rustc` finds none under way.
 - Keep shared crates (`ring`, `rustls`, `reqwest`, `shaman-*`) warm by staying in the workspace default-members feature
   graph: run binaries, examples, and integration tests from the workspace root with `--bin <name>`, `--example <name>`,
   or `--test <target>` **without `-p`**, e.g. `cargo run --locked --bin shaman-pairing-wire -- check`,

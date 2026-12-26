@@ -10,6 +10,9 @@
 # The disk is made on first use and reused until --detach or a reboot. It holds as much of the Mac's memory as has
 # been written to it, up to its size, until it is detached.
 #
+# A run of the whole suite waits for a slot for heavy work (scripts/heavy.sh), which every checkout shares. One narrowed
+# to a crate or to named targets does not; a filter alone still builds every test binary, so it does.
+#
 # Environment:
 #   SHAMAN_TEST_RAMDISK_MB  The disk's size when it is made. Defaults to 2048.
 #
@@ -21,6 +24,8 @@ VOLUME=/Volumes/shaman-test-ram
 
 # Enough descriptors for the Relay tests, which open more than macOS's default 256.
 ulimit -n 4096 2> /dev/null || true
+
+heavy="$(cd "$(dirname "$0")" && pwd)/heavy.sh"
 
 if [ "${1:-}" = --detach ]; then
   if [ "$(uname -s)" = Darwin ] && [ -d "$VOLUME" ]; then
@@ -43,6 +48,16 @@ if [ "$default_targets" = true ]; then
   set -- --tests "$@"
 fi
 
+focused=false
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    -p*|--package|--package=*|--lib|--bin|--bin=*|--example|--example=*|--test|--test=*|--bench|--bench=*)
+      focused=true
+      break ;;
+  esac
+done
+
 if [ "$(uname -s)" = Darwin ]; then
   if [ ! -d "$VOLUME" ]; then
     size_mb=${SHAMAN_TEST_RAMDISK_MB:-2048}
@@ -53,4 +68,7 @@ if [ "$(uname -s)" = Darwin ]; then
   export TMPDIR="$VOLUME/tmp/"
 fi
 
-exec cargo nextest run "$@"
+if [ "$focused" = true ]; then
+  exec cargo nextest run "$@"
+fi
+exec "$heavy" cargo nextest run "$@"
