@@ -1,11 +1,11 @@
 name: Build
 
-# Checks and builds Shaman for every platform it ships for. A PR or a plain manual run checks formatting, lints,
-# tests, and keeps the archives as short-lived workflow artifacts. Given a tag, it attaches the archives to that
-# tag's draft release instead, one per target as each finishes, each beside a .sha256 file of its checksum that
-# the install scripts verify the download against without calling GitHub's rate-limited API; a target already
-# attached is not rebuilt, so re-running failed jobs (or dispatching again with the same tag) finishes a partial
-# release.
+# Checks Shaman on every platform it ships for, and builds it for them. A PR or a plain manual run checks formatting,
+# lints and tests, and builds the executable alone, optimized, on macOS; a manual run asked for `archives` builds
+# every target's instead, and keeps them as short-lived workflow artifacts. Given a tag, it attaches the archives to
+# that tag's draft release, one per target as each finishes, each beside a .sha256 file of its checksum that the
+# install scripts verify the download against without calling GitHub's rate-limited API; a target already attached is
+# not rebuilt, so re-running failed jobs (or dispatching again with the same tag) finishes a partial release.
 #
 # A release attests each archive's build provenance, and the binary's inside it, before attaching it, so
 # `gh attestation verify <file> --repo jake-tucker/shaman` traces either to the run and commit that built it.
@@ -21,6 +21,10 @@ on:
         description: Draft release to attach the archives to, e.g. v1.2.3. Leave empty for a plain build.
         type: string
         default: ""
+      archives:
+        description: Without a tag, build every target's archive too, kept as artifacts for a week.
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       tag:
@@ -261,8 +265,8 @@ jobs:
             docs/validation/fixtures/*.json \
             docs/validation/baselines/*.json
 
-  # Checks and downloadable archives run independently on the same five targets.
-  # A tagged release builds only the archives, with the existing signing and attestation steps.
+  # Checks and archives run independently on the same five targets. A tagged release builds only the archives, with the
+  # existing signing and attestation steps; any other run builds them only where it is asked to.
   check:
     name: ${{ matrix.target }}
     if: ${{ !inputs.tag }}
@@ -503,8 +507,37 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1
           pwsh -NoProfile -File scripts/test-install.ps1
 
+  # What the checks above never compile, on one platform where no archive is built: the executable's package alone,
+  # which takes none of the features the tests' dev-dependencies turn on, and without debug assertions. macOS, as the
+  # linkage a release is held to can be checked there alone.
+  executable:
+    name: Executable alone
+    if: ${{ !inputs.tag && !inputs.archives }}
+    runs-on: macos-26
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-apple-darwin
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain
+        run: *toolchain
+
+      - name: Build
+        run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman --bin shaman
+
+      - name: Check the macOS binary's linkage
+        run: scripts/check-macos-linkage.sh "target/$TARGET/$BUILD_PROFILE/shaman"
+
   build:
     name: Build ${{ matrix.target }}
+    if: ${{ inputs.tag || inputs.archives }}
     environment: ${{ inputs.tag && matrix.exe == '.exe' && 'windows-signing' || '' }}
     runs-on: ${{ matrix.runner }}
     permissions:
