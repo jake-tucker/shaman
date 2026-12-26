@@ -15,6 +15,23 @@ name: Build
 
 on:
   pull_request:
+    # Everything but the prose no test or job reads, so a change to that alone runs nothing. The rest of `docs` is
+    # read: `docs/relay` is compiled into tests, `docs/validation` is held public-safe below, and tests hold
+    # `docs/release-signing.md` and, in the desktop app's crate, `docs/desktop-walks.md` to what they must say. The last
+    # pattern a file matches decides, so a document a test comes to read is named after the pattern that leaves it out.
+    paths:
+      - "**"
+      - "!**/AGENTS.md"
+      - "!**/CLAUDE.md"
+      - "!CONTEXT.md"
+      - "!docs/*.md"
+      - "!docs/adr/**"
+      - "!docs/agents/**"
+      - "!docs/benchmarks/**"
+      - "!docs/performance/**"
+      - "!docs/release-notes/**"
+      - docs/desktop-walks.md
+      - docs/release-signing.md
   workflow_dispatch:
     inputs:
       tag:
