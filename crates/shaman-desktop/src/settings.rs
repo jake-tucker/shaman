@@ -3982,9 +3982,8 @@ fn text_list_controls(
 /// Builds a pointer-only segmented control track using `SegmentedMetrics` (avoiding inner `focus_group` Tab stops so
 /// the settings listbox stays one roving Tab stop per spec E12).
 ///
-/// Workaround over Rune at rev `07bf8c5`: `rune_kit::SegmentedControl` hard-codes `.focus_group()` and
-/// `.focusable(true)` segments with `.on_press(...)` and fixed `"segment{i}"` keys. This goes away once
-/// `SegmentedControl` supports non-focusable pointer-only segments with caller-scoped keys.
+/// Workaround over Rune at rev `5a3d0566`: `rune_kit::SegmentedControl` hard-codes `.focus_group()` and
+/// `.focusable(true)` segments. This goes away once `SegmentedControl` supports non-focusable pointer-only segments.
 fn segmented_track(
     setting_key: &'static str,
     labels: Vec<String>,

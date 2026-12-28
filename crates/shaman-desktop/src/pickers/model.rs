@@ -959,11 +959,11 @@ fn model_details_section(model: &ModelDescriptor, glyph: Option<char>, kit: &Kit
 
 fn model_options_section(options: &[OptionRowView], editable: bool, kit: &Kit) -> El {
     let c = &kit.c;
-    // Workaround over Rune at rev `07bf8c5`: `rune_kit::SegmentedControl` hard-codes `.focus_group()`
-    // and `.focusable(true)` segments with fixed `"segment{i}"` keys. Nesting it inside our
-    // Tab-ordered option rows would add inner Tab stops and overwrite per-choice keys, so we paint
-    // the exact same track and spring indicator directly over `SegmentedMetrics` (as `settings.rs`
-    // does). Goes away once `SegmentedControl` supports non-focusable segments with caller keys.
+    // Workaround over Rune at rev `5a3d0566`: `rune_kit::SegmentedControl` hard-codes
+    // `.focus_group()` and `.focusable(true)` segments. Nesting it inside our Tab-ordered option
+    // rows would add inner Tab stops, so we paint the exact same track and spring indicator
+    // directly over `SegmentedMetrics` (as `settings.rs` does). Goes away once `SegmentedControl`
+    // supports non-focusable segments.
     let m = kit
         .metrics
         .segmented

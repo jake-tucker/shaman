@@ -1017,14 +1017,12 @@ struct RowLayout {
 /// short window.
 fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     let c = &kit.c;
-    // Workaround over Rune at rev `07bf8c5`: `rune_kit::PopupList::build_list`
-    // marks disabled items `.disabled(true)` rather than `.aria_disabled(true)`
-    // and provides no slot for an attached status footer strip beneath the
-    // listbox, whereas E4/E16 require stale/limit-reached Skill rows announced
-    // via `aria_disabled` and a status footer row inside the same box head.
-    // Building the virtualized list directly over `PopupRowMetrics`,
-    // `fit_scroll`, and `scroll_bar` goes away once `PopupList` supports
-    // `aria_disabled` option rows and an optional footer strip.
+    // Workaround over Rune at rev `5a3d0566`: `rune_kit::PopupList::build_list`
+    // marks disabled items `.disabled(true)` rather than `.aria_disabled(true)`,
+    // whereas E4/E16 require stale/limit-reached Skill rows announced via
+    // `aria_disabled`. Building the virtualized list directly over
+    // `PopupRowMetrics`, `fit_scroll`, and `scroll_bar` goes away once
+    // `PopupList` supports `aria_disabled` option rows.
     let row_m = kit
         .metrics
         .popup_row
