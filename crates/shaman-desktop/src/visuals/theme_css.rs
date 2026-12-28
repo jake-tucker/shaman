@@ -209,11 +209,7 @@ impl VisualThemeCss {
     }
 
     /// Looks up one documented variable's resolved CSS value.
-    #[cfg(any(debug_assertions, test))]
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
+    #[cfg(any(target_os = "linux", debug_assertions, test))]
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.variables
             .iter()
@@ -245,10 +241,6 @@ impl VisualThemeCss {
     /// - `data-shaman-theme="light"|"dark"` on `<html>`
     /// - Frozen, unprivileged `window.shaman = { isPreview: false, appearance, ready() }`
     ///   with zero host APIs, zero credentials, and zero Broker access
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
     pub(crate) fn bootstrap_script(&self) -> String {
         let css_json = escape_js_string(&self.stylesheet());
         let appearance = self.appearance();
@@ -338,10 +330,6 @@ impl VisualThemeCss {
     /// JavaScript snippet evaluated in an already-loaded visual when the
     /// viewing window's theme or light/dark appearance changes, updating every
     /// CSS variable live without reloading or losing interaction state.
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
     pub(crate) fn live_update_script(&self) -> String {
         let css_json = escape_js_string(&self.stylesheet());
         let appearance = self.appearance();
@@ -371,10 +359,6 @@ impl VisualThemeCss {
     /// JavaScript snippet updating wheel-input capture inside an already-loaded
     /// visual (`false` while unfocused inline so transcript scrolling keeps
     /// priority; `true` once deliberately focused or expanded).
-    #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        allow(dead_code)
-    )]
     pub(crate) fn input_capture_script(capture: bool) -> &'static str {
         if capture {
             "if (typeof globalThis.__shamanSetInputCapture === 'function') globalThis.__shamanSetInputCapture(true);"

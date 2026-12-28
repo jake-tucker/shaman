@@ -153,6 +153,23 @@ pub fn verify_linux_visual_host_on_main_thread(captured_png: &[u8]) -> Result<()
     visuals::linux::verify_linux_visual_host_on_main_thread(captured_png)
 }
 
+/// Runs this process as the web view helper where it was started as one, which a test that mounts a page is too.
+#[doc(hidden)]
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub fn run_linux_visual_helper_if_asked() -> Option<ExitCode> {
+    visuals::linux::helper::is_asked_for().then(visuals::linux::helper::run)
+}
+
+/// Mounts a page through the web view helper in an X11 window and checks what it could and could not do, or answers
+/// why this machine shows no live visual. `centre` reads the colour at the middle of a PNG.
+#[doc(hidden)]
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub fn verify_linux_live_page(
+    centre: impl Fn(&[u8]) -> [u8; 3],
+) -> Result<Result<(), String>, String> {
+    visuals::linux::live_check::verify_live_page(centre)
+}
+
 /// UI-thread native Windows WebView2 live PNG capture verification entry point
 /// invoked by `tests/windows_visual_webview.rs` (`#1239`).
 #[doc(hidden)]
@@ -165,6 +182,10 @@ pub fn verify_windows_webview2_live_capture_on_ui_thread() -> Result<LiveCapture
 /// Runs the app: refuses what it was given, hands the launch to a window already open on its Channel, or opens one
 /// and returns once it closes.
 pub fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if visuals::linux::helper::is_asked_for() {
+        return visuals::linux::helper::run();
+    }
     let executable = own_executable();
     let poses = launch::poses(
         rune::is_headless(),

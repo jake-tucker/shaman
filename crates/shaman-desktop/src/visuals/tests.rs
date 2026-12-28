@@ -1735,6 +1735,53 @@ fn sample_document_bundle() -> shaman_client_model::visuals::VisualDocumentBundl
 }
 
 #[test]
+fn a_slot_that_would_cover_the_still_is_drawn_only_once_its_page_is_ready() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 420,
+        captured_height: 420,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |_| {});
+    let host = opened.recorded.visual_host.clone();
+    host.set_slot_hides_still(true);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) => Some(request),
+            _ => None,
+        })
+        .expect("the document is asked for");
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    let shows_still = |rt: &Runtime<Window>| find(rt, &inline_preview_key(&card_key)).is_some();
+    let mounted = host.mounts()[0].id;
+    assert!(shows_still(&opened.rt));
+    assert!(opened.rt.native_views().is_empty(), "loading");
+
+    host.emit(mounted, crate::os::VisualInstanceEvent::Ready);
+    settle(&mut opened.rt);
+    assert!(!shows_still(&opened.rt));
+    assert_eq!(opened.rt.native_views().len(), 1, "ready");
+
+    press(&mut opened.rt, &super::inline_restart_key(&card_key));
+    settle(&mut opened.rt);
+    assert!(shows_still(&opened.rt));
+    assert!(opened.rt.native_views().is_empty(), "loading again");
+}
+
+#[test]
 fn interactive_visual_shows_still_while_loading_mounts_native_view_updates_theme_live_and_restarts()
 {
     let measurements = VisualMeasurements {

@@ -405,6 +405,8 @@ struct LiveVisualInstance {
     slot: NativeView,
     hosted: Option<Box<dyn HostedVisual>>,
     status: LiveVisualStatus,
+    /// Whether `slot` would cover the still while its page loads ([`VisualHost::slot_hides_still`]).
+    slot_hides_still: bool,
     suspended: bool,
     input_capture: bool,
     last_visible_tick: u64,
@@ -701,6 +703,17 @@ impl VisualStore {
             LiveVisualStatus::Ready => Some((instance.slot.clone(), true)),
             LiveVisualStatus::Failed(_) => None,
         }
+    }
+
+    /// Whether `card_key`'s slot is left undrawn for now, as its page is loading and the slot would cover the still.
+    /// It stays attached to the window meanwhile, at the size it had.
+    fn leaves_slot_undrawn(&self, card_key: &str) -> bool {
+        self.live_instances
+            .borrow()
+            .get(card_key)
+            .is_some_and(|instance| {
+                instance.slot_hides_still && matches!(instance.status, LiveVisualStatus::Loading)
+            })
     }
 
     /// Whether `card_key` currently has a ready live interactive instance.
@@ -1435,6 +1448,7 @@ impl VisualStore {
                                 hosted.set_input_capture(true);
                             }
                             instance.hosted = Some(hosted);
+                            instance.slot_hides_still = host.slot_hides_still();
                             instance.status = LiveVisualStatus::Loading;
                         }
                     }
@@ -1489,6 +1503,7 @@ impl VisualStore {
                             title: card.title,
                             initial_size: card.initial_size,
                         },
+                        slot_hides_still: false,
                         suspended: false,
                         input_capture: want_capture,
                         last_visible_tick: tick,
@@ -1858,6 +1873,7 @@ impl VisualStore {
                 slot: NativeView::new(),
                 hosted: None,
                 status: LiveVisualStatus::Ready,
+                slot_hides_still: false,
                 suspended: false,
                 input_capture: false,
                 last_visible_tick: tick,
@@ -3457,6 +3473,22 @@ fn noting_focus(
     }
 }
 
+/// The slot a visual's page loads in, laid over its still at its full size and out of reach of the pointer and keyboard.
+fn loading_slot(window: &Window, card_key: &str, slot: &NativeView, key: String, kit: &Kit) -> El {
+    let over = el()
+        .key(key)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(kit.radius.md)
+        .inert();
+    if window.visuals.leaves_slot_undrawn(card_key) {
+        over
+    } else {
+        over.native_view(slot)
+    }
+}
+
 /// Renders one inline placed visual (between Agent Message paragraphs) or one
 /// unplaced settled-Turn visual card with reserved measured dimensions, live
 /// isolated [`NativeView`] once ready (falling back to the stored still while
@@ -3758,15 +3790,13 @@ pub(crate) fn inline_card(
                 .max_w(max_w)
                 .h(preview_h)
                 .child(still_preview)
-                .child(
-                    el().key(inline_live_key(card_key))
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .radius(kit.radius.md)
-                        .inert()
-                        .native_view(&slot),
-                )
+                .child(loading_slot(
+                    window,
+                    card_key,
+                    &slot,
+                    inline_live_key(card_key),
+                    kit,
+                ))
         } else {
             still_preview
         }
@@ -3923,15 +3953,13 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
                 .grow(1.0)
                 .min_h(0.0)
                 .child(still_backdrop)
-                .child(
-                    el().key(VIEWER_LIVE_KEY)
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .radius(kit.radius.md)
-                        .inert()
-                        .native_view(&slot),
-                )
+                .child(loading_slot(
+                    window,
+                    &viewer_state.instance_key,
+                    &slot,
+                    VIEWER_LIVE_KEY.to_owned(),
+                    kit,
+                ))
         };
 
         let ctx_target = viewer_target;

@@ -182,11 +182,13 @@ jobs:
         # Rune links libxkbcommon and libwayland-client, so their development packages are needed to build. The smoke
         # draws with lavapipe, Mesa's software Vulkan driver, since the runners have no GPU; it needs no display.
         # desktop-file-utils provides `desktop-file-validate` to validate `ai.shaman.desktop.desktop`.
+        # The web view helper runs WebKit2GTK 4.1 in its bubblewrap sandbox, on a display of Xvfb's.
         # Windows and macOS install nothing.
         if: contains(matrix.target, 'linux')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers pkg-config lld desktop-file-utils
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev mesa-vulkan-drivers pkg-config lld desktop-file-utils \
+            libwebkit2gtk-4.1-0 bubblewrap xdg-dbus-proxy xvfb xauth
           # x86_64 already links with Rust's bundled lld; elsewhere the system linker is much slower.
           if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
             echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
@@ -236,9 +238,17 @@ jobs:
         run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(windows_visual_webview)'
 
       - name: Verify Linux visual host capabilities, fallback, clipping, and isolation
-        # Runs the harness-free Linux visual host smoke test on Linux runners.
+        # Runs the harness-free Linux visual host smoke test on Linux runners, a live page among it.
         if: ${{ !cancelled() && contains(matrix.target, 'linux') }}
-        run: cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(linux_visual_webview)'
+        env:
+          SHAMAN_REQUIRE_LIVE_VISUALS: "1"
+        run: |
+          # Ubuntu 24.04 restricts unprivileged user namespaces by default; allow WebKitGTK's sandbox on the runner
+          # rather than going without it.
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          xvfb-run -a cargo nextest run --locked -p shaman-desktop --target "$TARGET" -E 'binary(linux_visual_webview)'
 
       - name: Refuse arguments without Rune's tooling
         # Where Rune's `tooling` is off, as in what ships: even Rune's own flags are refused, and nothing is pictured.
