@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
+
 use crate::{
     clock::ServerClock,
     protocol::{PreviewId, SessionId, SessionTimestamp, TurnId},
@@ -48,7 +50,7 @@ pub struct CapturedVisualAsset {
     pub key: String,
     pub content_hash: String,
     pub mime_type: String,
-    pub bytes: Arc<[u8]>,
+    pub bytes: Bytes,
     pub kind: CapturedAssetKind,
 }
 

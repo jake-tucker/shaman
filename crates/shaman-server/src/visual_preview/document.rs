@@ -24,8 +24,9 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
+
+use bytes::Bytes;
 
 use super::{
     CapturedAssetKind, CapturedVisualAsset, PreviewError,
@@ -757,7 +758,7 @@ impl<'a> AssetCapturer<'a> {
             key: key.clone(),
             content_hash,
             mime_type: descriptor.mime_type,
-            bytes: Arc::from(bytes),
+            bytes: Bytes::from(bytes),
             kind: CapturedAssetKind::EmbeddedImage,
         });
         Ok(key)

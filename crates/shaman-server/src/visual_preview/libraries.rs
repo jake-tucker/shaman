@@ -25,6 +25,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::store::{CapturedAssetKind, CapturedVisualAsset};
@@ -198,14 +199,14 @@ struct StoredLibraryAsset {
     expected_bytes: u64,
     expected_sha256: String,
     required_assets: Vec<String>,
-    bytes: Arc<[u8]>,
+    bytes: Bytes,
 }
 
 #[derive(Clone, Debug)]
 struct StoredLibrary {
     spec: BundledLibrarySpec,
     license_key: String,
-    license_bytes: Arc<[u8]>,
+    license_bytes: Bytes,
 }
 
 /// Immutable, integrity-verified catalog of bundled visual libraries.
@@ -274,8 +275,9 @@ impl BundledLibraryCatalog {
     }
 
     /// Parses and strictly verifies a catalog from `(relative_path, bytes)`
-    /// slices (including `manifest.json`).
-    pub fn from_embedded_slice(files: &[(&str, &[u8])]) -> Result<Self, CatalogError> {
+    /// slices (including `manifest.json`), borrowing every file from the binary
+    /// rather than copying it onto the heap.
+    pub fn from_embedded_slice(files: &[(&str, &'static [u8])]) -> Result<Self, CatalogError> {
         let mut map: HashMap<&str, &[u8]> = HashMap::with_capacity(files.len());
         for &(rel, data) in files {
             map.insert(rel, data);
@@ -287,19 +289,19 @@ impl BundledLibraryCatalog {
         })?;
         let manifest_str = std::str::from_utf8(manifest_bytes)
             .map_err(|err| CatalogError(format!("manifest is not valid UTF-8: {err}")))?;
-        let owned: HashMap<String, Arc<[u8]>> = files
+        let borrowed: HashMap<String, Bytes> = files
             .iter()
             .filter(|&&(rel, _)| rel != MANIFEST_FILENAME)
-            .map(|&(rel, data)| (rel.to_owned(), Arc::from(data)))
+            .map(|&(rel, data)| (rel.to_owned(), Bytes::from_static(data)))
             .collect();
-        Self::from_manifest_json(manifest_str, owned)
+        Self::from_manifest_json(manifest_str, borrowed)
     }
 
     /// Parses and strictly verifies a catalog from a JSON manifest string and
     /// an in-memory file map (`file` -> bytes).
     pub fn from_manifest_json(
         manifest_json: &str,
-        files: HashMap<String, Arc<[u8]>>,
+        files: HashMap<String, Bytes>,
     ) -> Result<Self, CatalogError> {
         let manifest: BundledLibraryManifest = serde_json::from_str(manifest_json)
             .map_err(|err| CatalogError(format!("invalid bundled library manifest JSON: {err}")))?;
@@ -311,7 +313,7 @@ impl BundledLibraryCatalog {
     /// SHA-256 digest.
     pub fn from_manifest_and_files(
         manifest: BundledLibraryManifest,
-        files: HashMap<String, Arc<[u8]>>,
+        files: HashMap<String, Bytes>,
     ) -> Result<Self, CatalogError> {
         if manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(CatalogError(format!(
@@ -518,7 +520,7 @@ impl BundledLibraryCatalog {
         };
         let mut assets_by_key = ready.assets_by_key.clone();
         let entry = assets_by_key.get_mut(asset_key)?;
-        entry.bytes = Arc::from(tampered_bytes);
+        entry.bytes = Bytes::from(tampered_bytes);
         Some(Self {
             state: Arc::new(CatalogState::Ready(CatalogReady {
                 manifest: ready.manifest.clone(),
@@ -578,8 +580,8 @@ impl BundledLibraryCatalog {
             }],
         };
         let mut files = HashMap::new();
-        files.insert(file, Arc::from(js_bytes));
-        files.insert(lic_file, Arc::from(license_bytes));
+        files.insert(file, Bytes::from(js_bytes));
+        files.insert(lic_file, Bytes::from(license_bytes));
         Self::from_manifest_and_files(manifest, files)
     }
 
@@ -799,7 +801,7 @@ impl BundledLibraryCatalog {
                 key: entry.key.clone(),
                 content_hash: entry.expected_sha256.clone(),
                 mime_type: entry.mime_type.clone(),
-                bytes: Arc::clone(&entry.bytes),
+                bytes: entry.bytes.clone(),
                 kind: CapturedAssetKind::BundledLibraryRuntime,
             });
         }
@@ -826,7 +828,7 @@ impl BundledLibraryCatalog {
             key: lib.license_key.clone(),
             content_hash: lib.spec.license.sha256.clone(),
             mime_type: BUNDLED_LICENSE_MIME_TYPE.to_owned(),
-            bytes: Arc::clone(&lib.license_bytes),
+            bytes: lib.license_bytes.clone(),
             kind: CapturedAssetKind::BundledLibraryLicense,
         });
 
@@ -1055,6 +1057,23 @@ mod tests {
         }
     }
 
+    /// The libraries come to megabytes, so the server's catalog reads them where
+    /// the binary holds them, and a preview shares them in turn.
+    #[test]
+    fn bundled_assets_are_borrowed_from_the_binary() {
+        let resolved = BundledLibraryCatalog::bundled()
+            .resolve("libs/chart.js", BundledAssetUsage::Script)
+            .expect("resolve Chart.js");
+        for asset in &resolved.assets {
+            let file = asset.key.strip_prefix(BUNDLED_LIB_PREFIX).unwrap();
+            let (_, embedded) = embedded::EMBEDDED_VISUAL_LIB_FILES
+                .iter()
+                .find(|(rel, _)| *rel == file)
+                .expect("the asset is embedded");
+            assert_eq!(asset.bytes.as_ptr(), embedded.as_ptr(), "{file}");
+        }
+    }
+
     #[test]
     fn rejects_unknown_traversal_wrong_usage_and_unverified_assets() {
         let catalog = BundledLibraryCatalog::bundled();
@@ -1152,9 +1171,9 @@ mod tests {
             }],
         };
         let mut files = HashMap::new();
-        files.insert("katex/katex.min.css".to_owned(), Arc::from(css));
-        files.insert("katex/fonts/demo.woff2".to_owned(), Arc::from(font));
-        files.insert("katex/LICENSE".to_owned(), Arc::from(lic));
+        files.insert("katex/katex.min.css".to_owned(), Bytes::from(css));
+        files.insert("katex/fonts/demo.woff2".to_owned(), Bytes::from(font));
+        files.insert("katex/LICENSE".to_owned(), Bytes::from(lic));
 
         let catalog = BundledLibraryCatalog::from_manifest_and_files(manifest, files)
             .expect("multi-asset catalog verifies");
@@ -1232,8 +1251,8 @@ mod tests {
             }],
         };
         let mut files = HashMap::new();
-        files.insert("bad-mime/app.exe".to_owned(), Arc::from(payload));
-        files.insert("bad-mime/LICENSE".to_owned(), Arc::from(lic));
+        files.insert("bad-mime/app.exe".to_owned(), Bytes::from(payload));
+        files.insert("bad-mime/LICENSE".to_owned(), Bytes::from(lic));
         let err = BundledLibraryCatalog::from_manifest_and_files(manifest, files)
             .expect_err("unsupported MIME type must be rejected");
         assert!(

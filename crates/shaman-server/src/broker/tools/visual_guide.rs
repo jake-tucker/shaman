@@ -163,7 +163,7 @@ struct GuideTopicSpec {
 #[derive(Clone, Debug)]
 struct VerifiedGuideTopic {
     spec: GuideTopicSpec,
-    content: Arc<str>,
+    content: &'static str,
 }
 
 impl VerifiedGuideTopic {
@@ -185,7 +185,7 @@ impl VerifiedGuideTopic {
 struct CatalogReady {
     topics: Vec<VerifiedGuideTopic>,
     #[cfg(test)]
-    notices: Arc<str>,
+    notices: &'static str,
 }
 
 #[derive(Debug)]
@@ -236,8 +236,8 @@ impl VisualGuideCatalog {
         }
     }
 
-    fn from_embedded_slice(files: &[(&str, &[u8])]) -> Result<Self, GuideCatalogError> {
-        let mut map: HashMap<&str, &[u8]> = HashMap::with_capacity(files.len());
+    fn from_embedded_slice(files: &[(&str, &'static [u8])]) -> Result<Self, GuideCatalogError> {
+        let mut map: HashMap<&str, &'static [u8]> = HashMap::with_capacity(files.len());
         for &(rel, data) in files {
             map.insert(rel, data);
         }
@@ -452,7 +452,7 @@ impl VisualGuideCatalog {
 
             topics.push(VerifiedGuideTopic {
                 spec,
-                content: Arc::from(text),
+                content: text,
             });
         }
 
@@ -460,7 +460,7 @@ impl VisualGuideCatalog {
             state: Arc::new(CatalogState::Ready(CatalogReady {
                 topics,
                 #[cfg(test)]
-                notices: Arc::from(_notices_text),
+                notices: _notices_text,
             })),
         })
     }
@@ -635,7 +635,7 @@ fn topic_answer(topic: &VerifiedGuideTopic) -> Value {
         title: topic.spec.title.as_str(),
         summary: topic.spec.summary.as_str(),
         category: topic.spec.category.as_str(),
-        content: &topic.content,
+        content: topic.content,
         provenance,
     })
     .expect("visual guide topic always serializes")
@@ -837,7 +837,7 @@ mod tests {
     fn tampered_guide_snapshot_fails_closed_on_hash_or_crlf_mismatch() {
         let good_md = b"# Design\n\nFlexible guidance.\n";
         let good_notices = b"# Notices\n";
-        let manifest = json!({
+        let manifest: &'static str = json!({
             "schema_version": 1,
             "notices": {
                 "file": "NOTICES.md",
@@ -862,7 +862,8 @@ mod tests {
                 },
             }],
         })
-        .to_string();
+        .to_string()
+        .leak();
 
         let valid = VisualGuideCatalog::from_embedded_slice(&[
             ("manifest.json", manifest.as_bytes()),
@@ -883,7 +884,7 @@ mod tests {
         );
 
         let crlf = b"# Design\r\n\r\nFlexible guidance.\r\n";
-        let crlf_manifest = json!({
+        let crlf_manifest: &'static str = json!({
             "schema_version": 1,
             "notices": {
                 "file": "NOTICES.md",
@@ -908,7 +909,8 @@ mod tests {
                 },
             }],
         })
-        .to_string();
+        .to_string()
+        .leak();
         let crlf_err = VisualGuideCatalog::from_embedded_slice(&[
             ("manifest.json", crlf_manifest.as_bytes()),
             ("NOTICES.md", good_notices),
@@ -1035,7 +1037,6 @@ mod tests {
                 .find(|t| t.spec.id == id)
                 .unwrap_or_else(|| panic!("missing topic `{id}`"))
                 .content
-                .as_ref()
         };
 
         // Theme topic documents every single `--shaman-*` CSS variable and live theme event.

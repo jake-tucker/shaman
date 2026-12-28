@@ -1931,6 +1931,8 @@ pub(crate) fn format_compact_bytes(bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::{Barrier, Notify};
@@ -2359,7 +2361,7 @@ mod tests {
                 key: "huge.bin".to_owned(),
                 content_hash: "deadbeef".to_owned(),
                 mime_type: "application/octet-stream".to_owned(),
-                bytes: Arc::from(vec![0u8; MAX_PUBLISHED_VISUAL_BYTES + 1]),
+                bytes: Bytes::from(vec![0u8; MAX_PUBLISHED_VISUAL_BYTES + 1]),
                 kind: CapturedAssetKind::EmbeddedImage,
             }],
             viewport_width: 760,
@@ -2606,7 +2608,7 @@ mod tests {
                 key: "libs/huge/huge.js".to_owned(),
                 content_hash: lib_hash.clone(),
                 mime_type: "application/javascript".to_owned(),
-                bytes: Arc::from(lib_bytes),
+                bytes: Bytes::from(lib_bytes),
                 kind: CapturedAssetKind::BundledLibraryRuntime,
             }],
             viewport_width: 760,
