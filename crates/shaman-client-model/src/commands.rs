@@ -13,6 +13,8 @@ pub(crate) mod catalog;
 #[cfg(test)]
 mod tests;
 
+use std::{collections::HashMap, sync::LazyLock};
+
 use crate::{
     chord::{Chord, Modifiers, WindowChord},
     metrics::{InsightsPanel, MetricsMeasure, MetricsRange, MetricsTab},
@@ -1849,49 +1851,61 @@ pub fn window_chords(
     })
 }
 
+/// The catalog's entry for `id`. Looked up by hash, since the desktop app asks for each of its menu bar's commands
+/// several times over in every frame.
 pub fn descriptor(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
+    static BY_ID: LazyLock<HashMap<SemanticCommandId, &'static SemanticCommandDescriptor>> =
+        LazyLock::new(|| descriptors().map(|command| (command.id, command)).collect());
+    BY_ID
+        .get(&id)
+        .copied()
+        .unwrap_or_else(|| descriptor_whatever_it_carries(id))
+}
+
+/// The catalog's entry for a command whose `id` carries what the reader pointed at, a row or a width, which the catalog
+/// lists once with a stand-in for it.
+fn descriptor_whatever_it_carries(id: SemanticCommandId) -> &'static SemanticCommandDescriptor {
     SEMANTIC_COMMANDS
         .iter()
         .chain(NUMERIC_INSERT_COMMANDS.iter())
         .find(|command| {
-            command.id == id
-                || matches!(
-                    (command.id, id),
-                    (
-                        SemanticCommandId::SidebarWidthSet { .. },
-                        SemanticCommandId::SidebarWidthSet { .. }
-                    ) | (
-                        SemanticCommandId::AsideWidthSet { .. },
-                        SemanticCommandId::AsideWidthSet { .. }
-                    ) | (
-                        SemanticCommandId::PointerClick { .. },
-                        SemanticCommandId::PointerClick { .. }
-                    ) | (
-                        SemanticCommandId::MetricsBucketSelect { .. },
-                        SemanticCommandId::MetricsBucketSelect { .. }
-                    ) | (
-                        SemanticCommandId::MetricsSeriesToggle { .. },
-                        SemanticCommandId::MetricsSeriesToggle { .. }
-                    ) | (
-                        SemanticCommandId::MetricsSeriesSolo { .. },
-                        SemanticCommandId::MetricsSeriesSolo { .. }
-                    ) | (
-                        SemanticCommandId::MetricsSessionOpen { .. },
-                        SemanticCommandId::MetricsSessionOpen { .. }
-                    ) | (
-                        SemanticCommandId::MetricsPanelItemSelect { .. },
-                        SemanticCommandId::MetricsPanelItemSelect { .. }
-                    ) | (
-                        SemanticCommandId::MetricsPanelItemOpen { .. },
-                        SemanticCommandId::MetricsPanelItemOpen { .. }
-                    ) | (
-                        SemanticCommandId::MetricsPanelScrollUp { .. },
-                        SemanticCommandId::MetricsPanelScrollUp { .. }
-                    ) | (
-                        SemanticCommandId::MetricsPanelScrollDown { .. },
-                        SemanticCommandId::MetricsPanelScrollDown { .. }
-                    )
+            matches!(
+                (command.id, id),
+                (
+                    SemanticCommandId::SidebarWidthSet { .. },
+                    SemanticCommandId::SidebarWidthSet { .. }
+                ) | (
+                    SemanticCommandId::AsideWidthSet { .. },
+                    SemanticCommandId::AsideWidthSet { .. }
+                ) | (
+                    SemanticCommandId::PointerClick { .. },
+                    SemanticCommandId::PointerClick { .. }
+                ) | (
+                    SemanticCommandId::MetricsBucketSelect { .. },
+                    SemanticCommandId::MetricsBucketSelect { .. }
+                ) | (
+                    SemanticCommandId::MetricsSeriesToggle { .. },
+                    SemanticCommandId::MetricsSeriesToggle { .. }
+                ) | (
+                    SemanticCommandId::MetricsSeriesSolo { .. },
+                    SemanticCommandId::MetricsSeriesSolo { .. }
+                ) | (
+                    SemanticCommandId::MetricsSessionOpen { .. },
+                    SemanticCommandId::MetricsSessionOpen { .. }
+                ) | (
+                    SemanticCommandId::MetricsPanelItemSelect { .. },
+                    SemanticCommandId::MetricsPanelItemSelect { .. }
+                ) | (
+                    SemanticCommandId::MetricsPanelItemOpen { .. },
+                    SemanticCommandId::MetricsPanelItemOpen { .. }
+                ) | (
+                    SemanticCommandId::MetricsPanelScrollUp { .. },
+                    SemanticCommandId::MetricsPanelScrollUp { .. }
+                ) | (
+                    SemanticCommandId::MetricsPanelScrollDown { .. },
+                    SemanticCommandId::MetricsPanelScrollDown { .. }
                 )
+            )
         })
         .expect("every semantic command ID has one descriptor")
 }

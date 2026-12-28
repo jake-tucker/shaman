@@ -14,6 +14,8 @@
 //! Menus are declared on macOS alone (`Platform::Mac`, and `AppHandle::set_menu` / `App::standard_menus` are compiled
 //! only under `#[cfg(target_os = "macos")]`).
 
+use std::sync::LazyLock;
+
 use rune::{KeyPlatform, Shortcut};
 #[cfg(any(target_os = "macos", test))]
 use rune::{MenuItem, Tx};
@@ -164,61 +166,89 @@ pub(crate) fn mac_shortcut(chord: Chord) -> Shortcut {
     })
 }
 
+/// One entry as the catalog alone decides it, before the window says how it reads and whether it can act.
+enum Slot {
+    Separator(MenuLocation),
+    Item {
+        id: SemanticCommandId,
+        location: MenuLocation,
+        opens_picker: bool,
+        key_equivalent: Option<Shortcut>,
+    },
+}
+
+/// The menu bar's entries as the catalog decides them, worked out once: [`sync`] asks for them in every frame.
+fn slots() -> &'static [Slot] {
+    static SLOTS: LazyLock<Vec<Slot>> = LazyLock::new(|| {
+        let mut slots = Vec::new();
+        for group in MENU_GROUPS {
+            let location = location_for(group);
+            let commands = listed_commands().filter(|command| {
+                command.group() == Some(group)
+                    && command.offered_to_on(ClientKind::Desktop, chord::Platform::MacOs)
+                    // "Quit Shaman" is Rune's own built-in Quit item in the Shaman menu, not a second one.
+                    && command.id != SemanticCommandId::ApplicationExit
+            });
+            for command in commands {
+                if group == CommandGroup::App
+                    && (command.id == SemanticCommandId::SettingsOpen
+                        || command.id == SemanticCommandId::RemoteRetry)
+                {
+                    // Rune inserts app-menu items immediately after About and before its own separator above
+                    // Services / Hide / Quit, so frame Settings… in its own section above Retry remote and Restart
+                    // server.
+                    slots.push(Slot::Separator(MenuLocation::App));
+                }
+                slots.push(Slot::Item {
+                    id: command.id,
+                    location,
+                    opens_picker: command.listed.is_some_and(|listed| listed.opens_picker),
+                    key_equivalent: command
+                        .window
+                        .and_then(|window_chord| window_chord.on(chord::Platform::MacOs))
+                        .map(mac_shortcut),
+                });
+            }
+        }
+        slots
+    });
+    &SLOTS
+}
+
 /// Builds the full list of app menu bar entries for `window`'s current state.
 pub(crate) fn build(window: &Window) -> Vec<MenuEntry> {
     let covered = window.window_covered();
     let ctx = window.availability_context();
     let panes = window.pane_visibility();
-    let mut entries = Vec::new();
-
-    for group in MENU_GROUPS {
-        let location = location_for(group);
-        let commands = listed_commands().filter(|command| {
-            command.group() == Some(group)
-                && command.offered_to_on(ClientKind::Desktop, chord::Platform::MacOs)
-                // "Quit Shaman" is Rune's own built-in Quit item in the Shaman menu, not a second one.
-                && command.id != SemanticCommandId::ApplicationExit
-        });
-        for command in commands {
-            if group == CommandGroup::App
-                && (command.id == SemanticCommandId::SettingsOpen
-                    || command.id == SemanticCommandId::RemoteRetry)
-            {
-                // Rune inserts app-menu items immediately after About and before its own separator above
-                // Services / Hide / Quit, so frame Settings… in its own section above Retry remote and Restart server.
-                entries.push(MenuEntry::Separator(MenuLocation::App));
-            }
-            let base_title = window
-                .model
-                .command_title(command.id, ClientKind::Desktop, panes);
-            let opens_picker = command.listed.is_some_and(|listed| listed.opens_picker);
-            let title = if opens_picker {
-                format!("{base_title}…")
-            } else {
-                base_title.to_owned()
-            };
-            let key_equivalent = command
-                .window
-                .and_then(|window_chord| window_chord.on(chord::Platform::MacOs))
-                .map(mac_shortcut);
-            let enabled = !covered
-                && window
-                    .model
-                    .command_availability(command.id, &ctx)
-                    .is_available();
-            entries.push(MenuEntry::Item(MenuItemSpec {
-                id: command.id,
+    slots()
+        .iter()
+        .map(|slot| match slot {
+            Slot::Separator(location) => MenuEntry::Separator(*location),
+            Slot::Item {
+                id,
                 location,
-                title,
+                opens_picker,
                 key_equivalent,
-                keys_first: true,
-                enabled,
-                checked: false,
-            }));
-        }
-    }
-
-    entries
+            } => {
+                let base_title = window.model.command_title(*id, ClientKind::Desktop, panes);
+                let title = if *opens_picker {
+                    format!("{base_title}…")
+                } else {
+                    base_title.to_owned()
+                };
+                MenuEntry::Item(MenuItemSpec {
+                    id: *id,
+                    location: *location,
+                    title,
+                    key_equivalent: key_equivalent.clone(),
+                    keys_first: true,
+                    enabled: !covered
+                        && window.model.command_availability(*id, &ctx).is_available(),
+                    checked: false,
+                })
+            }
+        })
+        .collect()
 }
 
 /// Recomputes the desired macOS menu bar for `window` and sends it through `window.services.menu_bar` whenever any
