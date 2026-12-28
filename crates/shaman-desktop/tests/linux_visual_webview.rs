@@ -20,6 +20,10 @@ const TESTS: &[(&str, fn())] = &[
         "a_live_page_runs_its_scripts_and_reaches_nothing_outside_its_visual",
         a_live_page_runs_its_scripts_and_reaches_nothing_outside_its_visual,
     ),
+    (
+        "a_page_caught_in_a_script_comes_back_on_a_restart",
+        a_page_caught_in_a_script_comes_back_on_a_restart,
+    ),
 ];
 
 #[cfg(not(all(target_os = "linux", debug_assertions)))]
@@ -164,7 +168,18 @@ fn a_live_page_runs_its_scripts_and_reaches_nothing_outside_its_visual() {
             frame.height as usize / 2 * frame.line_size + frame.width as usize / 2 * samples;
         [pixels[middle], pixels[middle + 1], pixels[middle + 2]]
     };
-    match shaman_desktop::verify_linux_live_page(centre) {
+    settle(shaman_desktop::verify_linux_live_page(centre));
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn a_page_caught_in_a_script_comes_back_on_a_restart() {
+    settle(shaman_desktop::verify_linux_stuck_page_restarts());
+}
+
+/// Fails on a check that failed, and on a machine that runs no live page where one is expected to.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn settle(checked: Result<Result<(), String>, String>) {
+    match checked {
         Ok(Ok(())) => {}
         Ok(Err(why)) if std::env::var_os(REQUIRE_LIVE_PAGE).is_none() => {
             println!("no live page on this machine: {why}");

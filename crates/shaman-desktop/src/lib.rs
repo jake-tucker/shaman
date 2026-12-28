@@ -170,6 +170,14 @@ pub fn verify_linux_live_page(
     visuals::linux::live_check::verify_live_page(centre)
 }
 
+/// Restarts a page caught in a script without end and checks it comes back, or answers why this machine shows no live
+/// visual.
+#[doc(hidden)]
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub fn verify_linux_stuck_page_restarts() -> Result<Result<(), String>, String> {
+    visuals::linux::live_check::verify_stuck_page_restarts()
+}
+
 /// UI-thread native Windows WebView2 live PNG capture verification entry point
 /// invoked by `tests/windows_visual_webview.rs` (`#1239`).
 #[doc(hidden)]

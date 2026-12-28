@@ -1735,7 +1735,7 @@ fn sample_document_bundle() -> shaman_client_model::visuals::VisualDocumentBundl
 }
 
 #[test]
-fn a_slot_that_would_cover_the_still_is_drawn_only_once_its_page_is_ready() {
+fn a_slot_that_would_hide_the_still_stays_beneath_it_until_its_page_is_ready() {
     let measurements = VisualMeasurements {
         viewport_width: 760,
         content_width: 760,
@@ -1766,19 +1766,31 @@ fn a_slot_that_would_cover_the_still_is_drawn_only_once_its_page_is_ready() {
 
     let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
     let shows_still = |rt: &Runtime<Window>| find(rt, &inline_preview_key(&card_key)).is_some();
+    // Whether the still covers the whole of the one slot, which is then attached and never seen.
+    let covers_slot = |rt: &Runtime<Window>| {
+        let [slot] = rt.native_views() else {
+            panic!("one slot is drawn");
+        };
+        slot.occluders.iter().any(|above| {
+            (0..2).all(|at| {
+                above.rect[at] <= slot.rect[at]
+                    && above.rect[at] + above.rect[at + 2] >= slot.rect[at] + slot.rect[at + 2]
+            })
+        })
+    };
     let mounted = host.mounts()[0].id;
     assert!(shows_still(&opened.rt));
-    assert!(opened.rt.native_views().is_empty(), "loading");
+    assert!(covers_slot(&opened.rt), "loading");
 
     host.emit(mounted, crate::os::VisualInstanceEvent::Ready);
     settle(&mut opened.rt);
     assert!(!shows_still(&opened.rt));
-    assert_eq!(opened.rt.native_views().len(), 1, "ready");
+    assert!(!covers_slot(&opened.rt), "ready");
 
     press(&mut opened.rt, &super::inline_restart_key(&card_key));
     settle(&mut opened.rt);
     assert!(shows_still(&opened.rt));
-    assert!(opened.rt.native_views().is_empty(), "loading again");
+    assert!(covers_slot(&opened.rt), "loading again");
 }
 
 #[test]

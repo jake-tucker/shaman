@@ -214,8 +214,20 @@ libraries! {
             webkit_settings_set_enable_developer_extras: unsafe extern "C" fn(Ptr, c_int);
             webkit_settings_set_javascript_can_open_windows_automatically: unsafe extern "C" fn(Ptr, c_int);
             webkit_web_view_get_type: unsafe extern "C" fn() -> usize;
+            webkit_web_view_terminate_web_process: unsafe extern "C" fn(Ptr);
             webkit_web_view_set_background_color: unsafe extern "C" fn(Ptr, *const Rgba);
             webkit_web_view_load_uri: unsafe extern "C" fn(Ptr, *const c_char);
+            webkit_web_view_call_async_javascript_function: unsafe extern "C" fn(
+                Ptr,
+                *const c_char,
+                isize,
+                Ptr,
+                *const c_char,
+                *const c_char,
+                Ptr,
+                AsyncReady,
+                Ptr,
+            );
             webkit_web_view_evaluate_javascript: unsafe extern "C" fn(
                 Ptr, *const c_char, isize, *const c_char, *const c_char, Ptr, Option<AsyncReady>, Ptr,
             );

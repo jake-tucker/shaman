@@ -766,6 +766,9 @@ fn start_helper() -> Result<Helper, String> {
     // The file this process runs, even where an update has since put another in its place.
     let mut child = Command::new("/proc/self/exe")
         .arg(helper::HELPER_ARGUMENT)
+        // Left with the screen's own DPI, as Rune is, GTK draws a page's text the size of Shaman's.
+        .env_remove("GDK_SCALE")
+        .env_remove("GDK_DPI_SCALE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

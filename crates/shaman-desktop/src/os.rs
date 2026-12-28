@@ -564,7 +564,7 @@ pub(crate) trait VisualHost {
 
     /// Whether a slot covers what the window draws beneath it even while its web view has nothing to show.
     ///
-    /// Such a slot is drawn only until its visual is mounted, and again once it is ready, so the still shows between.
+    /// Such a slot is drawn beneath the still until its visual is ready, where Rune attaches it without showing it.
     fn slot_hides_still(&self) -> bool {
         false
     }

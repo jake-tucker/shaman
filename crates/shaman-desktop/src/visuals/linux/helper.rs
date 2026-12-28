@@ -25,6 +25,7 @@ use std::process::ExitCode;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use shaman_client_model::visuals::VisualDocumentBundle;
 
@@ -42,8 +43,11 @@ use crate::visuals::theme_css::VisualThemeCss;
 /// The one argument that starts this executable as the helper.
 pub(crate) const HELPER_ARGUMENT: &str = "--visual-helper";
 
-/// How far a wheel's notch scrolls, in points, as on Windows.
-const POINTS_PER_NOTCH: f64 = 100.0;
+/// How far a wheel's notch scrolls, in points: as far as Rune scrolls the transcript for one on Linux.
+const POINTS_PER_NOTCH: f64 = 120.0;
+
+/// How long the main thread has to end the pages once Shaman is gone.
+const LAST_MOMENT: Duration = Duration::from_secs(1);
 
 const TRUE: c_int = 1;
 const FALSE: c_int = 0;
@@ -74,6 +78,7 @@ const WEBKIT_POLICY_NAVIGATION: c_int = 0;
 const WEBKIT_POLICY_RESPONSE: c_int = 2;
 const WEBKIT_NETWORK_ERROR_CANCELLED: c_int = 302;
 const WEBKIT_POLICY_ERROR_INTERRUPTED: c_int = 102;
+const WEBKIT_WEB_PROCESS_TERMINATED_BY_API: c_int = 2;
 
 /// Turns a handler to the type `g_signal_connect_data` takes, holding it to the signature named.
 macro_rules! handler {
@@ -114,6 +119,8 @@ struct Page {
     /// Whether the window truly has the keyboard, rather than the pointer resting on it.
     focused: Cell<bool>,
     captures_input: Cell<bool>,
+    /// How many loads the page has begun, which tells the one under way from one a restart cut short.
+    loads: Cell<u64>,
     /// Whether the load under way has failed, whose end WebKit reports as any other's.
     load_failed: Cell<bool>,
 }
@@ -241,10 +248,14 @@ fn start() -> Result<(), String> {
                 // SAFETY: GLib takes a source from any thread, and runs it on the main one.
                 unsafe { wake(0, on_requests, ptr::null_mut(), ptr::null_mut()) };
             }
-            // Shaman is gone, or cannot be followed. This ends whatever the main thread is at, and WebKit's own
-            // processes follow it.
-            // SAFETY: ends the process and runs nothing of it.
-            unsafe { libc::_exit(0) }
+            // Shaman is gone, or cannot be followed. The main thread ends the pages and then this process, and has a
+            // moment to, as it may be stuck.
+            // SAFETY: as above. The last ends the process and runs nothing of it.
+            unsafe {
+                wake(0, on_end, ptr::null_mut(), ptr::null_mut());
+                std::thread::sleep(LAST_MOMENT);
+                libc::_exit(0)
+            }
         })
         .map_err(|error| error.to_string())?;
 
@@ -404,6 +415,7 @@ impl Helper {
             }
             HelperRequest::Restart { look } => {
                 self.dress(&page, &look);
+                self.end_process(&page);
                 self.load(&page);
             }
             HelperRequest::Snapshot { request_id } => {
@@ -423,6 +435,7 @@ impl Helper {
             HelperRequest::Close => {
                 // Forgotten first, so its window's end is not told of as a loss.
                 self.pages.borrow_mut().remove(&handle);
+                self.end_process(&page);
                 // SAFETY: the page was mounted until now, so its window lives.
                 unsafe { (l.gtk_widget_destroy)(page.window) };
             }
@@ -493,6 +506,7 @@ impl Helper {
                 background: Cell::new(WHITE),
                 focused: Cell::new(false),
                 captures_input: Cell::new(false),
+                loads: Cell::new(0),
                 load_failed: Cell::new(false),
             })
         };
@@ -656,7 +670,17 @@ impl Helper {
         }
     }
 
+    /// Ends the web process of `page`. Asked to end or to load anew, a page caught in a script would first finish it,
+    /// and WebKit gives one that never does a quarter of a minute.
+    fn end_process(&self, page: &Page) {
+        // What still waits on the load under way is answered as its process ends, and is then of a load gone by.
+        page.loads.set(page.loads.get() + 1);
+        // SAFETY: the page's view lives as long as its window, which is not destroyed yet.
+        unsafe { (self.libraries.webkit_web_view_terminate_web_process)(page.view) };
+    }
+
     fn load(&self, page: &Page) {
+        page.loads.set(page.loads.get() + 1);
         let url = c_string(VISUAL_DOCUMENT_URL);
         // SAFETY: WebKit copies the address.
         unsafe { (self.libraries.webkit_web_view_load_uri)(page.view, url.as_ptr()) };
@@ -675,6 +699,32 @@ impl Helper {
                 ptr::null_mut(),
                 None,
                 ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Tells Shaman the page is ready once it has drawn itself. A page has loaded a few frames before it is first drawn,
+    /// and shown any sooner would stand blank in place of its still.
+    fn tell_once_drawn(&self, page: &Page) {
+        // The second frame begins once the first is drawn.
+        const DRAWN: &CStr = c"return new Promise((drawn) => \
+            requestAnimationFrame(() => requestAnimationFrame(() => drawn())))";
+        let load = Box::into_raw(Box::new((page.handle, page.loads.get())));
+        // SAFETY: WebKit copies the script, which runs in a world of its own, where the page cannot hold it up.
+        // `on_drawn` takes `load` back.
+        unsafe {
+            (self
+                .libraries
+                .webkit_web_view_call_async_javascript_function)(
+                page.view,
+                DRAWN.as_ptr(),
+                -1,
+                ptr::null_mut(),
+                c"shaman".as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                on_drawn,
+                load.cast(),
             );
         }
     }
@@ -823,9 +873,20 @@ unsafe extern "C" fn on_load(_view: Ptr, event: c_int, data: Ptr) {
                 &page,
                 VisualThemeCss::input_capture_script(page.captures_input.get()),
             );
-            helper.tell(page.handle, &VisualInstanceEvent::Ready);
+            helper.tell_once_drawn(&page);
         }
         _ => {}
+    }
+}
+
+/// The page has drawn itself, or could not say so and is shown all the same, unless it has begun another load since.
+unsafe extern "C" fn on_drawn(_view: Ptr, _result: Ptr, load: Ptr) {
+    // SAFETY: `tell_once_drawn` made it, for this one call.
+    let (handle, load) = unsafe { *Box::from_raw(load.cast::<(VisualHandle, u64)>()) };
+    let helper = helper();
+    let page = helper.pages.borrow().get(&handle).cloned();
+    if page.is_some_and(|page| page.loads.get() == load) {
+        helper.tell(handle, &VisualInstanceEvent::Ready);
     }
 }
 
@@ -864,10 +925,23 @@ unsafe extern "C" fn on_load_failed(
     TRUE
 }
 
-unsafe extern "C" fn on_terminated(_view: Ptr, _reason: c_int, data: Ptr) {
-    if let Some(page) = page(data) {
+unsafe extern "C" fn on_terminated(_view: Ptr, reason: c_int, data: Ptr) {
+    if reason != WEBKIT_WEB_PROCESS_TERMINATED_BY_API
+        && let Some(page) = page(data)
+    {
         helper().fail(page.handle, "Visual web content process terminated.");
     }
+}
+
+/// Ends the pages, and this process with them.
+unsafe extern "C" fn on_end(_data: Ptr) -> c_int {
+    let helper = helper();
+    let pages = helper.pages.take();
+    for page in pages.values() {
+        helper.end_process(page);
+    }
+    // SAFETY: ends the process and runs nothing of it.
+    unsafe { libc::_exit(0) }
 }
 
 /// The page's window went with Rune's.
@@ -875,7 +949,8 @@ unsafe extern "C" fn on_destroy(_window: Ptr, data: Ptr) {
     let handle = data as VisualHandle;
     let helper = helper();
     let lost = helper.pages.borrow_mut().remove(&handle);
-    if lost.is_some() {
+    if let Some(page) = lost {
+        helper.end_process(&page);
         helper.fail(handle, "The visual's window closed.");
     }
 }

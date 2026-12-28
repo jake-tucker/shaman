@@ -405,7 +405,7 @@ struct LiveVisualInstance {
     slot: NativeView,
     hosted: Option<Box<dyn HostedVisual>>,
     status: LiveVisualStatus,
-    /// Whether `slot` would cover the still while its page loads ([`VisualHost::slot_hides_still`]).
+    /// Whether `slot` would hide the still beneath it while its page loads ([`VisualHost::slot_hides_still`]).
     slot_hides_still: bool,
     suspended: bool,
     input_capture: bool,
@@ -705,15 +705,12 @@ impl VisualStore {
         }
     }
 
-    /// Whether `card_key`'s slot is left undrawn for now, as its page is loading and the slot would cover the still.
-    /// It stays attached to the window meanwhile, at the size it had.
-    fn leaves_slot_undrawn(&self, card_key: &str) -> bool {
+    /// Whether `card_key`'s slot goes beneath the still while its page loads, as it would hide the still from above.
+    fn loads_beneath_still(&self, card_key: &str) -> bool {
         self.live_instances
             .borrow()
             .get(card_key)
-            .is_some_and(|instance| {
-                instance.slot_hides_still && matches!(instance.status, LiveVisualStatus::Loading)
-            })
+            .is_some_and(|instance| instance.slot_hides_still)
     }
 
     /// Whether `card_key` currently has a ready live interactive instance.
@@ -1448,7 +1445,6 @@ impl VisualStore {
                                 hosted.set_input_capture(true);
                             }
                             instance.hosted = Some(hosted);
-                            instance.slot_hides_still = host.slot_hides_still();
                             instance.status = LiveVisualStatus::Loading;
                         }
                     }
@@ -1503,7 +1499,7 @@ impl VisualStore {
                             title: card.title,
                             initial_size: card.initial_size,
                         },
-                        slot_hides_still: false,
+                        slot_hides_still: host.slot_hides_still(),
                         suspended: false,
                         input_capture: want_capture,
                         last_visible_tick: tick,
@@ -3473,19 +3469,30 @@ fn noting_focus(
     }
 }
 
-/// The slot a visual's page loads in, laid over its still at its full size and out of reach of the pointer and keyboard.
-fn loading_slot(window: &Window, card_key: &str, slot: &NativeView, key: String, kit: &Kit) -> El {
-    let over = el()
+/// `still` in `frame` with the slot its page loads in, at the still's full size and out of reach of the pointer and
+/// keyboard. The slot lies over the still, or beneath it where it would hide it: Rune shows none of a slot that
+/// something is drawn over, and attaches and sizes it all the same.
+fn with_loading_slot(
+    frame: El,
+    still: El,
+    window: &Window,
+    card_key: &str,
+    slot: &NativeView,
+    key: String,
+    kit: &Kit,
+) -> El {
+    let slot = el()
         .key(key)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .radius(kit.radius.md)
-        .inert();
-    if window.visuals.leaves_slot_undrawn(card_key) {
-        over
+        .inert()
+        .native_view(slot);
+    if window.visuals.loads_beneath_still(card_key) {
+        frame.child(slot).child(still)
     } else {
-        over.native_view(slot)
+        frame.child(still).child(slot)
     }
 }
 
@@ -3786,17 +3793,15 @@ pub(crate) fn inline_card(
             // frame while loading (inert for input/Tab; native web view hidden
             // via `set_revealed(false)`) so the web view loads at real non-zero
             // dimensions while the stored still remains visible and clickable.
-            el().w_full()
-                .max_w(max_w)
-                .h(preview_h)
-                .child(still_preview)
-                .child(loading_slot(
-                    window,
-                    card_key,
-                    &slot,
-                    inline_live_key(card_key),
-                    kit,
-                ))
+            with_loading_slot(
+                el().w_full().max_w(max_w).h(preview_h),
+                still_preview,
+                window,
+                card_key,
+                &slot,
+                inline_live_key(card_key),
+                kit,
+            )
         } else {
             still_preview
         }
@@ -3949,17 +3954,15 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
                     .busy(true)
                     .child(Spinner::new().size(20.0).color(kit.c.icon_muted).build(kit)),
             };
-            el().w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(still_backdrop)
-                .child(loading_slot(
-                    window,
-                    &viewer_state.instance_key,
-                    &slot,
-                    VIEWER_LIVE_KEY.to_owned(),
-                    kit,
-                ))
+            with_loading_slot(
+                el().w_full().grow(1.0).min_h(0.0),
+                still_backdrop,
+                window,
+                &viewer_state.instance_key,
+                &slot,
+                VIEWER_LIVE_KEY.to_owned(),
+                kit,
+            )
         };
 
         let ctx_target = viewer_target;
