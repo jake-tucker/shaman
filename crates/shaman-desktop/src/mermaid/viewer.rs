@@ -124,7 +124,7 @@ pub(crate) fn view(window: &Window, styles: &Styles, layer: &mut Vec<El>) {
             row()
                 .gap(4.0)
                 .center_y()
-                .wrap()
+                .flex_wrap()
                 .child(viewer_action_button(
                     VIEWER_TOGGLE_KEY,
                     toggle_label,

@@ -52,6 +52,9 @@ const FALLBACK_LANG: &str = "shaman-mermaid-fallback";
 // ships a Mermaid lexer or `rune_kit::syntax` exports its synchronous ceiling.
 const MAX_HIGHLIGHT_BYTES: usize = 128 * 1024;
 
+/// The least of a diagram's caption worth keeping beside its buttons, in points.
+const CAPTION_MIN_WIDTH: f32 = 72.0;
+
 /// Element key for the `index`th Mermaid diagram container in a Markdown surface.
 pub(crate) fn diagram_key(key_prefix: &str, index: usize) -> String {
     format!("{key_prefix}-mermaid-{index}")
@@ -838,7 +841,9 @@ pub(crate) fn apply(
             let actions = row()
                 .gap(2.0)
                 .center_y()
-                .wrap()
+                .flex_wrap()
+                .shrink()
+                .min_w(0.0)
                 .child(toggle_btn)
                 .child(expand_btn)
                 .child(copy_source_btn)
@@ -852,13 +857,16 @@ pub(crate) fn apply(
                 .gap(8.0)
                 .center_y()
                 .justify_between()
-                .wrap()
+                .flex_wrap()
                 .child(
+                    // Cut short beside the buttons, and on a line of its own only where they leave it no room at all.
                     text(caption)
                         .font(diagram_kit.ty.small)
                         .color(diagram_kit.c.text_muted)
                         .truncate()
-                        .min_w(0.0)
+                        .flex_basis(0.0)
+                        .grow(1.0)
+                        .min_w(CAPTION_MIN_WIDTH)
                         .a11y_hidden(),
                 )
                 .child(actions);

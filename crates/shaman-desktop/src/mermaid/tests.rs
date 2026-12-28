@@ -1329,3 +1329,39 @@ fn shared_mermaid_corpus_verifies_desktop_rune_subset_labels_and_fallbacks() {
         short_reason(&bytes_err)
     );
 }
+
+#[test]
+fn a_diagrams_buttons_stay_in_its_card_however_narrow_and_beside_its_caption_where_there_is_room() {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Narrow diagram");
+    let turn = fixtures::turn(TurnStatus::Completed);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let message = fixtures::say(
+        &mut snapshot,
+        turn_id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "```mermaid\nsequenceDiagram\n  A->>B: Hello\n```\n",
+    );
+    let (mut rt, _) = open_session(&snapshot, |_| ());
+    let row = msg_key(message);
+    let first = toggle_key(&row, 0);
+    let last = save_png_key(&row, 0);
+    let top = |rt: &Runtime<Window>, key: &str| crate::testing::rect(rt, key).y;
+    assert_eq!(top(&rt, &first), top(&rt, &last));
+    press(&mut rt, &first);
+    settle_frames(&mut rt);
+    assert_eq!(top(&rt, &first), top(&rt, &last));
+
+    let (_, height) = rt.viewport();
+    rt.set_viewport((420.0, height), 2.0);
+    settle_frames(&mut rt);
+    let card = crate::testing::rect(&rt, &diagram_key(&row, 0));
+    let button = crate::testing::rect(&rt, &last);
+    assert!(
+        button.right() <= card.right() + 0.5,
+        "{button:?} leaves {card:?}"
+    );
+    assert!(top(&rt, &last) > top(&rt, &first));
+}
