@@ -67,6 +67,11 @@ const WORKING_RAIL_BEATS: &[Beat] = &[
     Beat::new(4.0).opacity(1.0).easing(Easing::EASE_IN_OUT),
 ];
 
+/// How often the working Rail's fade is drawn, in frames a second: as the Spinner's is, whose wake it shares. Left to
+/// itself a sequence draws the window at the display's own rate, up to 120 frames a second for as long as any Session
+/// works, over a fade that moves under two hundredths of its opacity in one of these.
+const WORKING_RAIL_FPS: f32 = 30.0;
+
 /// The height of a slim row, a settled one's or a one-line active one's, in points.
 const SLIM: f32 = 28.0;
 
@@ -655,7 +660,11 @@ fn railed(said: &Said, lines: El, kit: &Kit) -> El {
         .fill(said.tone(kit).unwrap_or(kit.c.bg_base.alpha(0.0)))
         .a11y_hidden();
     if working_rail {
-        rail = rail.sequence(Sequence::new(WORKING_RAIL_BEATS).repeating());
+        rail = rail.sequence(
+            Sequence::new(WORKING_RAIL_BEATS)
+                .repeating()
+                .fps(WORKING_RAIL_FPS),
+        );
     }
     // Key the Rail's wrapper by the active stretch of work so a fresh Working stretch restarts the fade at full
     // strength, and stopping removes the loop track cleanly rather than keeping a cooled track on the same node.
