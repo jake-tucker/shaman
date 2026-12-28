@@ -20,14 +20,37 @@ pub(crate) const POPUP_MENU_KEY: &str = "popup-menu";
 pub(crate) struct Popup {
     request: PopupMenuRequest,
     focused: Option<String>,
+    /// The live page that held the keys, in which case `focused` is a control beside it. Rune shuts the menu when
+    /// another window takes the keys, and gives them to `focused` there and then: a page would take them back from
+    /// that window.
+    page: Option<String>,
 }
 
 /// Takes a menu to draw from Rune.
 pub(crate) fn opened(window: &mut Window, request: PopupMenuRequest, tx: &mut Tx) {
+    let focused = tx.focused().map(str::to_owned);
+    let beside = focused
+        .as_deref()
+        .and_then(|key| window.visuals.control_beside_page(key));
+    let (focused, page) = match beside {
+        Some(control) => (Some(control), focused),
+        None => (focused, None),
+    };
     window.popup = Some(Popup {
         request,
-        focused: tx.focused().map(str::to_owned),
+        focused,
+        page,
     });
+}
+
+/// Gives a live page its keys back as the window has them again, where they went while a menu stood open.
+pub(crate) fn window_regained_keys(window: &mut Window, tx: &mut Tx) {
+    if let Some(popup) = window.popup.take_if(|popup| !popup.request.is_open())
+        && let Some(page) = popup.page
+        && tx.focused() == popup.focused.as_deref()
+    {
+        tx.focus(page, false);
+    }
 }
 
 impl Window {
@@ -49,7 +72,10 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         POPUP_MENU_KEY,
         &popup.request,
         |window: &mut Window, picked, tx: &mut Tx| {
-            window.popup = None;
+            // What is picked may yet send the keys elsewhere.
+            if let Some(page) = window.popup.take().and_then(|popup| popup.page) {
+                tx.focus(page, false);
+            }
             tx.resolve_popup_menu(picked);
         },
     );

@@ -705,6 +705,19 @@ impl VisualStore {
         }
     }
 
+    /// The control that can hold the keys in place of the live page the element keyed `key` holds, on its card or in the
+    /// viewer. `None` where that is no live page.
+    pub(crate) fn control_beside_page(&self, key: &str) -> Option<String> {
+        if key == VIEWER_LIVE_KEY {
+            return Some(VIEWER_MORE_KEY.to_owned());
+        }
+        self.live_instances
+            .borrow()
+            .keys()
+            .find(|card_key| inline_live_key(card_key) == key)
+            .map(|card_key| inline_expand_key_for_card(card_key))
+    }
+
     /// Whether `card_key`'s slot hides the still beneath it with nothing to show ([`VisualHost::slot_hides_still`]).
     fn slot_hides_still(&self, card_key: &str) -> bool {
         self.live_instances
@@ -4355,7 +4368,8 @@ fn live_viewer_header(
         })
         .build(kit)
         .key(VIEWER_MORE_KEY)
-        .label(format!("More actions for visual: {display_title}"));
+        .label(format!("More actions for visual: {display_title}"))
+        .preserve_focus_on_press(true);
     let close = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Small)

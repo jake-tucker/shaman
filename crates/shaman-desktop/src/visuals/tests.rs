@@ -3359,6 +3359,67 @@ fn more_opens_a_menu_drawn_in_the_window_where_the_platform_has_none() {
 }
 
 #[test]
+fn a_live_page_has_its_keys_back_after_a_menu_drawn_in_the_window() {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+    opened.rt.set_in_window_popup_menus(true);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+
+    let on_card = (
+        super::inline_live_key(&card_key),
+        super::inline_more_key(&card_key),
+    );
+    let in_viewer = (
+        super::VIEWER_LIVE_KEY.to_owned(),
+        super::VIEWER_MORE_KEY.to_owned(),
+    );
+    for (page, more) in [on_card, in_viewer] {
+        if page == super::VIEWER_LIVE_KEY {
+            press(
+                &mut opened.rt,
+                &super::inline_expand_key_for_card(&card_key),
+            );
+            settle(&mut opened.rt);
+        }
+        opened.rt.update({
+            let page = page.clone();
+            move |_, tx| tx.focus(page, false)
+        });
+        settle(&mut opened.rt);
+        assert_eq!(focused_key(&opened.rt).as_ref(), Some(&page));
+
+        press(&mut opened.rt, &more);
+        assert!(opened.rt.state.popup_open());
+        opened.rt.key(Key::Escape.into());
+        settle(&mut opened.rt);
+        assert!(!opened.rt.state.popup_open());
+        assert_eq!(focused_key(&opened.rt).as_ref(), Some(&page));
+
+        // Another window takes the keys. The page would take them back from it, so it waits for the window's return.
+        press(&mut opened.rt, &more);
+        assert!(opened.rt.state.popup_open());
+        opened.rt.window_focus(false);
+        settle(&mut opened.rt);
+        assert!(!opened.rt.state.popup_open());
+        assert_ne!(focused_key(&opened.rt).as_ref(), Some(&page));
+        opened.rt.window_focus(true);
+        settle(&mut opened.rt);
+        assert_eq!(focused_key(&opened.rt).as_ref(), Some(&page));
+    }
+}
+
+#[test]
 fn inline_visual_prioritizes_transcript_scroll_until_deliberate_focus_and_escape_releases_focus() {
     let mut opened = crate::testing::opened();
     opened.recorded.visual_host.set_auto_ready(true);
