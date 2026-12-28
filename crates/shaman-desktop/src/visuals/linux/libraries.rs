@@ -129,6 +129,11 @@ libraries! {
             XGetGeometry: unsafe extern "C" fn(
                 Ptr, XWindow, *mut XWindow, *mut c_int, *mut c_int, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint,
             ) -> c_int;
+            XQueryTree: unsafe extern "C" fn(
+                Ptr, XWindow, *mut XWindow, *mut XWindow, *mut *mut XWindow, *mut c_uint,
+            ) -> c_int;
+            XFree: unsafe extern "C" fn(Ptr) -> c_int;
+            XSetWindowBackgroundPixmap: unsafe extern "C" fn(Ptr, XWindow, c_ulong) -> c_int;
             XQueryExtension: unsafe extern "C" fn(Ptr, *const c_char, *mut c_int, *mut c_int, *mut c_int) -> c_int;
         }
         "libcairo.so.2" {

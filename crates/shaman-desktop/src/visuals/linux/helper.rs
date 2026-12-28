@@ -496,6 +496,7 @@ impl Helper {
                 (l.g_object_unref)(content);
                 return Err(NO_PARENT.to_owned());
             }
+            self.keep_uncovered(parent);
             Rc::new(Page {
                 handle,
                 resolver: VisualResourceResolver::new(bundle),
@@ -630,6 +631,42 @@ impl Helper {
             );
         });
         (there && answered != 0).then_some((width as c_int, height as c_int))
+    }
+
+    /// Has Shaman's window keep what stands in it where a page is taken away, until Shaman has drawn there. Rune makes
+    /// the window with a black background, and the X server would paint that the moment `container` is hidden.
+    fn keep_uncovered(&self, container: XWindow) {
+        // Rune holds the container in a window that clips it, and that one in Shaman's.
+        let window = self
+            .parent_of(container)
+            .and_then(|clip| self.parent_of(clip));
+        if let Some(window) = window {
+            // SAFETY: a plain request, for no background.
+            self.trapped(|| unsafe {
+                (self.libraries.XSetWindowBackgroundPixmap)(self.xdisplay, window, 0);
+            });
+        }
+    }
+
+    /// The window that holds the X11 window `of`, or `None` where that is the screen's own or `of` is gone.
+    fn parent_of(&self, of: XWindow) -> Option<XWindow> {
+        let l = &self.libraries;
+        let (mut root, mut parent, mut children, mut count) = (0, 0, ptr::null_mut(), 0);
+        // SAFETY: Xlib writes each answer to a place of its own, and the list of children is freed as it asks.
+        self.trapped(|| unsafe {
+            (l.XQueryTree)(
+                self.xdisplay,
+                of,
+                &mut root,
+                &mut parent,
+                &mut children,
+                &mut count,
+            );
+            if !children.is_null() {
+                (l.XFree)(children.cast());
+            }
+        });
+        (parent != 0 && parent != root).then_some(parent)
     }
 
     /// Runs `work` and answers whether the X server found nothing wrong with it.

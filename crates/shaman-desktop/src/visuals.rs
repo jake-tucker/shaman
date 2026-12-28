@@ -705,8 +705,8 @@ impl VisualStore {
         }
     }
 
-    /// Whether `card_key`'s slot goes beneath the still while its page loads, as it would hide the still from above.
-    fn loads_beneath_still(&self, card_key: &str) -> bool {
+    /// Whether `card_key`'s slot hides the still beneath it with nothing to show ([`VisualHost::slot_hides_still`]).
+    fn slot_hides_still(&self, card_key: &str) -> bool {
         self.live_instances
             .borrow()
             .get(card_key)
@@ -3489,10 +3489,21 @@ fn with_loading_slot(
         .radius(kit.radius.md)
         .inert()
         .native_view(slot);
-    if window.visuals.loads_beneath_still(card_key) {
+    if window.visuals.slot_hides_still(card_key) {
         frame.child(slot).child(still)
     } else {
         frame.child(still).child(slot)
+    }
+}
+
+/// `live`, which holds the slot of a page that is ready, with the still beneath a slot that would hide it. The still is
+/// what then shows where such a slot is not drawn yet, or is hidden behind a menu.
+fn over_its_still(live: El, window: &Window, card_key: &str, key: &VisualKey) -> El {
+    match window.visuals.state_of(key) {
+        PictureState::Ready(image) if window.visuals.slot_hides_still(card_key) => {
+            live.pixels(image.pixels())
+        }
+        _ => live,
     }
 }
 
@@ -3694,7 +3705,7 @@ pub(crate) fn inline_card(
         if interactively_focused {
             live = live.border(1.5, kit.c.border_focus);
         }
-        live
+        over_its_still(live, window, card_key, &key)
     } else {
         let preview_key = inline_preview_key(card_key);
         let still_preview = match window.visuals.state_of(&key) {
@@ -3919,7 +3930,8 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
         let can_capture = ready && window.can_capture_live_visual(&viewer_state.instance_key);
         let header = live_viewer_header(viewer_state, ready, can_capture, &viewer_target, kit);
         let body = if ready {
-            el().key(VIEWER_LIVE_KEY)
+            let live = el()
+                .key(VIEWER_LIVE_KEY)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -3930,7 +3942,8 @@ pub(crate) fn view(window: &Window, styles: &Styles, reduced_motion: bool, layer
                 .focusable(true)
                 .focus_on_press()
                 .on_wheel(|_: &mut Window, _, _| true)
-                .native_view(&slot)
+                .native_view(&slot);
+            over_its_still(live, window, &viewer_state.instance_key, &key)
         } else {
             let still_backdrop = match window.visuals.state_of(&key) {
                 PictureState::Ready(image) => el()
