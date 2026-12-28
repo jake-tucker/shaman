@@ -960,22 +960,16 @@ pub(crate) fn apply(
                 &code_kit,
             );
 
-            // Workaround over Rune: wrap in an outer unkeyed container because
-            // `rune_kit::Markdown::code_frame` overwrites the returned element's top-level
-            // key with its `b{i}` block key. Removed once `rune_kit::Markdown` preserves a
-            // caller-supplied key on `code_frame`'s returned element.
-            col().w_full().min_w(0.0).child(
-                col()
-                    .key(d_key)
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .on_secondary_press(move |window: &mut Window, press, tx| {
-                        window.open_mermaid_context_menu(press, fallback_target.clone(), false, tx);
-                    })
-                    .child(header)
-                    .child(source_card),
-            )
+            col()
+                .key(d_key)
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .on_secondary_press(move |window: &mut Window, press, tx| {
+                    window.open_mermaid_context_menu(press, fallback_target.clone(), false, tx);
+                })
+                .child(header)
+                .child(source_card)
         })
 }
 
@@ -1115,182 +1109,19 @@ pub(crate) fn highlighted_source_card(
     card
 }
 
-/// Matches `rune_kit::markdown`'s list-interrupt rule (`N. ` / `N.\t` starting a line inside a
-/// paragraph with non-empty trailing text).
-fn is_list_interrupt_marker(src: &str, range: &std::ops::Range<usize>, text: &str) -> bool {
-    let line_start = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
-    if !src[line_start..range.start]
-        .chars()
-        .all(|c| matches!(c, ' ' | '\t' | '>'))
-    {
-        return false;
-    }
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    if !(1..=9).contains(&digits)
-        || (!text[digits..].starts_with(". ") && !text[digits..].starts_with(".\t"))
-    {
-        return false;
-    }
-    let len = digits + 2;
-    let line_end = src[range.start..]
-        .find('\n')
-        .map_or(src.len(), |i| range.start + i);
-    !src[range.start + len..line_end].trim().is_empty()
-}
-
-/// Top-level Markdown block byte ranges aligned with `rune_kit::Markdown`'s `b0`, `b1`, ...
-/// block numbering (mirroring Rune's paragraph image lifting, `N. ` list interruption, and
-/// default `HtmlBlock` omission), used when resolving Markdown-mode text selection copy from
-/// handlers that bypass Rune's `El::selection_copy` (composer-focused `⌘C`/`Ctrl+C` and
-/// context-menu `"Copy"`).
+/// The byte ranges of `markdown`'s top-level blocks as Rune numbers them (`b0`, `b1`, ...), for copying Markdown from
+/// handlers that bypass Rune's `El::selection_copy` (composer-focused `⌘C`/`Ctrl+C` and context-menu `"Copy"`). A
+/// block's range runs to where the next begins.
 ///
-/// Returns `None` if the block count disagrees with `expected_blocks` (from
-/// `rune_kit::markdown::parse`) so callers fall back safely rather than slicing a misaligned block.
-// Workaround over Rune: `Tx::text_selection` does not expose `El::selection_copy`'s resolved
-// Markdown slice to key/menu handlers outside Rune's own copy path. Removed once `Tx` exposes a
-// method that runs `El::selection_copy` for the active selection.
+/// Returns `None` if the block count disagrees with `expected_blocks`, what is drawn, so callers fall back safely rather
+/// than slicing a misaligned block.
 fn top_level_block_ranges(
     markdown: &str,
     expected_blocks: usize,
 ) -> Option<Vec<std::ops::Range<usize>>> {
-    let mut ranges = Vec::new();
-    let mut block_depth = 0usize;
-    let mut in_top_para = false;
-    let mut para_inline_depth = 0usize;
-    let mut in_lifted_image = false;
-    let mut para_seg_start: Option<usize> = None;
-    let mut interrupted_to_list: Option<usize> = None;
-
-    let mut events = Parser::new_ext(markdown, MARKDOWN_OPTIONS)
-        .into_offset_iter()
-        .peekable();
-
-    while let Some((event, range)) = events.next() {
-        match event {
-            Event::Start(Tag::Paragraph) if block_depth == 0 => {
-                block_depth = 1;
-                in_top_para = true;
-                para_inline_depth = 0;
-                in_lifted_image = false;
-                para_seg_start = None;
-                interrupted_to_list = None;
-            }
-            Event::End(TagEnd::Paragraph) if in_top_para && block_depth == 1 => {
-                if let Some(list_start) = interrupted_to_list.take() {
-                    ranges.push(list_start..range.end);
-                } else if let Some(seg_start) = para_seg_start.take() {
-                    ranges.push(seg_start..range.end);
-                }
-                in_top_para = false;
-                block_depth = 0;
-            }
-            Event::Start(
-                Tag::Heading { .. }
-                | Tag::CodeBlock(_)
-                | Tag::BlockQuote(_)
-                | Tag::List(_)
-                | Tag::Table(_),
-            ) => {
-                if block_depth == 0 {
-                    let line_start = markdown[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                    ranges.push(line_start..range.end);
-                }
-                block_depth += 1;
-            }
-            Event::Start(Tag::HtmlBlock) => {
-                // Default Rune dialect omits raw HTML blocks from `Vec<Block>`.
-                block_depth += 1;
-            }
-            Event::End(
-                TagEnd::Heading(_)
-                | TagEnd::CodeBlock
-                | TagEnd::BlockQuote(_)
-                | TagEnd::List(_)
-                | TagEnd::Table
-                | TagEnd::HtmlBlock,
-            ) => {
-                block_depth = block_depth.saturating_sub(1);
-            }
-            Event::Start(Tag::Paragraph) => {
-                block_depth += 1;
-            }
-            Event::End(TagEnd::Paragraph) => {
-                block_depth = block_depth.saturating_sub(1);
-            }
-            Event::Rule if block_depth == 0 => {
-                let line_start = markdown[..range.start].rfind('\n').map_or(0, |i| i + 1);
-                ranges.push(line_start..range.end);
-            }
-            Event::Start(Tag::Image { dest_url, .. }) if in_top_para => {
-                if !in_lifted_image
-                    && para_inline_depth == 0
-                    && interrupted_to_list.is_none()
-                    && !dest_url.is_empty()
-                {
-                    if let Some(seg_start) = para_seg_start.take() {
-                        ranges.push(seg_start..range.start);
-                    }
-                    ranges.push(range);
-                    in_lifted_image = true;
-                } else {
-                    para_inline_depth += 1;
-                }
-            }
-            Event::End(TagEnd::Image) if in_top_para => {
-                if in_lifted_image {
-                    in_lifted_image = false;
-                } else {
-                    para_inline_depth = para_inline_depth.saturating_sub(1);
-                }
-            }
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. })
-                if in_top_para =>
-            {
-                if !in_lifted_image && interrupted_to_list.is_none() {
-                    para_seg_start.get_or_insert(range.start);
-                }
-                para_inline_depth += 1;
-            }
-            Event::End(
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
-            ) if in_top_para => {
-                para_inline_depth = para_inline_depth.saturating_sub(1);
-            }
-            Event::SoftBreak | Event::HardBreak
-                if in_top_para
-                    && !in_lifted_image
-                    && para_inline_depth == 0
-                    && interrupted_to_list.is_none() =>
-            {
-                if let Some((Event::Text(next_text), next_range)) = events.peek()
-                    && is_list_interrupt_marker(markdown, next_range, next_text)
-                {
-                    let list_start = markdown[..next_range.start]
-                        .rfind('\n')
-                        .map_or(0, |i| i + 1);
-                    if let Some(seg_start) = para_seg_start.take() {
-                        ranges.push(seg_start..range.start);
-                    }
-                    interrupted_to_list = Some(list_start);
-                }
-            }
-            Event::Text(ref t)
-                if in_top_para && !in_lifted_image && interrupted_to_list.is_none() =>
-            {
-                if !t.is_empty() {
-                    para_seg_start.get_or_insert(range.start);
-                }
-            }
-            Event::Code(_) | Event::InlineHtml(_)
-                if in_top_para && !in_lifted_image && interrupted_to_list.is_none() =>
-            {
-                para_seg_start.get_or_insert(range.start);
-            }
-            _ => {}
-        }
-    }
-
-    (ranges.len() == expected_blocks).then_some(ranges)
+    let rendered = Markdown::new(markdown).rendered();
+    let ranges = rendered.block_sources();
+    (ranges.len() == expected_blocks).then(|| ranges.to_vec())
 }
 
 /// Parses the top-level block index (`b0`, `b1`, ...) after `"{unit_key}-text/"` in a Rune
