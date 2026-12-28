@@ -5598,6 +5598,8 @@ mod tests {
             peer.redeemer()
                 .change_remotes(|remotes| {
                     remotes[0].remote.ways = vec![Way::Direct(serving.address().unwrap())];
+                    // This holds the old port, and is dialled in place of `ways`.
+                    remotes[0].direct_ways = Default::default();
                     remotes[0].answered.clear();
                     Ok(())
                 })
