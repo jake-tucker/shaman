@@ -14,12 +14,14 @@ shaman-invite = { path = "../shaman-invite", features = ["qrcode"] }
 # Every Rune line here and every Rune git `[patch.crates-io]` entry in the workspace root names one revision, Rune's
 # pin, which `ci/check-rune-pins.sh` holds them to. Rune's `tooling` feature stays off, so a release build takes none
 # of Rune's flags; a debug build always has it.
-rune = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5a3d05661db16c6b3d928a2b4a837f5a658d2153", features = ["native-file-dialog"] }
 # Rune's components and the neutral kit the theme is drawn from, with the Markdown style the theme holds for the
 # Transcript (`markdown`), Rune's syntax highlighting (`syntax`), and native Mermaid diagram rendering (`mermaid`).
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96", default-features = false, features = ["markdown", "syntax", "mermaid"] }
+# The rest are the widgets the app draws that Rune builds only where asked: menus (`menu`), the panes and the band
+# (`shell-layout`), the network map (`node-graph`) and the full-window viewers (`zoom-pan`).
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5a3d05661db16c6b3d928a2b4a837f5a658d2153", default-features = false, features = ["markdown", "syntax", "mermaid", "menu", "node-graph", "shell-layout", "zoom-pan"] }
 # OS notifications: UNUserNotificationCenter on macOS, toast notifications on Windows, D-Bus / portal on Linux.
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5a3d05661db16c6b3d928a2b4a837f5a658d2153" }
 # The Channel, chosen as `shaman` chooses it, and the connect that finds, starts and attaches to its Server.
 shaman-managed-client = { path = "../shaman-managed-client" }
 # The errors a start fails with before any connect, which `shaman-managed-client` speaks too.

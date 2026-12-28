@@ -135,7 +135,7 @@ pub(crate) struct Window {
     /// Whether the keys were last put on the line standing in the composer's place, to come back to it.
     pub(crate) keys_on_access_bar: bool,
     /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
-    pub(crate) pickers: crate::pickers::Pickers,
+    pub(crate) pickers: Box<crate::pickers::Pickers>,
     /// What the window holds of the Rename, Delete, and Icon Picker dialogs.
     pub(crate) dialogs: crate::dialogs::SessionDialogs,
     /// What the window holds of the Command Palette beside the shared model's state: its search field and saved focus.
@@ -407,7 +407,7 @@ impl Window {
             sidebar: sessions::Sidebar::default(),
             machine_choice: None,
             keys_on_access_bar: false,
-            pickers: crate::pickers::Pickers::default(),
+            pickers: Box::default(),
             dialogs: crate::dialogs::SessionDialogs::default(),
             palette: crate::palette::PaletteViewState::default(),
             settings: Box::default(),

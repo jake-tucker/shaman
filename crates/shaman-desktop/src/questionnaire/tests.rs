@@ -67,8 +67,8 @@ fn focused_key(rt: &Runtime<Window>) -> Option<String> {
         .and_then(|e| e.key)
 }
 
-fn a11y_node(rt: &Runtime<Window>, key: &str) -> serde_json::Value {
-    fn walk<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn a11y_node(rt: &Runtime<Window>, key: &str) -> rune::rune_json::Value {
+    fn walk<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if node.get("key").and_then(|v| v.as_str()) == Some(key) {
             return Some(node);
         }

@@ -254,9 +254,9 @@ main thread) — and in `desktop.yml` on their respective runners — while list
   behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
   backed by `WKWebView` on macOS in `src/visuals/macos.rs`, WebView2 on Windows in `src/visuals/windows.rs`, and
   `LinuxVisualHost` on Linux in `src/visuals/linux.rs`, failing closed to the stored still and text alternative on
-  unavailable or unsafe hosts — on the pinned Rune, Linux `NativeView` uses an unbacked stub so all Wayland
-  (`WAYLAND_DISPLAY` / `WAYLAND_SOCKET`), XWayland, X11 (`DISPLAY`), and headless Linux configurations currently use
-  still/text fallback, and `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1
+  unavailable or unsafe hosts — Rune hosts a Linux `NativeView`, but Shaman embeds no WebKitGTK in one yet, so all
+  Wayland (`WAYLAND_DISPLAY` / `WAYLAND_SOCKET`), XWayland, X11 (`DISPLAY`), and headless Linux configurations currently
+  use still/text fallback, and `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1
   runtime, and bubblewrap + `xdg-dbus-proxy` + user-namespace sandbox checks while unconditionally refusing
   `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` whenever set to anything other than `"0"`), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
@@ -304,11 +304,11 @@ Mac, the ad-hoc signed development bundle `scripts/desktop-dev.sh` asks for). Th
 ## Rune's pin
 
 Shaman stays on one git revision of Rune's `dev` branch. Every Rune line in this crate's `Cargo.toml` names it, `rune`,
-`rune-kit`, and `rune-notify` beside it (so a bump rewrites more lines than the spec counts), and so does every Rune git
-entry in `[patch.crates-io]` in the workspace's root `Cargo.toml`, which Rune needs because Cargo does not inherit a
-dependency's patches. Rune's git patches are exactly the list in Rune's root `Cargo.toml` at that revision.
+`rune-kit`, and `rune-notify` beside it (so a bump rewrites more lines than the spec counts). Cargo does not inherit a
+dependency's patches, so the `[patch.crates-io]` of the workspace's root `Cargo.toml` holds exactly the list in Rune's
+root `Cargo.toml` at that revision, each entry naming it too. Rune patches nothing at this pin, so there are none.
 `ci/check-rune-pins.sh` checks all of this with `ci/check_rune_pins.py`, a copy of Rune's own
-`scripts/check_rune_pins.py`. Beside Rune's git pins, root `[patch.crates-io]` carries only ADR-0121's three maintained
+`scripts/check_rune_pins.py`. Beside whatever Rune patches, root `[patch.crates-io]` carries only ADR-0121's three maintained
 narrow local path patches (`rustls`, `noq-proto`, `noq`; see `docs/quic-dependency-patches.md`), and nobody edits
 `Cargo.lock` by hand: a resolve that would need it is fixed at its cause or with `cargo update --precise`.
 
@@ -339,7 +339,7 @@ unless the user asks.
    the same things new until they are gone. A difference that stands for a reason joins the list under "The lock",
    with its reason, in the same change.
 5. **Read what changed.** Rune's changelog entries say what may move the app's output without a change here. Where the
-   script says Rune's `crates/rune/src/platform/preferences.rs` changed, read that `resolve_linux_dark` there still
+   script says Rune's `crates/rune-host/src/platform/preferences.rs` changed, read that `resolve_linux_dark` there still
    resolves a Linux desktop whose portal does not answer to dark: the app's "a Linux desktop with no portal reads dark"
    is Rune's decision, held by Rune's own test of it and nothing of Shaman's.
 6. **Build it.** Every check under "The checks", at the new pin. An API break is fixed in this crate in the same change.
@@ -373,16 +373,11 @@ that pin each other exactly, as the `wasm-bindgen` family does, move only togeth
 
 These stand apart from Rune's lock, each for its reason, and the script lists them on every run:
 
-- `unicode-width` stays at 0.2.0 below Rune's 0.2.2, and `codespan-reporting` depends on it there. `ratatui` 0.29, the
-  TUI's, requires exactly 0.2.0, as Shaman's own manifest does for the widths the TUI measures with; it moves when
-  `ratatui` does.
+- `unicode-width` stays at 0.2.0 below Rune's 0.2.2. `ratatui` 0.29, the TUI's, requires exactly 0.2.0, as Shaman's own
+  manifest does for the widths the TUI measures with; it moves when `ratatui` does.
+- `compact_str` 0.8, `itertools` 0.13 and `num-bigint` 0.4 stand on older lines than Rune's 0.10, 0.15 and 0.5: crates
+  the rest of the workspace builds ask for them, and nothing built here asks for Rune's.
 - `wasm-bindgen` and the crates that pin it exactly (`js-sys`, `web-sys`, `wasm-bindgen-futures` and its macros) stand
   one patch above Rune's 0.2.129, since Cargo can only move them together. Nothing native builds them.
-- `rustix` 0.38 depends on `windows-sys` 0.52 where Rune's lock has 0.59: no crate this workspace builds asks for
-  0.59, so the lock does not hold it, and `rustix`'s range lands on the 0.52 it already holds.
-- `bstr` stands at 1.14.0 above Rune's 1.13.1: `similar`, the Server's, brings it in through an optional
-  dependency the lock holds, so it is a crate the rest of the workspace builds and the floor is all the rule asks.
-- `tungstenite` is held at 0.29 alone, where Rune's lock holds 0.28 for `dioxus-devtools`, which nothing here builds.
-
-`iana-time-zone`, which Rune's lock does not hold, depends on `windows-core` 0.62, where Shaman's lock had 0.61 before
-Rune: 0.61 left the lock with the crates raised to Rune's versions, and 0.62 is the one Rune's lock holds.
+- `pin-project-lite` stands at 0.2.19 above Rune's 0.2.17: the rest of the workspace builds it, and the floor is all
+  the rule asks.

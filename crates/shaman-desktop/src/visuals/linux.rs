@@ -30,20 +30,20 @@
 //!    the host must have `bwrap`, `xdg-dbus-proxy`, and working unprivileged
 //!    user namespaces.
 //!
-//! ### Current status on the pinned Rune
+//! ### Current status
 //!
-//! The pinned Rune currently compiles Linux [`NativeView`] to `stub::Backend`
-//! (`NativeView::is_supported() == false`, `window_handle() == Err(Unavailable)`),
-//! with no Linux X11 or Wayland child-view container host in Rune's window layer.
-//! Consequently, **all Linux desktop configurations currently fail closed cleanly
-//! to the stored still preview and meaningful text alternative** (with full
-//! support for Expand, View source, Copy source, and standalone Save as HTML):
+//! Rune hosts a Linux [`NativeView`] in both kinds of window, as a clipped child window on X11 and a `wl_subsurface`
+//! on Wayland, but Shaman embeds no WebKitGTK in one yet ([`WEB_VIEW_EMBEDDED`]). On native Wayland it could not:
+//! WebKitGTK opens a connection to the compositor of its own, and nothing drawn there can go in a surface of Rune's.
+//! Consequently, **all Linux desktop configurations currently fail closed cleanly to the stored still preview and
+//! meaningful text alternative** (with full support for Expand, View source, Copy source, and standalone Save as
+//! HTML):
 //!
 //! | Linux configuration | Live display | Fallback | Reason |
 //! | --- | --- | --- | --- |
-//! | Native Wayland (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set, including GNOME/Mutter, KDE/KWin, Sway/wlroots, Hyprland, even with XWayland `DISPLAY` present) | No | Still + text | The pinned Rune Linux `NativeView` is unbacked; Wayland also requires compositor-clipped `wl_subsurface` + `wp_viewport` |
-//! | XWayland (`DISPLAY` set with Wayland env vars unset inside `XDG_SESSION_TYPE=wayland`) | No | Still + text | The pinned Rune Linux `NativeView` is unbacked |
-//! | Native X11 (`DISPLAY` set, no Wayland env vars) | No | Still + text | The pinned Rune Linux `NativeView` is unbacked |
+//! | Native Wayland (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set, including GNOME/Mutter, KDE/KWin, Sway/wlroots, Hyprland, even with XWayland `DISPLAY` present) | No | Still + text | WebKitGTK cannot draw into another client's `wl_surface` |
+//! | XWayland (`DISPLAY` set with Wayland env vars unset inside `XDG_SESSION_TYPE=wayland`) | No | Still + text | Shaman embeds no WebKitGTK yet |
+//! | Native X11 (`DISPLAY` set, no Wayland env vars) | No | Still + text | Shaman embeds no WebKitGTK yet |
 //! | Headless / SSH / container (no `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, or `DISPLAY`) | No | Still + text | No display server available |
 //! | `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` set to anything other than `"0"` | Never | Still + text | Refused unconditionally: never run with a disabled browser sandbox |
 //! | Missing WebKitGTK 6.0 / 4.1 runtime | No | Still + text | Required isolated web engine runtime absent |
@@ -104,6 +104,14 @@ impl LinuxDisplayServer {
         }
     }
 }
+
+/// Whether Shaman embeds WebKitGTK in a native view on Linux. Until it does, no Linux host mounts a live visual,
+/// whatever Rune and the machine can do, and none is probed with a subprocess.
+const WEB_VIEW_EMBEDDED: bool = false;
+
+/// What is said of a visual on a host that lacks nothing but Shaman's own embedding.
+const WEB_VIEW_NOT_EMBEDDED: &str =
+    "Shaman does not run interactive visuals on Linux yet; showing still preview.";
 
 /// Kind of raw platform window handle exposed by a Rune [`NativeView`] slot on
 /// Linux.
@@ -337,13 +345,12 @@ impl LinuxHostProbe {
     pub(crate) fn detect_system() -> Self {
         let env = LinuxDesktopEnv::from_process_env();
         let rune_native_view_supported = NativeView::is_supported();
-        let webkit_runtime = detect_webkit_runtime(rune_native_view_supported);
-        let sandbox = detect_sandbox_probe(&env, rune_native_view_supported);
+        let webkit_runtime = detect_webkit_runtime(WEB_VIEW_EMBEDDED);
+        let sandbox = detect_sandbox_probe(&env, WEB_VIEW_EMBEDDED);
         Self {
             env,
             rune_native_view_supported,
-            // The pinned Rune has no Linux Wayland `wl_subsurface` +
-            // `wp_viewport` NativeView container.
+            // WebKitGTK draws on a Wayland connection of its own, so it cannot use the `wl_subsurface` Rune hosts.
             wayland_clipped_subsurface_supported: false,
             webkit_runtime,
             sandbox,
@@ -568,17 +575,17 @@ pub(crate) fn parse_userns_status(
 }
 
 #[cfg(target_os = "linux")]
-fn detect_webkit_runtime(rune_native_view_supported: bool) -> LinuxWebKitRuntime {
+fn detect_webkit_runtime(may_spawn: bool) -> LinuxWebKitRuntime {
     let mut dirs = Vec::new();
     if let Some(ld_path) = std::env::var_os("LD_LIBRARY_PATH") {
         dirs.extend(std::env::split_paths(&ld_path));
     }
     dirs.extend(STANDARD_LINUX_LIB_DIRS.iter().map(PathBuf::from));
     let from_dirs = find_webkit_runtime_in_dirs(&dirs);
-    if from_dirs != LinuxWebKitRuntime::Missing || !rune_native_view_supported {
+    if from_dirs != LinuxWebKitRuntime::Missing || !may_spawn {
         return from_dirs;
     }
-    // Only spawn `ldconfig -p` when Rune supports Linux NativeView hosting;
+    // Only spawn `ldconfig -p` when a visual could be mounted;
     // otherwise keep startup probing purely passive with zero subprocesses.
     for cmd in ["ldconfig", "/sbin/ldconfig", "/usr/sbin/ldconfig"] {
         if let Ok(output) = std::process::Command::new(cmd).arg("-p").output()
@@ -626,10 +633,7 @@ fn read_sysctl(path: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_sandbox_probe(
-    env: &LinuxDesktopEnv,
-    rune_native_view_supported: bool,
-) -> LinuxSandboxProbe {
+fn detect_sandbox_probe(env: &LinuxDesktopEnv, may_spawn: bool) -> LinuxSandboxProbe {
     let sandbox_disabled_by_env = env.sandbox_disabled_by_env();
     let in_flatpak = Path::new("/.flatpak-info").exists();
     let bwrap_path = find_executable_in_paths("bwrap", &["/usr/bin/bwrap", "/bin/bwrap"]);
@@ -643,9 +647,9 @@ fn detect_sandbox_probe(
     let max_user_namespaces = read_sysctl("/proc/sys/user/max_user_namespaces");
     let apparmor_restrict = read_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns");
 
-    // Only spawn `bwrap` to probe AppArmor userns exemptions when Rune actually
-    // supports native view hosting; otherwise keep startup probe purely passive.
-    let bwrap_probe_ok = if rune_native_view_supported
+    // Only spawn `bwrap` to probe AppArmor userns exemptions when a visual
+    // could be mounted; otherwise keep startup probe purely passive.
+    let bwrap_probe_ok = if may_spawn
         && !sandbox_disabled_by_env
         && !in_flatpak
         && apparmor_restrict.as_deref().map(str::trim) == Some("1")
@@ -703,17 +707,8 @@ impl LinuxVisualHost {
 
 impl VisualHost for LinuxVisualHost {
     fn availability(&self) -> VisualHostAvailability {
-        // The pinned Rune does not ship a Linux NativeView container backend
-        // yet, so even a synthetic probe that poses
-        // `rune_native_view_supported = true` cannot safely mount unless a real
-        // backed Rune NativeView + sandboxed WebKitGTK embedder exists.
-        if !NativeView::is_supported()
-            && matches!(self.decision, LinuxVisualDecision::Supported { .. })
-        {
-            return VisualHostAvailability::Unavailable(
-                "Rune does not provide a Linux native-view host container on this build; showing still preview."
-                    .to_owned(),
-            );
+        if !WEB_VIEW_EMBEDDED && matches!(self.decision, LinuxVisualDecision::Supported { .. }) {
+            return VisualHostAvailability::Unavailable(WEB_VIEW_NOT_EMBEDDED.to_owned());
         }
         self.decision.availability()
     }
@@ -722,7 +717,7 @@ impl VisualHost for LinuxVisualHost {
         let LinuxVisualDecision::Supported { display, .. } = self.decision else {
             return false;
         };
-        NativeView::is_supported()
+        WEB_VIEW_EMBEDDED
             && slot.is_backed()
             && slot.in_window()
             && LinuxNativeHandleKind::from_slot(slot).matches_display(display)
@@ -735,18 +730,14 @@ impl VisualHost for LinuxVisualHost {
         _wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn HostedVisual>, String> {
         let handle_kind = LinuxNativeHandleKind::from_slot(slot);
-        let (display, runtime) = validate_mount_slot(
+        validate_mount_slot(
             &self.decision,
             slot.is_backed(),
             slot.in_window(),
             handle_kind,
         )?;
-        // Fail closed until Rune provides a Linux NativeView host container and
-        // a real clipped, sandboxed WebKitGTK embedder is wired against it.
-        Err(format!(
-            "Linux clipped WebKitGTK embedding ({runtime:?} on {}) requires a Linux Rune NativeView backend; showing still preview.",
-            display.label()
-        ))
+        // Fail closed until a clipped, sandboxed WebKitGTK is embedded in the slot.
+        Err(WEB_VIEW_NOT_EMBEDDED.to_owned())
     }
 }
 
@@ -775,25 +766,22 @@ pub(crate) fn verify_linux_visual_host_on_main_thread(captured_png: &[u8]) -> Re
         live_host.decision(),
     );
 
-    // On the pinned Rune, Linux NativeView is unbacked and must report
+    // Rune backs a Linux NativeView once a window draws it, so one in no window must report
     // unavailable without panicking.
-    if NativeView::is_supported() {
-        return Err(
-            "Rune NativeView::is_supported() became true on Linux; wire the WebKitGTK embedder and update the Linux configuration matrix."
-                .to_owned(),
-        );
+    if !NativeView::is_supported() {
+        return Err("Rune no longer hosts a NativeView on Linux".to_owned());
     }
     let live_slot = NativeView::new();
     if live_slot.is_backed() || live_slot.in_window() {
-        return Err("expected unbacked Linux NativeView slot on the pinned Rune".to_owned());
+        return Err("expected a Linux NativeView in no window to be unbacked".to_owned());
     }
     if LinuxNativeHandleKind::from_slot(&live_slot) != LinuxNativeHandleKind::Unavailable {
-        return Err("expected HandleError::Unavailable from Linux NativeView stub".to_owned());
+        return Err(
+            "expected HandleError::Unavailable from a Linux NativeView in no window".to_owned(),
+        );
     }
     if live_host.availability() == VisualHostAvailability::Available {
-        return Err(
-            "LinuxVisualHost must fail closed while Rune Linux NativeView is unbacked".to_owned(),
-        );
+        return Err("LinuxVisualHost must fail closed while Shaman embeds no web view".to_owned());
     }
     if live_host.ready_to_mount(&live_slot) {
         return Err("LinuxVisualHost::ready_to_mount must be false for unbacked slot".to_owned());
@@ -918,9 +906,9 @@ fn verify_shared_isolation_and_fail_closed_mount(
         return Err("expected distinct light and dark --shaman-bg tokens".to_owned());
     }
 
-    if !matches!(host.decision(), LinuxVisualDecision::Fallback(_)) {
+    if host.availability() == VisualHostAvailability::Available {
         return Err(format!(
-            "expected Fallback decision for Linux host without Rune NativeView, got {:?}",
+            "expected no Linux host to offer live visuals, got {:?}",
             host.decision()
         ));
     }
@@ -946,8 +934,8 @@ fn verify_shared_isolation_and_fail_closed_mount(
 
 /// Exercises Rune's own `El::native_view` scroll-clipping, partial visibility,
 /// offscreen culling, `El::inert`, and `El::modal` overlay occlusion invariants
-/// on Linux (so whenever Rune gains a Linux `NativeView` backend, layout and
-/// occlusion math are already verified on Linux runners).
+/// on Linux (so whenever Shaman embeds a web view there, layout and occlusion math
+/// are already verified on Linux runners).
 #[cfg(any(all(target_os = "linux", debug_assertions), test))]
 fn verify_rune_native_view_clipping_and_modal_geometry() -> Result<(), String> {
     use rune::{Cx, El, Env, Runtime, ScrollSpec, col, el};

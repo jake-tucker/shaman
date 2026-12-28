@@ -840,7 +840,7 @@ fn skill_completions_offer_every_match_and_respect_provider_cap_loading_and_a11y
         .iter()
         .find(|(_, node)| node.author_id() == Some(COMPLETION_LIST_KEY))
         .map(|(_, node)| node.role());
-    assert_eq!(listbox, Some(rune::accesskit::Role::ListBox));
+    assert_eq!(listbox, Some(rune::rune_a11y::Role::ListBox));
 
     // Take `skill-00`, then type `$skill`: `skill-00` stays offered, others are disabled (at limit).
     tap(&mut rt, Key::Enter);

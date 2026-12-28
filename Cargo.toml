@@ -300,23 +300,12 @@ debug = 0
 opt-level = 3
 debug = 0
 
-# Rune's pin (see `crates/shaman-desktop/AGENTS.md`) and Shaman's three maintained narrow local QUIC patches
-# (ADR-0121; see `docs/quic-dependency-patches.md`). Rune builds against its own git forks of the first nine crates,
-# and Cargo does not inherit a dependency's patches, so the workspace carries them: exactly the list in Rune's root
-# `Cargo.toml`, at the same revision as every Rune line in `crates/shaman-desktop/Cargo.toml`, which
-# `crates/shaman-desktop/ci/check-rune-pins.sh` checks. Beside them stand only ADR-0121's three pinned path patches
-# (`rustls`, `noq-proto`, `noq`) for post-quantum direct HTTP/3.
+# Shaman's three maintained narrow local QUIC patches, for post-quantum direct HTTP/3 (ADR-0121; see
+# `docs/quic-dependency-patches.md`), and whatever Rune patches: Cargo does not inherit a dependency's patches, so the
+# workspace carries exactly the list in Rune's root `Cargo.toml` at Rune's pin, which is empty at this one.
+# `scripts/bump-rune.sh` writes that list and `crates/shaman-desktop/ci/check-rune-pins.sh` checks it (see "Rune's pin"
+# in `crates/shaman-desktop/AGENTS.md`).
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "5df8fadfa61b48218d421d16b22280263beccd96" }
-# Maintained narrow local QUIC patches (ADR-0121; see `docs/quic-dependency-patches.md`).
 rustls = { path = "patches/rustls" }
 noq-proto = { path = "patches/noq-proto" }
 noq = { path = "patches/noq" }

@@ -362,9 +362,19 @@ fn classify_fence_unifies_drawn_held_and_failed_states() {
         classify_fence("flowchart TD", true, true, false, &styles.markdown),
         FenceOutcome::Failed(_)
     ));
-    // Settled unclosed fence with no trailing newline only evaluates complete lines (`flowchart LR`),
-    // matching Rune's open-fence rule, so it fails cleanly instead of claiming to draw.
-    assert!(matches!(
+    // An unclosed fence draws only its complete lines (`flowchart LR`) while it streams, so it waits.
+    assert_eq!(
+        classify_fence(
+            "flowchart LR\n  A --> B",
+            true,
+            false,
+            true,
+            &styles.markdown
+        ),
+        FenceOutcome::Held
+    );
+    // Once settled, its last line is all there will be, so it draws with the rest.
+    assert_eq!(
         classify_fence(
             "flowchart LR\n  A --> B",
             true,
@@ -372,9 +382,8 @@ fn classify_fence_unifies_drawn_held_and_failed_states() {
             false,
             &styles.markdown
         ),
-        FenceOutcome::Failed(_)
-    ));
-    // Settled unclosed fence with at least one complete drawable line draws.
+        FenceOutcome::Drawn
+    );
     assert_eq!(
         classify_fence(
             "flowchart LR\n  A --> B\n  B --> C",
@@ -1089,48 +1098,41 @@ fn settled_unclosed_fence_matches_rune_open_fence_rule_and_keeps_source_trimming
         (rt, msg_key(msg_id))
     };
 
-    // 1. Settled unclosed fence with no trailing newline (e.g. interrupted turn):
-    // Rune only evaluates complete lines (`flowchart LR`), so it fails to draw and must route
-    // through our framed fallback with a keyboard-reachable Copy source stop.
+    // 1. Settled unclosed fence whose only item has no line ending (e.g. interrupted turn): Rune draws every line it
+    // was left with, and toggling shows the same source.
     let interrupted_md = "```mermaid\nflowchart LR\n  A --> B";
     assert_eq!(
         diagram_keyboard_stops(interrupted_md, false, &styles.markdown),
-        vec![DiagramKeyboardStop::Fallback {
-            index: 0,
-            source: "flowchart LR\n  A --> B".to_owned(),
-        }],
-        "keyboard stop discovery agrees with fallback for settled unclosed fence"
+        vec![DiagramKeyboardStop::Rendered { index: 0 }],
+        "keyboard stop discovery agrees with what is drawn for a settled unclosed fence"
     );
-    let (rt, row) = open_agent(interrupted_md);
+    let (mut rt, row) = open_agent(interrupted_md);
     let d_key = diagram_key(&row, 0);
-    assert!(!has_card_in(&rt, &d_key));
-    assert!(find(&rt, &toggle_key(&row, 0)).is_none());
-    assert!(find(&rt, &reason_key(&row, 0)).is_some());
+    assert!(has_card_in(&rt, &d_key));
+    assert!(has_node_in(&rt, &d_key, "n:B"));
+    press(&mut rt, &toggle_key(&row, 0));
+    settle_frames(&mut rt);
     assert_eq!(
         text_of(&rt, &source_key(&row, 0)),
         "flowchart LR\n  A --> B"
     );
 
-    // 2. Settled unclosed fence with one complete line plus an incomplete trailing line:
-    // Rune draws `A --> B` natively, exposes a toggle, and toggling shows full trimmed source.
-    let partial_unclosed_md = "```mermaid\nflowchart LR\n  A --> B\n  B --> C";
+    // 2. Settled unclosed fence left with nothing but its header: there is nothing to draw, so it routes through our
+    // framed fallback with a keyboard-reachable Copy source stop.
+    let header_md = "```mermaid\nflowchart LR";
     assert_eq!(
-        diagram_keyboard_stops(partial_unclosed_md, false, &styles.markdown),
-        vec![DiagramKeyboardStop::Rendered { index: 0 }]
+        diagram_keyboard_stops(header_md, false, &styles.markdown),
+        vec![DiagramKeyboardStop::Fallback {
+            index: 0,
+            source: "flowchart LR".to_owned(),
+        }],
+        "keyboard stop discovery agrees with fallback for a settled header"
     );
-    let (mut rt, row) = open_agent(partial_unclosed_md);
-    let d_key = diagram_key(&row, 0);
-    let t_key = toggle_key(&row, 0);
-    assert!(has_card_in(&rt, &d_key));
-    assert!(has_node_in(&rt, &d_key, "n:A"));
-    assert!(has_node_in(&rt, &d_key, "n:B"));
-    assert!(!has_node_in(&rt, &d_key, "n:C"));
-    press(&mut rt, &t_key);
-    settle_frames(&mut rt);
-    assert_eq!(
-        text_of(&rt, &source_key(&row, 0)),
-        "flowchart LR\n  A --> B\n  B --> C"
-    );
+    let (rt, row) = open_agent(header_md);
+    assert!(!has_card_in(&rt, &diagram_key(&row, 0)));
+    assert!(find(&rt, &toggle_key(&row, 0)).is_none());
+    assert!(find(&rt, &reason_key(&row, 0)).is_some());
+    assert_eq!(text_of(&rt, &source_key(&row, 0)), "flowchart LR");
 
     // 3. Closed valid diagram toggled to source vs closed invalid fallback diagram:
     // both strip the fence's trailing newline identically (no trailing blank line mismatch).

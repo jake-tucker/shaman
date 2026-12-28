@@ -4,8 +4,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use rune::rune_json::Value;
 use rune::{Key, KeyEvent, Mods, Runtime};
-use serde_json::Value;
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::events::SessionEvent;
 use shaman_client_model::keys::{FocusedSurface, KeySurface};

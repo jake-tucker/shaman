@@ -480,13 +480,13 @@ fn find_info_word_range(
         .then_some(start..end)
 }
 
-/// The lines of `source` that Rune's Mermaid renderer evaluates: complete lines whenever the
-/// fence is `open` (even after streaming settles), otherwise the whole fence body.
+/// The lines of `source` that Rune's Mermaid renderer evaluates: the complete lines of a fence that is
+/// `open` and still `streaming`, otherwise the whole fence body.
 // Workaround over Rune: matches `rune_kit`'s `push_code` (`coloured`) and `Renderer::mermaid`
 // open-fence slice rule so our classifier agrees with what Rune draws. Removed once
 // `rune_kit::Markdown` exposes a failed-diagram frame callback directly.
-fn evaluated_lines(source: &str, open: bool, line_ended: bool) -> &str {
-    if !open || line_ended {
+fn evaluated_lines(source: &str, open: bool, line_ended: bool, streaming: bool) -> &str {
+    if !open || line_ended || !streaming {
         source
     } else {
         source.rfind('\n').map_or("", |i| &source[..i])
@@ -502,8 +502,8 @@ enum FenceOutcome {
     /// Open streaming fence with a recognized header waiting for its first complete item;
     /// Rune holds an empty placeholder until complete drawable lines arrive.
     Held,
-    /// Rendering fails (unsupported, oversized, over-nested, invalid, or settled unclosed
-    /// fence with no complete drawable lines); routed to highlighted source + short reason.
+    /// Rendering fails (unsupported, oversized, over-nested, invalid, or a settled
+    /// unclosed fence with nothing drawable); routed to highlighted source + short reason.
     Failed(String),
 }
 
@@ -514,7 +514,7 @@ fn classify_fence(
     streaming: bool,
     style: &MarkdownStyle,
 ) -> FenceOutcome {
-    let lines = evaluated_lines(source, open, line_ended);
+    let lines = evaluated_lines(source, open, line_ended, streaming);
     match rune_kit::mermaid::try_render(lines, style) {
         Ok(_) => FenceOutcome::Drawn,
         Err(err) => {

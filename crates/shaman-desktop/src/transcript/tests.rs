@@ -640,8 +640,9 @@ fn working_indicator_stays_fixed_at_bottom_once_it_reaches_the_composer_while_st
     assert_eq!(said(&rt, closing), "All done.");
 }
 
-/// Exactly one indicator, whose spinner advances continuously across the change of position.
-fn spinner_phase(rt: &Runtime<Window>) -> f64 {
+/// The one indicator's one spinner. Rune draws every spinner from the window's clock, so the same element staying
+/// is a spinner that never jumps.
+fn spinner(rt: &Runtime<Window>) -> String {
     assert_eq!(
         rt.elements()
             .iter()
@@ -649,20 +650,17 @@ fn spinner_phase(rt: &Runtime<Window>) -> f64 {
             .count(),
         1
     );
-    crate::testing::within(rt, WORKING_INDICATOR)
+    let mut spinners = crate::testing::within(rt, WORKING_INDICATOR)
         .into_iter()
-        .find_map(|element| element.loop_phase)
-        .expect("the spinner is running")
+        .filter(|element| element.role == "progressbar" && !element.exiting);
+    let spinner = spinners.next().expect("the spinner is running");
+    assert!(spinners.next().is_none(), "one spinner");
+    spinner.path
 }
 
-fn advance_spinner(rt: &mut Runtime<Window>, previous: &mut f64) {
+fn advance_spinner(rt: &mut Runtime<Window>, before: &str) {
     rt.frame(1.0 / 60.0);
-    let now = spinner_phase(rt);
-    assert!(
-        (now - *previous).rem_euclid(1.0) < 0.05,
-        "spinner jumped from {previous} to {now}"
-    );
-    *previous = now;
+    assert_eq!(spinner(rt), before);
 }
 
 #[test]
@@ -682,10 +680,10 @@ fn a_collapsing_fold_brings_the_same_working_indicator_back_under_the_answer() {
     frames(&mut rt, 30);
     let mut last = bottom(&rt, WORKING_INDICATOR);
     assert!((last - bottom(&rt, &view)).abs() < 1.0 && last > shut + 5.0);
-    let mut phase = spinner_phase(&rt);
+    let running = spinner(&rt);
     press(&mut rt, &marker);
     for _ in 0..30 {
-        advance_spinner(&mut rt, &mut phase);
+        advance_spinner(&mut rt, &running);
         let now = bottom(&rt, WORKING_INDICATOR);
         assert!(
             now <= last + 0.5 && now >= shut - 1.0,
@@ -716,13 +714,13 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
 
     let mut revision = snapshot.revision.0;
     let mut reached_bottom = false;
-    let mut previous = spinner_phase(&rt);
+    let running = spinner(&rt);
     let chunk = "\n\nAnother paragraph of streamed output that pushes the Working Indicator further down toward the composer.";
     for step in 0..24 {
         revision += 1;
         stream(&mut rt, &snapshot, revision, vec![appended(answer, chunk)]);
         for frame in 0..8 {
-            advance_spinner(&mut rt, &mut previous);
+            advance_spinner(&mut rt, &running);
             let indicator = element(&rt, WORKING_INDICATOR).rect;
             let indicator_bottom = indicator[1] + indicator[3];
             assert!(
@@ -749,7 +747,7 @@ fn working_indicator_glides_down_then_locks_at_composer_as_short_transcript_over
     // Give the whole answer room again. The same spinner moves back under the last row.
     rt.set_viewport((1280.0, 3200.0), 2.0);
     for _ in 0..45 {
-        advance_spinner(&mut rt, &mut previous);
+        advance_spinner(&mut rt, &running);
         let top = crate::testing::rect(&rt, WORKING_INDICATOR).y;
         assert!(
             top >= prev_top - 0.5,

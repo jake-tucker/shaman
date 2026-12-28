@@ -24,7 +24,7 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
 `shaman-desktop`, is one; see `crates/shaman-desktop/AGENTS.md`.
 - The direct HTTP/3 transport crate, `crates/shaman-quic`, is a workspace default member built and tested with the rest
   of the workspace; its three narrow local patches (`patches/rustls`, `patches/noq-proto`, `patches/noq`) are linked via
-  root `Cargo.toml`'s `[patch.crates-io]` beside Rune's git pins (see `docs/quic-dependency-patches.md`).
+  root `Cargo.toml`'s `[patch.crates-io]` (see `docs/quic-dependency-patches.md`).
 - Run tests with `cargo nextest run --locked --tests` (skips building examples and reports per-test timings); `cargo test` also works. Tests must not wait out production-scale delays: timing constants (timeouts, backoff, keepalive) are injectable via builders such as `ManagedClientConfig::with_startup_timeout`, `ServerTimings`, and `CodexRuntime::with_interrupt_request_timeout`, so inject millisecond-scale values instead of sleeping. On macOS, `scripts/test-on-ramdisk.sh` runs the same suite faster, with TMPDIR on a RAM disk. Tests reach loopback Servers through `support::loopback_client()` (`runtime::loopback_http_client()` in `crates/shaman-server/src`), which skips the system HTTP proxy lookup that costs `reqwest::Client::new()` most of a second per test process on macOS.
 - Keep shared crates (`ring`, `rustls`, `reqwest`, `shaman-*`) warm by staying in the workspace default-members feature
   graph: run binaries, examples, and integration tests from the workspace root with `--bin <name>`, `--example <name>`,

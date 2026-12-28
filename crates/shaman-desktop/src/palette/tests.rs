@@ -115,13 +115,16 @@ fn focused_path(rt: &Runtime<Window>) -> Option<String> {
         .map(|e| e.path)
 }
 
-fn a11y_has_state(node: &serde_json::Value, state: &str) -> bool {
+fn a11y_has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node.get("states")
         .and_then(|v| v.as_array())
         .is_some_and(|states| states.iter().any(|s| s.as_str() == Some(state)))
 }
 
-fn find_a11y_node<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y_node<'a>(
+    tree: &'a rune::rune_json::Value,
+    key: &str,
+) -> Option<&'a rune::rune_json::Value> {
     if tree.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(tree);
     }

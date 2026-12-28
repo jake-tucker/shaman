@@ -186,7 +186,7 @@ pub(crate) fn above_ceiling(window: &Window, kit: &Kit) -> Option<El> {
 /// One quiet line inside a dialog, saying why part of it is not offered.
 pub(crate) fn note(key: impl Into<String>, why: String, kit: &Kit) -> El {
     text(why)
-        .key(key)
+        .key(key.into())
         .font(kit.ty.small)
         .color(kit.c.text_faint)
         .wrap()

@@ -556,8 +556,8 @@ fn a_refusal_is_said_on_the_composer_line_a_polite_status_region() {
     assert_eq!(
         region(&rt),
         Some((
-            Some(rune::accesskit::Live::Polite),
-            rune::accesskit::Role::Status
+            Some(rune::rune_a11y::Live::Polite),
+            rune::rune_a11y::Role::Status
         )),
         "the composer line stands as a polite status region before it says anything"
     );
@@ -592,7 +592,7 @@ fn a_refusal_is_said_on_the_composer_line_a_polite_status_region() {
     assert!(said.contains("the Session is busy"), "{said:?}");
     assert_eq!(
         region(&rt).map(|(live, _)| live),
-        Some(Some(rune::accesskit::Live::Polite))
+        Some(Some(rune::rune_a11y::Live::Polite))
     );
 }
 
@@ -790,6 +790,8 @@ fn the_copy_chord_copies_the_latest_selection_the_transcripts_or_the_fields() {
         "the copy chord copies the Transcript's selection"
     );
 
+    // The Transcript reports its selection a frame after it is made.
+    rt.frame(0.0);
     // A selection made in the field after the Transcript's is the latest, and the field's to copy.
     typed(&mut rt, "mine");
     rt.update(|window, _| window.composer.set_selection(0, 4));

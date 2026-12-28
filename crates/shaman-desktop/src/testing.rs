@@ -298,9 +298,9 @@ pub(crate) fn rect(rt: &Runtime<Window>, key: &str) -> Rect {
 
 /// Finds a node in Rune's JSON accessibility tree by its element key.
 pub(crate) fn a11y_node<'a>(
-    tree: &'a serde_json::Value,
+    tree: &'a rune::rune_json::Value,
     key: &str,
-) -> Option<&'a serde_json::Value> {
+) -> Option<&'a rune::rune_json::Value> {
     if tree.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(tree);
     }
@@ -310,7 +310,7 @@ pub(crate) fn a11y_node<'a>(
 }
 
 /// Lists the string accessibility states reported on `node`.
-pub(crate) fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+pub(crate) fn a11y_states(node: &rune::rune_json::Value) -> Vec<&str> {
     node.get("states")
         .and_then(|v| v.as_array())
         .map(|items| items.iter().filter_map(|v| v.as_str()).collect())

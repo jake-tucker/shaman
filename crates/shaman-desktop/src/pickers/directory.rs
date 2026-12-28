@@ -218,7 +218,9 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .key(row_key.clone())
                     .role("treeitem")
                     .label(display_name.clone())
-                    .disabled(unreachable)
+                    // Pressing a row ends the grace before the loss is drawn, so it still answers while disabled.
+                    .aria_disabled(unreachable)
+                    .aria_disabled_pressable(true)
                     .w_full()
                     .pl(10.0 + indent)
                     .pr(10.0)

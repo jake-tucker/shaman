@@ -529,7 +529,7 @@ mod tests {
 
     fn status_region(
         rt: &Runtime<Window>,
-    ) -> Option<(Option<rune::accesskit::Live>, rune::accesskit::Role)> {
+    ) -> Option<(Option<rune::rune_a11y::Live>, rune::rune_a11y::Role)> {
         let tree = rt.accessibility_tree();
         tree.nodes
             .iter()
@@ -582,8 +582,8 @@ mod tests {
         assert_eq!(
             status_region(&rt),
             Some((
-                Some(rune::accesskit::Live::Polite),
-                rune::accesskit::Role::Status
+                Some(rune::rune_a11y::Live::Polite),
+                rune::rune_a11y::Role::Status
             ))
         );
         assert!(find(&rt, "notice-strip-close").is_none());
@@ -606,8 +606,8 @@ mod tests {
         assert_eq!(
             status_region(&rt),
             Some((
-                Some(rune::accesskit::Live::Polite),
-                rune::accesskit::Role::Status
+                Some(rune::rune_a11y::Live::Polite),
+                rune::rune_a11y::Role::Status
             ))
         );
         assert_eq!(

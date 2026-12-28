@@ -1695,7 +1695,7 @@ fn what_acts_on_a_view_is_no_part_of_the_list_of_them() {
     let mut desk = Desk::open();
     desk.press(inbox::VIEWS_KEY);
     let tree = desk.rt.accessibility_json();
-    fn lists<'a>(node: &'a serde_json::Value, found: &mut Vec<&'a serde_json::Value>) {
+    fn lists<'a>(node: &'a rune::rune_json::Value, found: &mut Vec<&'a rune::rune_json::Value>) {
         if node["role"] == "list-box" || node["role"] == "listbox" {
             found.push(node);
         }
