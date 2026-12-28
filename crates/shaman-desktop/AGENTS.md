@@ -26,8 +26,8 @@ Three more checks run in CI (`.github/workflows/desktop.yml`) and can be run by 
 SHAMAN_DESKTOP_PICTURES=/tmp/desktop-pictures \
   cargo nextest run --locked --tests -p shaman-desktop --run-ignored only -E 'binary(smoke)'
 
-# The argument tests against a release build, which is what ships.
-cargo nextest run --locked --tests --release -p shaman-desktop -E 'binary(arguments)'
+# The argument tests with Rune's tooling off, as it is in what ships, over the rest of the debug build.
+cargo nextest run --locked -p shaman-desktop --test arguments --config crates/shaman-desktop/ci/without-tooling.toml
 
 # Rune's pin agrees with itself. Needs Python 3.11 or newer: `PYTHON=/path/to/python3.12` names one where `python3`
 # is older, and without one it checks nothing and exits 3.
