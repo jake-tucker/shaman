@@ -379,18 +379,19 @@ columns' and the ones that turn.
 ../scripts/ios-test.sh pro -only-testing:ShamanUIUnitTests                  # the package's tests alone
 ```
 
-The UI tests' classes run in parallel on up to four clones of the simulator, which xcodebuild makes as the tests begin
-while the simulator itself is shut down, and which go as it ends, even where it is killed. The three simulators go one
-after another. A run narrowed to one class runs on the simulator itself, as it has nothing to run beside and clones take
-a minute to boot; so do the package's tests, and the hosted ones alone. `-parallel-testing-enabled NO` keeps any run
-there, for a test that wants the simulator as it stands or the app's container read after.
-`xcrun simctl --set testing list devices` lists the clones of every run under way on the Mac, and nothing otherwise.
+The UI tests' classes run in parallel on clones of the simulator, one for every four cores of the Mac and four at most
+(`SHAMAN_IOS_CLONES` names another number), which xcodebuild makes as the tests begin while the simulator itself is shut
+down, and which go as it ends, even where it is killed. The three simulators go one after another. A run narrowed to one
+class runs on the simulator itself, as it has nothing to run beside and clones take a minute to boot; so do the
+package's tests, and the hosted ones alone. `-parallel-testing-enabled NO` keeps any run there, for a test that wants
+the simulator as it stands or the app's container read after. `xcrun simctl --set testing list devices` lists the clones
+of every run under way on the Mac, and nothing otherwise.
 
 A full run, `all`, takes an hour and a half or more by the clock on the Mac the app is written on. The hosted tests wait
 for one another's windows (`OneWindowAtATime`), so they take 11 to 12 minutes even in parallel mode. The script says how
 long each run took.
 
-On clones each test shares the Mac with three more, so a test that waits on a clock fails there and not alone. Look for
+On clones each test shares the Mac with others, so a test that waits on a clock fails there and not alone. Look for
 what is to come and let the deadline be long, as it costs nothing where it comes; let nothing depend on how soon the
 test gets there; and wait for what an element is to say with `waitForOne` (`Waiting.swift`), not by an expectation of
 it. "Critical process SpringBoard crashed" has failed a test now and then on a clone, a different test each time, for

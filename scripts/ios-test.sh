@@ -15,12 +15,16 @@
 #
 # `--ad-hoc` signs as the workflow does, under no team, which needs no Apple account.
 #
-# The classes of the app's UI tests run in parallel on up to four clones of the simulator, which xcodebuild makes and
-# which go as it ends, even killed; the simulators themselves go one after another. A run narrowed to one class has
-# nothing to run beside it, so it runs on the simulator itself, sooner, as clones have first to boot; so do the
-# package's tests, and the hosted ones alone. A run on clones leaves nothing on the simulator, as the app's container
-# goes with them. Pass xcodebuild's own `-parallel-testing-enabled NO` to have any run stay on the simulator, or its
-# `-parallel-testing-worker-count` or `-maximum-parallel-testing-workers` for another number of clones.
+# The classes of the app's UI tests run in parallel on clones of the simulator, one for every four cores of the Mac and
+# four at most, which xcodebuild makes and which go as it ends, even killed; the simulators themselves go one after
+# another. A run narrowed to one class has nothing to run beside it, so it runs on the simulator itself, sooner, as
+# clones have first to boot; so do the package's tests, and the hosted ones alone. A run on clones leaves nothing on the
+# simulator, as the app's container goes with them. Pass xcodebuild's own `-parallel-testing-enabled NO` to have any run
+# stay on the simulator, or its `-parallel-testing-worker-count` or `-maximum-parallel-testing-workers` for another
+# number of clones.
+#
+# Environment:
+#   SHAMAN_IOS_CLONES  How many clones at most, in place of one for every four cores. 1 runs on the simulator itself.
 #
 # A posed run is for a Mac, unlocked from start to finish, and never CI. It builds the app and its tests in a scratch
 # directory of its own, then has scripts/ios-pose.sh pose this checkout's Duo, hold the pose while the tests written for
@@ -123,8 +127,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# How many clones of a simulator run the UI tests' classes at once, at most.
-clones=4
+# How many clones of a simulator run the UI tests' classes at once, at most. Each is an iPhone's whole system booted: on
+# a Mac of 10 cores and 32 GB, four ran the same tests an eighth sooner than two, at twice the load and deep in swap.
+clones=${SHAMAN_IOS_CLONES:-}
+if [ -z "$clones" ]; then
+  clones=$(($(sysctl -n hw.ncpu) / 4))
+  if [ "$clones" -lt 1 ]; then clones=1; elif [ "$clones" -gt 4 ]; then clones=4; fi
+fi
+case "$clones" in
+  0* | *[!0-9]*)
+    echo "$0: SHAMAN_IOS_CLONES is a number of clones, not \"$clones\"" >&2
+    exit 2
+    ;;
+esac
 
 # How many clones the app's selected tests have a use for: one for each class of UI tests they name, up to the most
 # there are, and the most where they name the whole target. The hosted tests take a few seconds in one process, and have
