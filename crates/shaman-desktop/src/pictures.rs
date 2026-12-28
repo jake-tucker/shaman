@@ -110,13 +110,6 @@ pub(crate) fn retry_key(picture_key: &str) -> String {
 /// full-window viewer state. Nothing here lives in a static.
 pub(crate) struct PictureStore {
     held: HeldImages<AttachmentId, ThumbnailRequest>,
-    /// Workaround for Rune: synchronously ready 1×1 transparent RGBA image
-    /// returned from `Markdown::images` while a matched picture is loading,
-    /// failed, oversize, or not kept, because `rune_kit::Markdown` skips
-    /// `image_frame` whenever `images(src)` returns `None` or an unready/errored
-    /// `Image`. Removed once `rune_kit::Markdown` invokes `image_frame` (or a
-    /// missing/loading-image callback) in those states.
-    sentinel: Image,
     visible_rows: Option<(SessionReference, Range<usize>)>,
     pub(crate) viewer: Option<viewer::PictureViewer>,
     pub(crate) viewer_zoom: ImageZoom,
@@ -135,10 +128,8 @@ impl PictureStore {
 
     pub(crate) fn with_budget(budget: usize) -> Self {
         let held = HeldImages::new(budget, Decoding::Whole, ThumbnailRequest::numbered);
-        let sentinel = make_sentinel(held.cache());
         Self {
             held,
-            sentinel,
             visible_rows: None,
             viewer: None,
             viewer_zoom: ImageZoom::new(),
@@ -149,12 +140,7 @@ impl PictureStore {
     /// `AppSpec::setup` and re-decodes any bytes already seeded (for example by
     /// a debug scene).
     pub(crate) fn attach_image_cache(&mut self, cache: ImageCache) {
-        self.sentinel = make_sentinel(&cache);
         self.held.attach_cache(cache);
-    }
-
-    pub(crate) fn sentinel(&self) -> Image {
-        self.sentinel.clone()
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -336,15 +322,6 @@ impl PictureStore {
     pub(crate) fn image_for(&self, id: &AttachmentId) -> Option<&Image> {
         self.held.image(id)
     }
-}
-
-/// Workaround for Rune: builds the 1×1 transparent RGBA sentinel handed to
-/// `Markdown::images` so `image_frame` runs for loading/failed/oversize/not-kept
-/// pictures. Removed once `rune_kit::Markdown` invokes `image_frame` (or a
-/// missing/loading-image callback) when `images(src)` returns `None` or an
-/// unready/errored `Image`.
-fn make_sentinel(cache: &ImageCache) -> Image {
-    cache.rgba(1, 1, [0u8, 0, 0, 0])
 }
 
 impl Window {

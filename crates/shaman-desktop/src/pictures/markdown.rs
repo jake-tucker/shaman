@@ -217,33 +217,38 @@ fn escape_link_label(label: &str) -> String {
     out
 }
 
-/// Has `markdown` draw each image as `frame` draws it: handed what Rune would draw, its place among the images drawn,
-/// and how it was written. `picture` answers, of an image's address, whether it is one of the caller's, and the picture
-/// to draw of it where there is one; an address that is not is left to Rune, and counted no place.
+/// An image as Markdown wrote it.
+pub(crate) struct Written<'a> {
+    pub(crate) src: &'a str,
+    pub(crate) alt: &'a str,
+}
+
+/// Has `markdown` draw each image as `frame` draws it: handed the picture as Rune draws it, where there is one to draw
+/// yet, its place among the images drawn, and how it was written. `picture` answers, of an image's address, whether it
+/// is one of the caller's, and the picture to draw of it where there is one; an address that is not is left to Rune,
+/// and counted no place.
 pub(crate) fn framed_images(
     markdown: Markdown,
-    sentinel: rune::Image,
     picture: impl Fn(&str) -> Option<Option<rune::Image>> + 'static,
-    frame: impl Fn(El, usize, &rune_kit::ImageFrame<'_>) -> El + 'static,
+    frame: impl Fn(Option<El>, usize, Written<'_>) -> El + 'static,
 ) -> Markdown {
+    let picture = Rc::new(picture);
+    let known = picture.clone();
     let occurrence = Cell::new(0usize);
+    let framed = Rc::new(move |image: Option<El>, written: Written<'_>| {
+        let place = occurrence.get();
+        occurrence.set(place + 1);
+        frame(image, place, written)
+    });
+    let unready = framed.clone();
     markdown
-        // Workaround for Rune: return the synchronously ready 1×1 transparent sentinel where there is no picture yet, so
-        // `image_frame` runs and puts the caller's own frame (loading, failed, a link) in its place instead of Rune's
-        // broken-image placeholder. Removed once `rune_kit::Markdown` invokes `image_frame` (or a missing/loading-image
-        // callback) when `images(src)` returns `None` or an unready/errored `Image`.
-        .images(move |src: &str| Some(picture(src)?.unwrap_or_else(|| sentinel.clone())))
-        .image_frame(move |image, written| {
-            let place = occurrence.get();
-            occurrence.set(place + 1);
-            // Workaround for Rune: wrap in an outer block container because `rune_kit::Markdown` overwrites the
-            // top-level key on the element returned by `image_frame` with its own `b{i}` block key; keeping the caller's
-            // keyed element inside preserves its key, natural width, role, and label. Removed once `rune_kit::Markdown`
-            // preserves a caller-supplied key on `image_frame`'s returned element.
-            col()
-                .w_full()
-                .min_w(0.0)
-                .child(frame(image, place, written))
+        .images(move |src: &str| picture(src)?)
+        .image_frame(move |image, rune_kit::ImageFrame { src, alt, .. }| {
+            framed(Some(image), Written { src, alt })
+        })
+        .image_fallback(move |src, alt| {
+            known(src)?;
+            Some(unready(None, Written { src, alt }))
         })
 }
 
@@ -362,9 +367,8 @@ fn build_agent_markdown_chunk(
         );
 
         let lookup_entries = entries.clone();
-        let lookup_ready = ready_by_name.clone();
+        let lookup_ready = ready_by_name;
         let frame_entries = entries;
-        let frame_ready = ready_by_name;
         let frame_failed = failed_ids;
         let frame_kit = kit.clone();
         let frame_row = row_key.to_owned();
@@ -372,7 +376,6 @@ fn build_agent_markdown_chunk(
         let message_id = message.id;
         md = framed_images(
             md,
-            window.pictures.sentinel(),
             move |src| {
                 let entry = lookup_entries.iter().find(|entry| {
                     entry.named_as() == PictureNaming::Image && entry.name() == src
@@ -384,14 +387,18 @@ fn build_agent_markdown_chunk(
                         .map(|(_, image)| image.clone()),
                 )
             },
-            move |image_el, local_index, frame| {
+            move |image_el, local_index, written| {
                 let index = picture_occurrence_offset + local_index;
                 let key = inline_image_key(&frame_row, index);
-                let label = accessible_name(Some(frame.alt), frame.src);
+                let label = accessible_name(Some(written.alt), written.src);
                 let Some(entry) = frame_entries.iter().find(|entry| {
-                    entry.named_as() == PictureNaming::Image && entry.name() == frame.src
+                    entry.named_as() == PictureNaming::Image && entry.name() == written.src
                 }) else {
-                    return image_el.key(key).role("image").label(label);
+                    return image_el
+                        .unwrap_or_else(rune::el)
+                        .key(key)
+                        .role("image")
+                        .label(label);
                 };
 
                 let Some(descriptor) = entry.kept() else {
@@ -416,7 +423,7 @@ fn build_agent_markdown_chunk(
                     occurrence: index,
                 };
 
-                if frame_ready.iter().any(|(name, _)| name == entry.name()) {
+                if let Some(image_el) = image_el {
                     return image_el
                         .key(key)
                         .role("image")

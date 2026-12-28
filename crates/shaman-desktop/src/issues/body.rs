@@ -459,14 +459,13 @@ fn built(
         let drawn = RefCell::new(drawn);
         markdown = framed_images(
             markdown,
-            window.pictures.sentinel(),
             |_| Some(None),
-            move |shown, place, _| {
+            move |_, place, _| {
                 drawn
                     .borrow_mut()
                     .get_mut(place)
                     .and_then(Option::take)
-                    .unwrap_or(shown)
+                    .unwrap_or_else(rune::el)
             },
         );
     }
