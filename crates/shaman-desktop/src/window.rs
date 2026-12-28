@@ -157,10 +157,6 @@ pub(crate) struct Window {
     pub(crate) pr: Box<crate::pr::PrView>,
     /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
     pub(crate) onboarding: crate::onboarding::OnboardingView,
-    /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
-    /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
-    /// the app is built would remove this and the poll's step.
-    pub(crate) titled: bool,
     pub(crate) exchange_epoch: std::time::Instant,
     /// The wall clock the open Session's own moments are read against: how long the work its Working Indicator
     /// stands for has been under way.
@@ -416,7 +412,6 @@ impl Window {
             network_map: Box::default(),
             pr: Box::default(),
             onboarding: crate::onboarding::OnboardingView::default(),
-            titled: false,
             exchange_epoch: std::time::Instant::now(),
             session_clock: SessionClock::system(),
             counted: None,
@@ -628,7 +623,7 @@ pub(crate) fn app(window: Window) -> App<Window> {
         poll: Some(poll),
         on_key: Some(Window::handle_app_key),
         ..AppSpec::new(
-            "Shaman",
+            sessions::window_title(&window.channel),
             window.size.points(),
             || unreachable!("App::init supplies the window"),
             view,
@@ -645,16 +640,10 @@ pub(crate) fn app(window: Window) -> App<Window> {
     }
 }
 
-/// What the window does at the start of every frame, and again after any handler that changed its state: names its
-/// Channel in its title once, takes note of what the reader did to the panes, lets an interrupt armed too long ago
+/// What the window does at the start of every frame, and again after any handler that changed its state: takes note of what the reader did to the panes, lets an interrupt armed too long ago
 /// lapse, draws the Sidebar again where its live work's durations have moved, waits on what a whole-window state
 /// waits on, and counts the time the open Session's work has been under way.
 fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
-    // Where Rune's `AppSpec::title` took a `String`, the title would be the spec's and this would go: see `titled`.
-    if !window.titled {
-        tx.set_title(sessions::window_title(&window.channel));
-        window.titled = true;
-    }
     window.panes.settle();
     // If the controlled Sidebar search field was blurred programmatically (`sidebar.search.focused = false`)
     // while Rune still holds focus on `"sidebar-search"` before this frame's commit, reconcile
