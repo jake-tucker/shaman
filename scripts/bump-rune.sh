@@ -16,15 +16,16 @@
 #   1. Rune at <rev>: fetches Rune's history and reads its `Cargo.toml`, `Cargo.lock`, toolchain file and
 #      `scripts/check_rune_pins.py` at <rev>.
 #   2. The toolchain: says first whether Rune's is above Shaman's. It changes no toolchain.
-#   3. The pin's lines: the revision on every Rune line in `crates/shaman-desktop/Cargo.toml`, and the root's
-#      `[patch.crates-io]` made exactly Rune's list at <rev>. Copies Rune's `check_rune_pins.py` over the pin check's
-#      copy where its text changed.
+#   3. The pin's lines: the revision on every Rune line in `crates/shaman-desktop/Cargo.toml`, and the
+#      patches of Rune's in the root's `[patch.crates-io]` made exactly Rune's list at <rev>: none where Rune patches
+#      nothing. Copies Rune's `check_rune_pins.py` over the pin check's copy where its text changed.
 #   4. The lock, through Cargo: raises every crate both locks hold on one semver line to at least Rune's version (to
 #      Rune's own where it can, together to the newest they may take where crates pin each other exactly), holds every
 #      crate only Rune brings in at Rune's version, and has Cargo pick again each dependency edge that left the semver
 #      line Rune's lock has, or the one the lock had before, keeping a pick only where it leaves fewer differences.
 #   5. The checks: that the lock resolves (`cargo metadata --locked`); the three rules of the pin, read here (every Rune
-#      line names Rune's URL and <rev>, the root patches exactly Rune's list, and the lock holds that one Rune commit);
+#      line names Rune's URL and <rev>, the root's patches of Rune's are exactly Rune's list, its own path patches
+#      (ADR-0121) apart, and the lock holds that one Rune commit);
 #      and Rune's own pin check, `crates/shaman-desktop/ci/check-rune-pins.sh`, where Python 3.11 is at hand.
 #   6. What changed in Rune: whether its resolution of a Linux desktop's dark form changed, and its changelog entries
 #      between the two revisions.
@@ -396,7 +397,8 @@ echo "Reading Rune's history from $url..."
 rune_git() {
     git --git-dir="$scratch/rune.git" "$@"
 }
-git init -q --bare "$scratch/rune.git"
+# In Rune's object format, whatever this Git makes a repository in by default.
+git init -q --bare --object-format=sha1 "$scratch/rune.git"
 rune_git remote add origin "$url"
 # Commits only: the trees and files read below are fetched as they are read.
 rune_git fetch -q --filter=tree:0 origin +refs/heads/dev:refs/heads/dev || fail "could not fetch Rune's dev from $url"
@@ -466,8 +468,9 @@ esac
 
 # 3. The pin's lines.
 
+# None where Rune patches nothing, which its manifest must be whole to say.
+grep -q '^\[workspace\]' "$scratch/rune.toml" || fail "Rune's Cargo.toml at $new holds no workspace: read it before going on"
 rune_patches=$(patched "$scratch/rune.toml" | tr '\n' ' ')
-[ -n "$rune_patches" ] || fail "Rune's Cargo.toml at $new patches nothing: read it before going on"
 sed "/git = \"$url_pattern\"/s/rev = \"[0-9a-f]*\"/rev = \"$new\"/" "$desktop" > "$scratch/desktop.toml"
 overwrite "$desktop" "$scratch/desktop.toml"
 awk -v rev="$new" -v url="$url" -v want="$rune_patches" -f "$scratch/common.awk" -f "$scratch/repatch.awk" \
@@ -606,10 +609,13 @@ manifests=$(git ls-files -- '*Cargo.toml')
 astray=$(grep -n -F 'anomalyco/rune' $manifests | grep -v -F "$rune_line" || true)
 [ -z "$astray" ] || fail "a Rune line names another URL or revision than $url at $new:
 $astray"
-patched Cargo.toml | LC_ALL=C sort > "$scratch/patches.ours"
-printf '%s' "$rune_patches" | tr ' ' '\n' | grep -v '^$' | LC_ALL=C sort > "$scratch/patches.rune"
+# Only the patches that name Rune: the root's own path patches (ADR-0121) are not the pin's.
+grep -F "git = \"$url\"" Cargo.toml > "$scratch/root-rune-lines" || true
+{ echo '[patch.crates-io]'; cat "$scratch/root-rune-lines"; } > "$scratch/root-rune.toml"
+patched "$scratch/root-rune.toml" | LC_ALL=C sort > "$scratch/patches.ours"
+printf '%s' "$rune_patches" | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort > "$scratch/patches.rune"
 if ! cmp -s "$scratch/patches.ours" "$scratch/patches.rune"; then
-    fail "the root patches $(tr '\n' ' ' < "$scratch/patches.ours")where Rune patches exactly $rune_patches"
+    fail "the root patches $(tr '\n' ' ' < "$scratch/patches.ours")where Rune patches exactly: ${rune_patches:-nothing}"
 fi
 rune_source="source = \"git+$url?rev=$new#$new\""
 sources=$(tr -d '\r' < Cargo.lock | grep '^source = ' | grep -F 'anomalyco/rune' | LC_ALL=C sort -u || true)
@@ -628,7 +634,7 @@ esac
 
 echo
 if [ "$new" != "$pinned" ]; then
-    preferences=crates/rune/src/platform/preferences.rs
+    preferences=crates/rune-host/src/platform/preferences.rs
     if ! rune_git cat-file -e "$new:$preferences" 2> /dev/null; then
         echo "Linux's dark form: Rune has no $preferences at $new: find where it now resolves a desktop with no portal."
     elif rune_git diff --quiet "$pinned" "$new" -- "$preferences"; then
