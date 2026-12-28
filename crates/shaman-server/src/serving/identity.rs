@@ -915,12 +915,14 @@ impl KeptKey {
         {
             if let CapabilityProbeResult::ConfirmedUnsupported { reason, detail, .. } = result {
                 let cause = match reason {
-                    UnsupportedReason::NoHardware => HardwareCause::NoBackend,
-                    UnsupportedReason::AlgorithmUnsupported
+                    UnsupportedReason::NoHardware
+                    | UnsupportedReason::AlgorithmUnsupported
                     | UnsupportedReason::DeferredPlatformSupport => {
                         HardwareCause::NoHardware(detail.clone())
                     }
-                    UnsupportedReason::NoPlatformStore => HardwareCause::NoBackend,
+                    UnsupportedReason::NoBackend | UnsupportedReason::NoPlatformStore => {
+                        HardwareCause::NoBackend
+                    }
                 };
                 return HardwareProbe::Unavailable(cause);
             }

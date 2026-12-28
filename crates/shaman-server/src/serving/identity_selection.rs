@@ -478,6 +478,9 @@ impl ProbeTarget {
 pub(crate) enum UnsupportedReason {
     /// Platform has no hardware security chip (e.g., Intel Mac, VM without TPM, WSL2).
     NoHardware,
+    /// This build keeps no key in hardware, whatever the machine has, as a debug
+    /// build does not: it never looked for any.
+    NoBackend,
     /// Hardware exists, but the OS version or chip does not support this algorithm
     /// (e.g., pre-macOS 26 Secure Enclave, TPM without ML-DSA).
     AlgorithmUnsupported,

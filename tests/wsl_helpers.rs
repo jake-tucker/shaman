@@ -7,7 +7,7 @@
 //!   hygiene (zero secrets in argv or logs), host-only WSL serving (`serving.listener
 //!   = false`, `serving.relays = []`), and bidirectional pair-back over virtual
 //!   `WslTransport`
-//! - Linux WSL2 `NoHardware` identity hint via `shaman server identity status --json --probe`
+//! - `shaman server identity status --json --probe`, as WSL setup asks it, writing no policy
 
 use std::{path::Path, process::Stdio, sync::Arc};
 
@@ -1033,68 +1033,45 @@ async fn wsl_enable_serving_keeps_lan_off_when_not_serving_and_preserves_active_
     server.shutdown().await.expect("shutdown Server");
 }
 
-/// On Linux, `shaman server identity status --json --probe` tailors the `NoHardware`
-/// remediation hint when running inside WSL2 without mutating
-/// `server-identity-policy.json`, while native Linux keeps its firmware hint.
-#[cfg(target_os = "linux")]
+/// WSL setup runs `shaman server identity status --json --probe` in a distro
+/// before it asks for consent, so asking must not itself write a policy. A debug
+/// build, as this one is, looks for no TPM whatever the machine has, and says
+/// that rather than that the machine has none; what a machine without one is
+/// told is the unit tests' (`identity_admin.rs`, `serving/hardware.rs`).
 #[tokio::test]
-async fn linux_identity_status_json_tailors_wsl2_no_hardware_hint_without_mutating_policy() {
-    if Path::new("/dev/tpmrm0").exists() {
-        // Real TPM hardware present on this host; `NoHardware` hint is covered
-        // unconditionally by unit tests in `crates/shaman-server/src/serving/hardware.rs`.
-        return;
-    }
-
+async fn identity_status_json_probes_a_debug_build_without_writing_a_policy() {
     let state_dir = tempfile::tempdir().expect("state dir");
     let data_dir = tempfile::tempdir().expect("data dir");
     let config_dir = tempfile::tempdir().expect("config dir");
-    let channel = "wsl-identity-hint";
+    let channel = "wsl-identity-probe";
 
-    let run_status = |wsl_distro: Option<&str>| {
-        let mut cmd = Command::new(shaman_bin());
-        cmd.args(["server", "identity", "status", "--json", "--probe"])
-            .env("SHAMAN_STATE_DIR", state_dir.path())
-            .env("SHAMAN_DATA_DIR", data_dir.path())
-            .env("SHAMAN_CONFIG_DIR", config_dir.path())
-            .env("SHAMAN_CHANNEL", channel)
-            .env_remove("WSL_DISTRO_NAME")
-            .env_remove("WSL_INTEROP");
-        if let Some(distro) = wsl_distro {
-            cmd.env("WSL_DISTRO_NAME", distro);
-        }
-        async move {
-            let output = timeout(PROGRESS_DEADLINE, cmd.output())
-                .await
-                .expect("identity status settles")
-                .expect("run shaman server identity status --json --probe");
-            assert!(
-                output.status.success(),
-                "identity status failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            serde_json::from_slice::<shaman::protocol::IdentityStatus>(&output.stdout)
-                .expect("parse IdentityStatus JSON")
-        }
-    };
-
-    // WSL2 path: remediation explains WSL2 lacks a TPM instead of firmware settings.
-    let wsl_status = run_status(Some("Ubuntu-24.04")).await;
-    let wsl_probe = wsl_status
+    let mut cmd = Command::new(shaman_bin());
+    cmd.args(["server", "identity", "status", "--json", "--probe"])
+        .env("SHAMAN_STATE_DIR", state_dir.path())
+        .env("SHAMAN_DATA_DIR", data_dir.path())
+        .env("SHAMAN_CONFIG_DIR", config_dir.path())
+        .env("SHAMAN_CHANNEL", channel)
+        .env("WSL_DISTRO_NAME", "Ubuntu-24.04");
+    let output = timeout(PROGRESS_DEADLINE, cmd.output())
+        .await
+        .expect("identity status settles")
+        .expect("run shaman server identity status --json --probe");
+    assert!(
+        output.status.success(),
+        "identity status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = serde_json::from_slice::<shaman::protocol::IdentityStatus>(&output.stdout)
+        .expect("parse IdentityStatus JSON");
+    let probe = status
         .hardware_probe
-        .expect("probe must be populated on status --json");
+        .expect("probe must be populated on status --json --probe");
     assert_eq!(
-        wsl_probe.outcome,
+        probe.outcome,
         shaman::protocol::HardwareProbeOutcome::Unavailable
     );
-    let wsl_remediation = wsl_probe.remediation.expect("remediation present");
-    assert!(
-        wsl_remediation.contains("WSL2 does not expose a TPM to Linux distros"),
-        "{wsl_remediation}"
-    );
-    assert!(
-        !wsl_remediation.contains("firmware settings"),
-        "{wsl_remediation}"
-    );
+    let cause = probe.cause.expect("cause present");
+    assert!(cause.contains("this build of Shaman"), "{cause}");
     assert!(
         !data_dir
             .path()
@@ -1103,21 +1080,4 @@ async fn linux_identity_status_json_tailors_wsl2_no_hardware_hint_without_mutati
             .exists(),
         "probing identity status must not create server-identity-policy.json"
     );
-
-    // Native Linux path (skipped only if the test itself is executing under a
-    // real WSL kernel whose /proc/version says Microsoft/WSL).
-    let proc_version = std::fs::read_to_string("/proc/version").ok();
-    if !shaman_pairing::is_wsl_from(None, None, proc_version.as_deref()) {
-        let native_status = run_status(None).await;
-        let native_remediation = native_status
-            .hardware_probe
-            .expect("native probe present")
-            .remediation
-            .expect("native remediation present");
-        assert!(
-            native_remediation.contains("firmware settings"),
-            "{native_remediation}"
-        );
-        assert!(!native_remediation.contains("WSL2"), "{native_remediation}");
-    }
 }

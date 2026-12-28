@@ -183,7 +183,7 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
         if !self.enclave.is_available() {
             return CapabilityProbeResult::ConfirmedUnsupported {
                 reason: UnsupportedReason::NoHardware,
-                detail: "This Mac has no Secure Enclave.".to_owned(),
+                detail: "macOS finds no Secure Enclave".to_owned(),
                 remedy: None,
             };
         }
@@ -192,7 +192,7 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
             AlgorithmSupport::NoSecureEnclave => {
                 return CapabilityProbeResult::ConfirmedUnsupported {
                     reason: UnsupportedReason::NoHardware,
-                    detail: "This Mac has no Secure Enclave.".to_owned(),
+                    detail: "macOS finds no Secure Enclave".to_owned(),
                     remedy: None,
                 };
             }
@@ -299,7 +299,7 @@ impl<E: PqEnclave> MacosIdentityBackend<E> {
         if !self.enclave.is_available() {
             return CapabilityProbeResult::ConfirmedUnsupported {
                 reason: UnsupportedReason::NoHardware,
-                detail: "This Mac has no Secure Enclave.".to_owned(),
+                detail: "macOS finds no Secure Enclave".to_owned(),
                 remedy: None,
             };
         }

@@ -1436,10 +1436,11 @@ fn hardware_error_to_backend(error: HardwareError, in_wsl: bool) -> BackendError
 #[cfg_attr(not(test), allow(dead_code))]
 fn hardware_error_to_probe(error: HardwareError, in_wsl: bool) -> CapabilityProbeResult {
     match error {
-        HardwareError::Unavailable(cause @ HardwareCause::NoHardware(_)) => {
+        // Why alone, as Windows and macOS give it: whoever shows it says that there is no TPM.
+        HardwareError::Unavailable(HardwareCause::NoHardware(detail)) => {
             CapabilityProbeResult::ConfirmedUnsupported {
                 reason: UnsupportedReason::NoHardware,
-                detail: cause.told(),
+                detail,
                 remedy: Some(linux_no_hardware_hint(in_wsl).to_owned()),
             }
         }
@@ -4804,6 +4805,16 @@ mod tests {
                 remedy.contains(expected_remedy_substr),
                 "remedy={remedy:?} expected {expected_remedy_substr:?}"
             );
+            // What `shaman server identity status --probe` and WSL setup go by.
+            let (_, probed) = crate::serving::IdentityKey::classify_hardware_probe(&report);
+            assert!(
+                matches!(
+                    &probed,
+                    crate::serving::HardwareProbe::Unavailable(HardwareCause::NoHardware(detail))
+                        if *detail == format!("there is no {DEVICE}")
+                ),
+                "{probed:?}"
+            );
             assert!(
                 report.capabilities.software_system.is_some(),
                 "confirmed NoHardware must descend to software_system"
@@ -5231,7 +5242,7 @@ mod tests {
             pairing::relay::RELAYS_FILE,
             protocol::{
                 IdentityBacking, IdentityCleared, IssueInviteRequest, RedeemInviteRequest,
-                RelayLoginOutcome, RelayLoginStanding, RemoteStatus, ServingSettings,
+                RelayLoginOutcome, RelayLoginStanding, RemoteHealth, RemoteStatus, ServingSettings,
                 SettingsSnapshot, Way, WorkspacePaths,
             },
             relays::{RelayController, RelayTimings},
@@ -5574,13 +5585,16 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
             assert_eq!(remote.fingerprint, pin);
             assert_eq!(serving.peer_count(), 1);
-            assert_eq!(probe(&peer).await, RemoteStatus::Available);
+            assert_eq!(health(&peer).await.status, RemoteStatus::Available);
             (peer, data)
         }
 
-        async fn assert_revoked(serving: &ServingController, peer: &ServingController) {
+        /// A wrong pin leaves the pairing standing, unavailable: only a server
+        /// that proves the pinned identity may say a pairing is revoked.
+        async fn assert_wrong_pin(serving: &ServingController, peer: &ServingController) {
             // Follow the restarted listener to its new ephemeral port, keeping
-            // the old pin. A connection failure alone does not prove revocation.
+            // the old pin, so that what is refused is the pin and not a port
+            // nothing listens on.
             peer.redeemer()
                 .change_remotes(|remotes| {
                     remotes[0].remote.ways = vec![Way::Direct(serving.address().unwrap())];
@@ -5588,15 +5602,16 @@ mod tests {
                     Ok(())
                 })
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
-            assert_eq!(probe(peer).await, RemoteStatus::Revoked);
+            let health = health(peer).await;
+            assert_eq!(health.status, RemoteStatus::Unavailable);
+            assert!(health.wrong_pin, "{health:?}");
         }
 
-        async fn probe(peer: &ServingController) -> RemoteStatus {
+        async fn health(peer: &ServingController) -> RemoteHealth {
             peer.redeemer()
                 .probe_remote("workstation")
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message))
-                .status
         }
 
         /// Rotate a running server from a software file to the Linux hybrid
@@ -5719,7 +5734,7 @@ mod tests {
             assert_eq!(read(RELAYS_FILE), logged_out);
             assert!(serving.is_serving());
 
-            assert_revoked(&serving, &first).await;
+            assert_wrong_pin(&serving, &first).await;
             let (second, _second_data) = pair(&serving, &hybrid.fingerprint).await;
             relay.log_in(&relays, &hybrid.fingerprint).await;
 
@@ -5747,7 +5762,7 @@ mod tests {
                 StorageReference::LinuxHybrid { .. }
             ));
             assert_ne!(fresh.fingerprint, hybrid.fingerprint);
-            assert_revoked(&serving, &second).await;
+            assert_wrong_pin(&serving, &second).await;
             let (third, _third_data) = pair(&serving, &fresh.fingerprint).await;
             relay.log_in(&relays, &fresh.fingerprint).await;
 
