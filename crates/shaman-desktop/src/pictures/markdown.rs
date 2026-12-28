@@ -293,6 +293,8 @@ fn build_agent_markdown_chunk(
         .selectable(true)
         .copy_source(window.copies_markdown_selection())
         .streaming(streaming)
+        // From its first block to after it settles, so what the reader opened or scrolled in one stays as it is.
+        .stable_block_paths(true)
         .on_link_tx(|window: &mut Window, url: &str, tx: &mut Tx| {
             window.open_markdown_link(url, tx);
         })
