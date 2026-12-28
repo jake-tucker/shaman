@@ -1155,7 +1155,8 @@ fn graph_surface(
     container = container.child(graph_el);
 
     // Non-colour line-style legend so every path state is legible without colour (#1284).
-    let legend_text = "Line styles: straight = active · curved = validated backup · stepped = idle";
+    let legend_text =
+        "Line styles: solid = active · dashed curve = validated backup · dotted step = idle";
     container = container.child(
         row()
             .key(MAP_LEGEND_KEY)

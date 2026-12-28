@@ -8084,6 +8084,20 @@ fn crowded_layouts_5_26_at_1120x780_and_100_fit_locate_studio_follow_a_promotion
             EdgeStyle::Step,
             "idle pairing must use distinct stepped line style"
         );
+        let stroke = |id: &rune_kit::GraphEdgeId| {
+            map.graph
+                .edge_stroke(id)
+                .map(|stroke| stroke.dash().to_vec())
+        };
+        assert_eq!(
+            stroke(&b_edge.id),
+            Some(Vec::new()),
+            "an active path is solid"
+        );
+        assert!(
+            stroke(&idle_rev.id).is_some_and(|dash| !dash.is_empty()),
+            "an idle pairing is dotted"
+        );
     }
 
     // 4. Drag Studio -> manual position remembered -> Reset layout discards manual position
@@ -8137,17 +8151,17 @@ fn crowded_layouts_5_26_at_1120x780_and_100_fit_locate_studio_follow_a_promotion
             .label
             .as_deref()
             .unwrap_or("")
-            .contains("straight = active")
+            .contains("solid = active")
             && legend
                 .label
                 .as_deref()
                 .unwrap_or("")
-                .contains("curved = validated backup")
+                .contains("dashed curve = validated backup")
             && legend
                 .label
                 .as_deref()
                 .unwrap_or("")
-                .contains("stepped = idle"),
+                .contains("dotted step = idle"),
         "graph must expose non-colour line-style legend"
     );
 

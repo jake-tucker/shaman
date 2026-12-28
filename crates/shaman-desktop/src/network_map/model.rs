@@ -17,8 +17,8 @@ use std::f32::consts::TAU;
 
 use rune::{TextEdit, Tx};
 use rune_kit::{
-    EdgeStyle, GraphEdge, GraphNode, GraphNodeId, NodeGraphState, PortEndpoint, PortSide, PortSpec,
-    PortTone, ViewportSnapshot,
+    EdgeStroke, EdgeStyle, GraphEdge, GraphNode, GraphNodeId, NodeGraphState, PortEndpoint,
+    PortSide, PortSpec, PortTone, ViewportSnapshot,
 };
 use shaman_client_model::{
     client::ClientModel,
@@ -4711,10 +4711,8 @@ impl NetworkMapWindow {
                     } else {
                         base_tone
                     };
-                    // Rune Kit's `GraphEdge` currently supports `Straight`, `Bezier`, and `Step`
-                    // solid strokes without a dash/dot pattern API. Until Rune Kit adds dash/dot
-                    // stroke patterns, we pair distinct non-colour line shapes (`Straight` active,
-                    // `Bezier` validated backup, `Step` idle) with explicit state text and legend.
+                    // A line's shape says its state without colour, and its stroke says it again: see
+                    // `edge_stroke`.
                     let style = if out.connectivity.is_idle() {
                         EdgeStyle::Step
                     } else {
@@ -5238,7 +5236,8 @@ impl NetworkMapWindow {
                         .tone(pe.tone),
                 );
             }
-            graph.add_edge(
+            let stroke = edge_stroke(pe.style);
+            graph.add_edge_with_stroke(
                 GraphEdge::new(
                     pe.edge_id.clone(),
                     PortEndpoint::new(pe.from_id, pe.edge_id.clone()),
@@ -5247,6 +5246,7 @@ impl NetworkMapWindow {
                 .tone(pe.tone)
                 .style(pe.style)
                 .label(pe.label),
+                stroke,
             );
         }
 
@@ -5422,6 +5422,15 @@ impl NetworkMapWindow {
         Some(MapSelection::DiscoveredMachine {
             fingerprint: discovered.fingerprint.clone(),
         })
+    }
+}
+
+/// How an edge of `style` is stroked: an active path solid, a validated backup dashed, an idle pairing dotted.
+fn edge_stroke(style: EdgeStyle) -> EdgeStroke {
+    match style {
+        EdgeStyle::Bezier => EdgeStroke::new().with_dash([8.0, 5.0]),
+        EdgeStyle::Step => EdgeStroke::new().with_dash([2.0, 4.0]),
+        _ => EdgeStroke::new(),
     }
 }
 
