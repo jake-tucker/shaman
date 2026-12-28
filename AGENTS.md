@@ -49,17 +49,22 @@ that crate, is built on a Mac alone, by the loop in `ios/AGENTS.md`.
   and recompiles the TLS, HTTP, and `shaman-*` stack. Repeat the same `-p <crate>` loop while iterating on that crate,
   and batch checks in order rather than interleaving them: (1) workspace default-members checks, tests, and examples,
   (2) non-default crates (`-p shaman-desktop`), (3) iOS builds (`scripts/build-ios-core.sh`, which runs host
-  `uniffi-bindgen-swift` without `SDKROOT`). Keep `SDKROOT`, `DEVELOPER_DIR`, and `RUSTFLAGS` identical across all host
-  Cargo commands: changing `SDKROOT` invalidates `ring`, `libsqlite3-sys`, and `shaman-macos-enclave` build scripts and
-  triggers a full workspace rebuild.
+  `uniffi-bindgen-swift` without `SDKROOT`). Leave `SDKROOT` unset, as `shaman-macos-enclave`'s build script finds the
+  macOS SDK by itself, and keep `DEVELOPER_DIR` and `RUSTFLAGS` identical across all host Cargo commands: changing
+  `SDKROOT` invalidates `ring`, `libsqlite3-sys`, and `shaman-macos-enclave` build scripts and triggers a full workspace
+  rebuild.
 - Run Clippy and nextest sequentially in the same worktree so they don't compete for Cargo's build directory lock.
   To measure compilation separately from test execution, run `cargo nextest run --locked --tests --no-run --timings`
   and open the HTML report at the path Cargo prints.
+- While iterating, and after each review round, run the focused tests of what changed. Run the full suite once, on the
+  commit about to land, and again only if its code changes after. Report the commit with the result: a reviewer reads the
+  result for the commit under review, and runs focused tests only for what it leaves in doubt.
 - Keep ordinary test state in `TMPDIR`. For integration tests that stage executables, app bundles or other large
   fixtures, create temporary directories under `env!("CARGO_TARGET_TMPDIR")` so parallel tests don't fill the macOS
   RAM disk. See `tests/apply_update.rs`.
 - Before changing code in response to a failure, rerun the failing test against the same build. If it fails
-  intermittently, compare repeated runs on your change and on the unchanged baseline.
+  intermittently, compare repeated runs on your change and on the unchanged baseline. Rerun that test alone, not the
+  suite: on a loaded machine tests fail on deadlines they otherwise meet.
 - Code must pass `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; CI enforces both on every platform Shaman ships for. The toolchain is pinned in `rust-toolchain.toml`; bump it deliberately.
 - Use conventional commits
 - A term being defined in our domain docs does not make it a proper noun. Do not capitalise domain terms for that
