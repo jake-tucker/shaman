@@ -263,7 +263,9 @@ that a failure. Run it off a desktop with `xvfb-run`, and `env -u WAYLAND_DISPLA
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
-  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`); its "Copy" writes through the app's clipboard. ⌘C
+  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`); its "Copy" writes through the app's clipboard. Linux has
+  no such menus, so the window draws them there itself (`src/popup.rs`), which a test turns on anywhere with
+  `Runtime::set_in_window_popup_menus`. ⌘C
   (Ctrl+C off a Mac) on a selection in the Transcript does too while the composer's field holds the keys, as it does
   whenever nothing is over the window: a focused field takes the chord before Rune's own copy of a selection would, so
   the composer's key hook copies the Transcript's selection, its text, where the field has none of its own selected

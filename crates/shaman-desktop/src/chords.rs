@@ -245,14 +245,20 @@ pub(crate) fn network_map_command(platform: Platform, ev: &KeyEvent) -> Option<S
 
 impl Window {
     /// Whether any menu stands open: the Sidebar's scopes, the machines to begin on, a Sidebar row's or an unreachable
-    /// machine's, a Workspace Picker row's, the machines Usage Metrics reads, or one of the Issues browser's.
+    /// machine's, a Workspace Picker row's, the machines Usage Metrics reads, one of the Issues browser's, or a pop-up menu
+    /// the window draws.
     pub(crate) fn has_open_menu(&self) -> bool {
         self.choosing_scope_or_machine()
-            || self.sidebar.menu.is_some()
-            || self.sidebar.unreachable_menu.is_some()
+            || self.context_menu_open()
             || self.pickers.workspace_menu.is_some()
             || self.metrics.choosing_machine
             || self.issues_menu_open()
+    }
+
+    /// Whether a menu opened over the window itself stands open: a Sidebar row's, an unreachable machine's, or a pop-up
+    /// menu the window draws ([`Window::popup_open`]). The keys are its own until it shuts.
+    pub(crate) fn context_menu_open(&self) -> bool {
+        self.sidebar.menu.is_some() || self.sidebar.unreachable_menu.is_some() || self.popup_open()
     }
 
     /// App-level fallback key handler (`AppSpec::on_key`): handles macOS `⌘Q` and `⌘W` everywhere (including under
@@ -276,6 +282,9 @@ impl Window {
                 self.quit(tx);
             }
             return true;
+        }
+        if self.popup_open() {
+            return false;
         }
         if self.handle_metrics_key(ev, tx)
             || self.handle_issues_key(ev, tx)

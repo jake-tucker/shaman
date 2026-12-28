@@ -3299,6 +3299,66 @@ fn inline_visual_controls_reveal_on_hover_and_focus_and_open_context_menu_via_mo
 }
 
 #[test]
+fn more_opens_a_menu_drawn_in_the_window_where_the_platform_has_none() {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+    opened.rt.set_in_window_popup_menus(true);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    let item =
+        |id: SemanticCommandId| format!("{}-item-{}", crate::popup::POPUP_MENU_KEY, id.as_str());
+
+    // The pointer leaves the card for the menu, which hides More, and the menu stays.
+    let before = focused_key(&opened.rt);
+    press(&mut opened.rt, &super::inline_more_key(&card_key));
+    let (x, y) = opened
+        .rt
+        .find(&item(SemanticCommandId::VisualCopyDescription))
+        .expect("the menu is drawn");
+    opened.rt.pointer_move(x, y);
+    settle(&mut opened.rt);
+    press(
+        &mut opened.rt,
+        &item(SemanticCommandId::VisualCopyDescription),
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.copied.borrow().len(), 1);
+    assert_eq!(
+        focused_key(&opened.rt),
+        before,
+        "the keys stay where they were"
+    );
+
+    press(&mut opened.rt, &super::inline_more_key(&card_key));
+    press(&mut opened.rt, &item(SemanticCommandId::VisualOpen));
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    // Over the viewer, Escape shuts the menu alone.
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    assert!(find(&opened.rt, &item(SemanticCommandId::VisualViewerClose)).is_some());
+    opened.rt.key(Key::Escape.into());
+    settle(&mut opened.rt);
+    assert!(!opened.rt.state.popup_open());
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    press(&mut opened.rt, &item(SemanticCommandId::VisualViewerClose));
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_none());
+}
+
+#[test]
 fn inline_visual_prioritizes_transcript_scroll_until_deliberate_focus_and_escape_releases_focus() {
     let mut opened = crate::testing::opened();
     opened.recorded.visual_host.set_auto_ready(true);

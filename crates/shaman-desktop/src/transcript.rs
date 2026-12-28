@@ -501,7 +501,7 @@ fn transcript(
             if within {
                 window.surface_entered_from_view(FocusedSurface::Transcript);
             } else if !(window.transcript_focus.is_navigating() && tx.focused().is_none()) {
-                if !window.model.command_palette().is_open() {
+                if !window.model.command_palette().is_open() && !window.popup_open() {
                     window.transcript_focus.clear();
                 }
                 window.surface_left_from_view(FocusedSurface::Transcript);

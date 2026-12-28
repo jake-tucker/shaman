@@ -65,6 +65,7 @@ mod pickers;
 mod pictures;
 mod place;
 mod platform;
+mod popup;
 mod pr;
 mod questionnaire;
 mod reconnect;

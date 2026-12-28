@@ -772,8 +772,7 @@ impl Window {
                 && !self.aside_focused
                 && !self.sidebar.search.focused
                 && !self.choosing_scope_or_machine()
-                && self.sidebar.menu.is_none()
-                && self.sidebar.unreachable_menu.is_none()
+                && !self.context_menu_open()
             {
                 self.queue.focused = false;
                 self.composer.focused = true;
