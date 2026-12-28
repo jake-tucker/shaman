@@ -11,15 +11,30 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 
 #[cfg(all(target_os = "linux", debug_assertions))]
-const TESTS: &[(&str, fn())] = &[(
-    "linux_visual_host_checks_capabilities_clipping_overlays_isolation_and_fallback",
-    linux_visual_host_checks_capabilities_clipping_overlays_isolation_and_fallback,
-)];
+const TESTS: &[(&str, fn())] = &[
+    (
+        "linux_visual_host_checks_capabilities_clipping_overlays_isolation_and_fallback",
+        linux_visual_host_checks_capabilities_clipping_overlays_isolation_and_fallback,
+    ),
+    (
+        "a_live_page_runs_its_scripts_and_reaches_nothing_outside_its_visual",
+        a_live_page_runs_its_scripts_and_reaches_nothing_outside_its_visual,
+    ),
+    (
+        "a_page_caught_in_a_script_comes_back_on_a_restart",
+        a_page_caught_in_a_script_comes_back_on_a_restart,
+    ),
+];
 
 #[cfg(not(all(target_os = "linux", debug_assertions)))]
 const TESTS: &[(&str, fn())] = &[];
 
 fn main() -> ExitCode {
+    // The page's test starts its own executable as the helper, as the app does.
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if let Some(ended) = shaman_desktop::run_linux_visual_helper_if_asked() {
+        return ended;
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     run(&arguments)
 }
@@ -133,5 +148,42 @@ fn linux_visual_host_checks_capabilities_clipping_overlays_isolation_and_fallbac
     let png = solid_png(4, 4, [0x22, 0x77, 0xcc]);
     if let Err(err) = shaman_desktop::verify_linux_visual_host_on_main_thread(&png) {
         panic!("Linux visual host smoke verification failed: {err}");
+    }
+}
+
+/// Set where a live page is expected to run, as in CI, so a machine that cannot run one fails rather than passes.
+#[cfg(all(target_os = "linux", debug_assertions))]
+const REQUIRE_LIVE_PAGE: &str = "SHAMAN_REQUIRE_LIVE_VISUALS";
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn a_live_page_runs_its_scripts_and_reaches_nothing_outside_its_visual() {
+    let centre = |bytes: &[u8]| {
+        let mut picture = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .expect("read the picture");
+        let mut pixels = vec![0; picture.output_buffer_size().expect("a picture that fits")];
+        let frame = picture.next_frame(&mut pixels).expect("read its pixels");
+        let samples = frame.color_type.samples();
+        let middle =
+            frame.height as usize / 2 * frame.line_size + frame.width as usize / 2 * samples;
+        [pixels[middle], pixels[middle + 1], pixels[middle + 2]]
+    };
+    settle(shaman_desktop::verify_linux_live_page(centre));
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn a_page_caught_in_a_script_comes_back_on_a_restart() {
+    settle(shaman_desktop::verify_linux_stuck_page_restarts());
+}
+
+/// Fails on a check that failed, and on a machine that runs no live page where one is expected to.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn settle(checked: Result<Result<(), String>, String>) {
+    match checked {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) if std::env::var_os(REQUIRE_LIVE_PAGE).is_none() => {
+            println!("no live page on this machine: {why}");
+        }
+        Ok(Err(why)) | Err(why) => panic!("{why}"),
     }
 }

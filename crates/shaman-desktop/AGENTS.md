@@ -233,6 +233,8 @@ isolation, focus, clipping, overlay, scaling, live `--shaman-*` theme update, li
 mutated controls, SVG, Canvas, WebGL, independent windows, and chrome exclusion), fallback, and restart verifications
 run directly on `fn main()` (the real AppKit main thread on macOS, the Win32 UI STA thread on Windows, or the Linux
 main thread) — and in `desktop.yml` on their respective runners — while listing zero tests on other platforms.
+The Linux page's test passes where the machine can run no live page, saying why; `SHAMAN_REQUIRE_LIVE_VISUALS=1` makes
+that a failure. Run it off a desktop with `xvfb-run`, and `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET` in a Wayland session.
 
 ## What the crate holds to
 
@@ -254,15 +256,16 @@ main thread) — and in `desktop.yml` on their respective runners — while list
   behind `OsNotifications`), hosting isolated interactive HTML visuals inside Rune `NativeView` slots (`VisualHost`,
   backed by `WKWebView` on macOS in `src/visuals/macos.rs`, WebView2 on Windows in `src/visuals/windows.rs`, and
   `LinuxVisualHost` on Linux in `src/visuals/linux.rs`, failing closed to the stored still and text alternative on
-  unavailable or unsafe hosts — Rune hosts a Linux `NativeView`, but Shaman embeds no WebKitGTK in one yet, so all
-  Wayland (`WAYLAND_DISPLAY` / `WAYLAND_SOCKET`), XWayland, X11 (`DISPLAY`), and headless Linux configurations currently
-  use still/text fallback, and `src/visuals/linux.rs` additionally enforces Wayland clipped-subsurface, WebKitGTK 6.0 / 4.1
-  runtime, and bubblewrap + `xdg-dbus-proxy` + user-namespace sandbox checks while unconditionally refusing
-  `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` whenever set to anything other than `"0"`), and what the OS says of
+  unavailable or unsafe hosts. On Linux a page runs in the web view helper, this executable started again with
+  `--visual-helper` (`src/visuals/linux/helper.rs`), and shows on X11 and XWayland where `libwebkit2gtk-4.1`, `bwrap`,
+  `xdg-dbus-proxy` and unprivileged user namespaces are to be had; native Wayland keeps the still. The helper opens GTK
+  and WebKitGTK as it runs, so the app links neither), and what the OS says of
   the path the app runs from are there (`Services` holds the ones a window reaches); files dropped in join them. A menu
   a
   secondary press opens is Rune's own (`Tx::popup_menu`), which a headless runtime holds open for a test to read
-  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`); its "Copy" writes through the app's clipboard. ⌘C
+  (`Runtime::popup_menu`) and answer (`Runtime::resolve_popup`); its "Copy" writes through the app's clipboard. Linux has
+  no such menus, so the window draws them there itself (`src/popup.rs`), which a test turns on anywhere with
+  `Runtime::set_in_window_popup_menus`. ⌘C
   (Ctrl+C off a Mac) on a selection in the Transcript does too while the composer's field holds the keys, as it does
   whenever nothing is over the window: a focused field takes the chord before Rune's own copy of a selection would, so
   the composer's key hook copies the Transcript's selection, its text, where the field has none of its own selected

@@ -15,7 +15,10 @@ use shaman_client_model::visuals::{VisualCapturedAsset, VisualDocumentBundle};
 /// Internal custom URL scheme used strictly between a desktop web view and
 /// Shaman's in-memory [`VisualResourceResolver`]. Distinct from the Markdown
 /// `shaman-visual://` reference scheme.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) const VISUAL_DOCUMENT_SCHEME: &str = "shaman-visual-doc";
 
 /// Synthetic non-routable RFC 2606 host serving the isolated document and its
@@ -24,11 +27,17 @@ pub(crate) const VISUAL_DOCUMENT_SCHEME: &str = "shaman-visual-doc";
 pub(crate) const VISUAL_DOCUMENT_HOST: &str = "visual.invalid";
 
 /// Base origin for one isolated interactive visual.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) const VISUAL_DOCUMENT_ORIGIN: &str = "shaman-visual-doc://visual.invalid/";
 
 /// Exact main-frame entry URL loaded into the isolated web view.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) const VISUAL_DOCUMENT_URL: &str = "shaman-visual-doc://visual.invalid/index.html";
 
 /// Synthetic non-routable RFC 2606 HTTPS origin used by Chromium-based desktop
@@ -47,7 +56,10 @@ pub(crate) const VISUAL_HTTPS_DOCUMENT_URL: &str = "https://visual.shaman.invali
 /// Strict Content-Security-Policy matching `preview_visual`'s sandboxed
 /// execution policy while allowing captured local/bundled assets strictly from
 /// `shaman-visual-doc://visual.invalid/`.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) const VISUAL_CSP_HEADER: &str = "sandbox allow-scripts; \
 default-src 'none'; \
 script-src 'unsafe-inline' shaman-visual-doc://visual.invalid/; \
@@ -85,7 +97,10 @@ form-action 'none'";
 /// third-party URL except Shaman's synthetic visual origin and inline
 /// `data:`/`blob:` subresources (which remain constrained by
 /// [`VISUAL_CSP_HEADER`]).
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) const VISUAL_CONTENT_RULE_LIST_JSON: &str = r#"[
   {
     "trigger": { "url-filter": ".*" },
@@ -109,7 +124,7 @@ pub(crate) const VISUAL_CONTENT_RULE_LIST_JSON: &str = r#"[
 /// visual's immutable captured bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 pub(crate) enum VisualResourceResponse {
@@ -126,7 +141,7 @@ pub(crate) enum VisualResourceResponse {
 /// Pure in-memory resolver serving ONLY a published visual's captured HTML
 /// document and bound assets under its configured synthetic origin.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 pub(crate) struct VisualResourceResolver {
@@ -137,11 +152,14 @@ pub(crate) struct VisualResourceResolver {
 }
 
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 impl VisualResourceResolver {
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", test)),
+        allow(dead_code)
+    )]
     pub(crate) fn new(bundle: &VisualDocumentBundle) -> Self {
         Self::with_origin(bundle, VISUAL_DOCUMENT_ORIGIN, VISUAL_CSP_HEADER)
     }
@@ -221,7 +239,10 @@ impl VisualResourceResolver {
 
 /// Whether a web view navigation action to `raw_url` is permitted for
 /// [`VISUAL_DOCUMENT_URL`].
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn allow_navigation(raw_url: &str, is_main_frame: bool) -> bool {
     allow_navigation_for_url(raw_url, VISUAL_DOCUMENT_URL, is_main_frame)
 }
@@ -234,7 +255,7 @@ pub(crate) fn allow_navigation(raw_url: &str, is_main_frame: bool) -> bool {
 /// filesystem URL, custom scheme, subframe navigation, or navigation away from
 /// the visual document is denied.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 pub(crate) fn allow_navigation_for_url(
@@ -250,7 +271,10 @@ pub(crate) fn allow_navigation_for_url(
 }
 
 /// Whether a web view navigation response from `raw_url` is permitted.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
 pub(crate) fn allow_navigation_response(raw_url: &str, is_for_main_frame: bool) -> bool {
     allow_navigation(raw_url, is_for_main_frame)
 }
@@ -259,7 +283,7 @@ pub(crate) fn allow_navigation_response(raw_url: &str, is_for_main_frame: bool) 
 /// stripping any `#fragment` or `?query` only after verifying exact scheme and
 /// host.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 fn parse_visual_origin_path<'a>(raw_url: &'a str, origin: &str) -> Option<&'a str> {
@@ -279,7 +303,7 @@ fn parse_visual_origin_path<'a>(raw_url: &'a str, origin: &str) -> Option<&'a st
 /// `/assets/abc.png`) and rejects traversal (`..`), backslashes, NUL bytes, or
 /// empty segments.
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 fn normalize_asset_path(raw: &str) -> Option<String> {

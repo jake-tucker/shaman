@@ -112,6 +112,8 @@ pub(crate) struct Window {
     /// Top Y coordinate of `composer-box` in window points from its latest layout pass, used to clamp the completion
     /// list's height in short windows.
     pub(crate) composer_box_top: f32,
+    /// The pop-up menu the window draws, where the platform has none of its own.
+    pub(crate) popup: Option<crate::popup::Popup>,
     /// An interrupt armed, as the window times its lapse on the frame clock.
     pub(crate) armed: Option<crate::composer::Armed>,
     /// Hover and focus state for the open Session's queued Prompt cards.
@@ -394,6 +396,7 @@ impl Window {
             composer_attachments: crate::composer::ComposerAttachments::default(),
             skill_catalog: crate::composer::SkillCatalogState::default(),
             composer_box_top: 0.0,
+            popup: None,
             armed: None,
             queue: crate::composer::QueueView::default(),
             intervention_arming: None,
@@ -543,16 +546,15 @@ impl Window {
     /// Marks the resulting surface synchronized so `sync_focus` does not hijack Tab/Shift+Tab onto a toolbar button
     /// or other control back to the composer.
     pub(crate) fn surface_left_from_view(&mut self, surface: FocusedSurface) {
-        if self.model.command_palette().is_open() {
+        // A pop-up menu gives the keys back as it shuts.
+        if self.model.command_palette().is_open() || self.popup_open() {
             return;
         }
         if surface == FocusedSurface::Aside {
             self.leave_aside();
         }
         if surface == FocusedSurface::Sidebar
-            && (self.choosing_scope_or_machine()
-                || self.sidebar.menu.is_some()
-                || self.sidebar.unreachable_menu.is_some())
+            && (self.choosing_scope_or_machine() || self.context_menu_open())
         {
             return;
         }
@@ -631,7 +633,9 @@ pub(crate) fn app(window: Window) -> App<Window> {
     };
     let app = App::new(spec)
         .init(move || window)
-        .on_focus(Window::focus_changed);
+        .on_focus(Window::focus_changed)
+        // Asked only where the platform has no pop-up menus of its own.
+        .on_popup_menu(crate::popup::opened);
     // Where no frame of the system's stands above the band, Rune keeps the window's own controls over it.
     if Platform::current().keeps_system_frame() {
         app
@@ -652,8 +656,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     if window.model.focused_surface() == FocusedSurface::Sidebar
         && !window.sidebar.search.focused
         && !window.choosing_scope_or_machine()
-        && window.sidebar.menu.is_none()
-        && window.sidebar.unreachable_menu.is_none()
+        && !window.context_menu_open()
         && tx.focus_within("sidebar-search")
     {
         window.set_model_focus(FocusedSurface::Main);
@@ -740,8 +743,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         && !window.panes.sidebar.is_open()
         && !window.panes.sidebar.is_peeking()
         && !window.choosing_scope_or_machine()
-        && window.sidebar.menu.is_none()
-        && window.sidebar.unreachable_menu.is_none()
+        && !window.context_menu_open()
     {
         window.sidebar.search.focused = false;
         window.focus_main_foot(tx);
@@ -886,6 +888,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             // Shaman updated under a window its run has ended in still says so, and offers "Quit" should it stay.
             let mut layer = Vec::new();
             crate::update::applying_view(window, kit, &mut layer);
+            crate::popup::view(window, kit, &mut layer);
             if layer.is_empty() {
                 root
             } else {
@@ -900,6 +903,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 restart::view(window, kit, &mut layer);
                 reconnect::view(window, kit, &mut layer);
                 crate::update::applying_view(window, kit, &mut layer);
+                crate::popup::view(window, kit, &mut layer);
                 return rune_kit::root(root.child(canvas), layer);
             }
             let root = if !window.overlay_open()
@@ -981,6 +985,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             reconnect::view(window, kit, &mut layer);
             // An apply stands over everything, the reconnect overlay its own recovery would stand among it.
             crate::update::applying_view(window, kit, &mut layer);
+            crate::popup::view(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }

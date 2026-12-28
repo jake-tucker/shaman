@@ -459,7 +459,7 @@ pub(crate) enum VisualHostAvailability {
 /// Lifecycle event reported by a mounted [`HostedVisual`] back to the window.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
+    not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
     allow(dead_code)
 )]
 pub(crate) enum VisualInstanceEvent {
@@ -470,7 +470,10 @@ pub(crate) enum VisualInstanceEvent {
     /// Mouse-wheel scroll delta (in logical points, matching Rune's `WheelEvent` sign convention:
     /// negative `dy` scrolls down, positive `dy` scrolls up) forwarded from an unfocused inline
     /// native web view so the host Transcript viewport scrolls reliably.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", test)),
+        allow(dead_code)
+    )]
     WheelDelta { dx: f32, dy: f32 },
     /// Isolation enforcement or web content execution failed; fail closed to the stored still preview.
     Failed(String),
@@ -484,7 +487,13 @@ pub(crate) enum VisualInstanceEvent {
 /// Immutable payload and initial configuration handed to [`VisualHost::mount`].
 #[derive(Clone, Debug)]
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", debug_assertions, test)),
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux",
+        debug_assertions,
+        test
+    )),
     allow(dead_code)
 )]
 pub(crate) struct VisualMountRequest {
@@ -550,6 +559,13 @@ pub(crate) trait VisualHost {
     /// Defaults to `false` so hosts without verified live capture omit image
     /// copy/save actions.
     fn supports_live_capture(&self) -> bool {
+        false
+    }
+
+    /// Whether a slot covers what the window draws beneath it even while its web view has nothing to show.
+    ///
+    /// Such a slot is drawn beneath the still until its visual is ready, where Rune attaches it without showing it.
+    fn slot_hides_still(&self) -> bool {
         false
     }
 
@@ -1066,6 +1082,7 @@ pub(crate) struct RecordedMountedVisual {
 struct RecordingVisualHostInner {
     availability: VisualHostAvailability,
     capture_supported: bool,
+    slot_hides_still: bool,
     defer_captures: bool,
     fail_mounts: Option<String>,
     auto_ready: bool,
@@ -1083,6 +1100,7 @@ impl Default for RecordingVisualHostInner {
         Self {
             availability: VisualHostAvailability::Available,
             capture_supported: true,
+            slot_hides_still: false,
             defer_captures: false,
             fail_mounts: None,
             auto_ready: false,
@@ -1121,6 +1139,11 @@ impl RecordedVisualHost {
     /// Controls whether this host reports reliable live viewport PNG capture.
     pub(crate) fn set_capture_supported(&self, supported: bool) {
         self.inner.borrow_mut().capture_supported = supported;
+    }
+
+    /// Poses a host whose slots cover what is drawn beneath them.
+    pub(crate) fn set_slot_hides_still(&self, hides: bool) {
+        self.inner.borrow_mut().slot_hides_still = hides;
     }
 
     /// When `true`, [`HostedVisual::capture_png`] records the request without emitting
@@ -1314,6 +1337,10 @@ impl VisualHost for RecordingVisualHost {
     fn supports_live_capture(&self) -> bool {
         let inner = self.recorded.inner.borrow();
         inner.availability == VisualHostAvailability::Available && inner.capture_supported
+    }
+
+    fn slot_hides_still(&self) -> bool {
+        self.recorded.inner.borrow().slot_hides_still
     }
 
     fn ready_to_mount(&self, _slot: &NativeView) -> bool {

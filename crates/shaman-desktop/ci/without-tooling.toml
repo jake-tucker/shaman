@@ -1,6 +1,34 @@
 # Builds the app as a release does where that decides what it takes: Rune's tooling, and the app's scenes, are compiled
-# in where debug assertions are on. Turning them off for the two packages that ask leaves the rest of a debug build to
-# be used again, where a release build would compile all of it once more. Given to Cargo as `--config`.
+# in where debug assertions are on. Turning them off for the app and for Rune leaves the rest of a debug build to be used
+# again, where a release build would compile all of it once more. Given to Cargo as `--config`.
+#
+# Every crate of Rune's that asks whether they are on is here, not `rune` alone: they share types and functions that
+# exist only where they are, so with some on and others off Rune does not compile.
 [profile.dev.package]
-rune = { debug-assertions = false }
 shaman-desktop = { debug-assertions = false }
+rune = { debug-assertions = false }
+rune-alloc = { debug-assertions = false }
+rune-core = { debug-assertions = false }
+rune-devtools = { debug-assertions = false }
+rune-edit = { debug-assertions = false }
+rune-el = { debug-assertions = false }
+rune-gpu = { debug-assertions = false }
+rune-highlights = { debug-assertions = false }
+rune-host = { debug-assertions = false }
+rune-image = { debug-assertions = false }
+rune-json = { debug-assertions = false }
+rune-kit-core = { debug-assertions = false }
+rune-layout = { debug-assertions = false }
+rune-media-av = { debug-assertions = false }
+rune-motion = { debug-assertions = false }
+rune-paint = { debug-assertions = false }
+rune-rand = { debug-assertions = false }
+rune-render-core = { debug-assertions = false }
+rune-render-fx = { debug-assertions = false }
+rune-runtime = { debug-assertions = false }
+rune-runtime-a11y = { debug-assertions = false }
+rune-runtime-paint = { debug-assertions = false }
+rune-shell = { debug-assertions = false }
+rune-text = { debug-assertions = false }
+rune-text-raster = { debug-assertions = false }
+rune-text-types = { debug-assertions = false }

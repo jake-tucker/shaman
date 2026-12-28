@@ -689,8 +689,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             )
             && !window.sidebar.search.focused
             && !window.choosing_scope_or_machine()
-            && window.sidebar.menu.is_none()
-            && window.sidebar.unreachable_menu.is_none()
+            && !window.context_menu_open()
         {
             window.focus_main_foot(tx);
             changed = true;
@@ -736,8 +735,7 @@ pub(crate) fn poll(window: &mut Window, tx: &mut Tx) -> bool {
             )
             && !window.sidebar.search.focused
             && !window.choosing_scope_or_machine()
-            && window.sidebar.menu.is_none()
-            && window.sidebar.unreachable_menu.is_none()
+            && !window.context_menu_open()
         {
             window.composer.focused = true;
             tx.focus_when_shown("composer", false);

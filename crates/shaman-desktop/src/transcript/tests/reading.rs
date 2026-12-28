@@ -783,6 +783,61 @@ fn one_drag_selects_across_messages_and_a_secondary_press_offers_copy_alone() {
 }
 
 #[test]
+fn a_menu_drawn_in_the_window_is_answered_by_a_press_and_leaves_the_keys_with_the_composer() {
+    let (snapshot, _, _) = worked();
+    let (mut rt, _, recorded) = read(&snapshot);
+    // As on Linux, which has no pop-up menus of its own.
+    rt.set_in_window_popup_menus(true);
+    let prompt = text_key(&message_key(snapshot.messages[0].id));
+    let answer = text_key(&message_key(snapshot.messages[1].id));
+    let copy = format!("{}-item-{}", crate::popup::POPUP_MENU_KEY, COPY.0);
+    let in_composer = |rt: &Runtime<Window>| element(rt, "composer").focused;
+    assert!(in_composer(&rt));
+
+    drag_across(&mut rt, &prompt, &answer);
+    let selected = rt.selected_text().expect("the drag selected");
+    secondary_press(&mut rt, &prompt);
+    assert!(drawn(&rt, &copy) && rt.state.popup_open());
+
+    // Its keys are its own: no chord opens anything over it.
+    let mut primary = rune::Mods::default();
+    if rt.state.platform == crate::platform::Platform::Mac {
+        primary.cmd = true;
+    } else {
+        primary.ctrl = true;
+    }
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('k'),
+        mods: primary,
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.model.command_palette().is_open());
+
+    press(&mut rt, &copy);
+    settle(&mut rt);
+    assert_eq!(recorded.copied.borrow().as_slice(), [selected]);
+    assert!(!drawn(&rt, &copy) && !rt.state.has_open_menu());
+    assert!(in_composer(&rt), "as before the menu opened");
+
+    // Escape shuts it, and so does a press beside it, with nothing copied.
+    for by_escape in [true, false] {
+        drag_across(&mut rt, &prompt, &answer);
+        secondary_press(&mut rt, &prompt);
+        assert!(drawn(&rt, &copy));
+        if by_escape {
+            rt.key(rune::Key::Escape.into());
+        } else {
+            rt.pointer_down(4.0, 4.0);
+            rt.pointer_up(4.0, 4.0);
+        }
+        settle(&mut rt);
+        assert!(!drawn(&rt, &copy) && !rt.state.has_open_menu());
+        assert!(in_composer(&rt));
+    }
+    assert_eq!(recorded.copied.borrow().len(), 1);
+}
+
+#[test]
 fn a_link_opens_in_the_systems_browser_and_a_secondary_press_on_it_offers_copy_link() {
     let (snapshot, _, _) = worked();
     let (mut rt, _, recorded) = read(&snapshot);

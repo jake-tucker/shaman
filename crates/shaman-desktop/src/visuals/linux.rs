@@ -19,35 +19,37 @@
 //! 3. **Compositor-safe clipping:** on native Wayland, compositor-synchronized
 //!    `wl_subsurface` + `wp_viewport` clipping (Wayland has no cross-client window
 //!    reparenting).
-//! 4. **Supported WebKitGTK runtime:** `libwebkitgtk-6.0.so.4` (WebKitGTK 6.0) or
-//!    `libwebkit2gtk-4.1.so.0` (WebKit2GTK 4.1) for ephemeral storage, custom URI
-//!    scheme handling (`shaman-visual-doc://visual.invalid/`), and allowlist-only
-//!    `WebKitUserContentFilterStore` rules. Legacy `libwebkit2gtk-4.0.so.37` is
-//!    rejected.
+//! 4. **WebKit2GTK 4.1:** `libwebkit2gtk-4.1.so.0`, over GTK 3, the only WebKitGTK whose window can stand inside
+//!    another program's.
 //! 5. **Enforced browser sandbox:** `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`
 //!    must be unset or `"0"` (any other value, including empty `""`, `"false"`,
 //!    or non-UTF-8 bytes, fails closed), and outside Flatpak (`/.flatpak-info`)
 //!    the host must have `bwrap`, `xdg-dbus-proxy`, and working unprivileged
 //!    user namespaces.
 //!
-//! ### Current status
+//! ### Where a live visual shows
 //!
-//! Rune hosts a Linux [`NativeView`] in both kinds of window, as a clipped child window on X11 and a `wl_subsurface`
-//! on Wayland, but Shaman embeds no WebKitGTK in one yet ([`WEB_VIEW_EMBEDDED`]). On native Wayland it could not:
-//! WebKitGTK opens a connection to the compositor of its own, and nothing drawn there can go in a surface of Rune's.
-//! Consequently, **all Linux desktop configurations currently fail closed cleanly to the stored still preview and
-//! meaningful text alternative** (with full support for Expand, View source, Copy source, and standalone Save as
-//! HTML):
+//! A page runs in the web view helper (`helper.rs`), a process of its own that Shaman starts with the first visual, and shows in
+//! a window of the helper's placed inside the X11 child window Rune gives the visual. Everything short of that shows
+//! the stored still and its text alternative, with Expand, View source, Copy source and Save as HTML:
 //!
-//! | Linux configuration | Live display | Fallback | Reason |
-//! | --- | --- | --- | --- |
-//! | Native Wayland (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set, including GNOME/Mutter, KDE/KWin, Sway/wlroots, Hyprland, even with XWayland `DISPLAY` present) | No | Still + text | WebKitGTK cannot draw into another client's `wl_surface` |
-//! | XWayland (`DISPLAY` set with Wayland env vars unset inside `XDG_SESSION_TYPE=wayland`) | No | Still + text | Shaman embeds no WebKitGTK yet |
-//! | Native X11 (`DISPLAY` set, no Wayland env vars) | No | Still + text | Shaman embeds no WebKitGTK yet |
-//! | Headless / SSH / container (no `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, or `DISPLAY`) | No | Still + text | No display server available |
-//! | `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` set to anything other than `"0"` | Never | Still + text | Refused unconditionally: never run with a disabled browser sandbox |
-//! | Missing WebKitGTK 6.0 / 4.1 runtime | No | Still + text | Required isolated web engine runtime absent |
-//! | Missing `bwrap`, `xdg-dbus-proxy`, or unprivileged userns (outside Flatpak) | No | Still + text | Browser sandbox prerequisites absent or blocked by kernel/AppArmor policy |
+//! | Linux configuration | Shows | Why |
+//! | --- | --- | --- |
+//! | X11, or XWayland with the Wayland variables unset, and all of the above | Live | |
+//! | Native Wayland (`WAYLAND_DISPLAY` or `WAYLAND_SOCKET` set) | Still | WebKitGTK has its own connection to the compositor, and cannot draw into a surface of Rune's |
+//! | No display | Still | |
+//! | `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` set to anything but `"0"` | Still | Shaman runs no page without the browser sandbox |
+//! | No `libwebkit2gtk-4.1` | Still | WebKitGTK 6.0 is over GTK 4, which cannot place a window inside another program's |
+//! | No `bwrap`, `xdg-dbus-proxy` or unprivileged user namespaces, outside Flatpak | Still | The browser sandbox needs them |
+
+pub(crate) mod client;
+#[cfg(target_os = "linux")]
+pub(crate) mod helper;
+#[cfg(target_os = "linux")]
+mod libraries;
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub(crate) mod live_check;
+pub(crate) mod wire;
 
 use std::ffi::{OsStr, OsString};
 #[cfg(target_os = "linux")]
@@ -58,11 +60,11 @@ use std::sync::Arc;
 use rune::NativeView;
 use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use self::client::Helper;
 use crate::os::{HostedVisual, VisualHost, VisualHostAvailability, VisualMountRequest};
 
-/// Supported Linux WebKitGTK shared-library SONAMEs, ordered newest first.
-/// Legacy `libwebkit2gtk-4.0.so.37` (libsoup2) is intentionally excluded.
-pub(crate) const WEBKITGTK_6_SONAME: &str = "libwebkitgtk-6.0.so.4";
+/// The WebKitGTK the helper runs, over GTK 3. WebKitGTK 6.0 is over GTK 4, which cannot place a window inside another
+/// program's, and the older 4.0 is over libsoup 2.
 pub(crate) const WEBKIT2GTK_41_SONAME: &str = "libwebkit2gtk-4.1.so.0";
 
 /// Standard Linux shared-library search directories scanned without invoking
@@ -105,14 +107,6 @@ impl LinuxDisplayServer {
     }
 }
 
-/// Whether Shaman embeds WebKitGTK in a native view on Linux. Until it does, no Linux host mounts a live visual,
-/// whatever Rune and the machine can do, and none is probed with a subprocess.
-const WEB_VIEW_EMBEDDED: bool = false;
-
-/// What is said of a visual on a host that lacks nothing but Shaman's own embedding.
-const WEB_VIEW_NOT_EMBEDDED: &str =
-    "Shaman does not run interactive visuals on Linux yet; showing still preview.";
-
 /// Kind of raw platform window handle exposed by a Rune [`NativeView`] slot on
 /// Linux.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,14 +142,23 @@ impl LinuxNativeHandleKind {
     }
 }
 
+/// The X11 window a page mounted in `slot` stands inside.
+fn x11_window(slot: &NativeView) -> Option<u32> {
+    match slot.window_handle().ok()?.as_raw() {
+        // Xlib's id is a C `unsigned long`, whose width is the platform's, and an X11 id never needs more than 32 bits.
+        #[allow(clippy::useless_conversion)]
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
+    }
+}
+
 /// Supported WebKitGTK runtime discovered on the Linux host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LinuxWebKitRuntime {
-    /// GTK 4 / WebKitGTK 6.0 (`libwebkitgtk-6.0.so.4`).
-    WebKitGtk6,
     /// GTK 3 / WebKit2GTK 4.1 (`libwebkit2gtk-4.1.so.0`).
     WebKit2Gtk41,
-    /// Neither supported WebKitGTK ABI is present.
+    /// WebKit2GTK 4.1 is not installed, whatever else is.
     Missing,
 }
 
@@ -163,7 +166,6 @@ impl LinuxWebKitRuntime {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn soname(self) -> Option<&'static str> {
         match self {
-            Self::WebKitGtk6 => Some(WEBKITGTK_6_SONAME),
             Self::WebKit2Gtk41 => Some(WEBKIT2GTK_41_SONAME),
             Self::Missing => None,
         }
@@ -345,8 +347,13 @@ impl LinuxHostProbe {
     pub(crate) fn detect_system() -> Self {
         let env = LinuxDesktopEnv::from_process_env();
         let rune_native_view_supported = NativeView::is_supported();
-        let webkit_runtime = detect_webkit_runtime(WEB_VIEW_EMBEDDED);
-        let sandbox = detect_sandbox_probe(&env, WEB_VIEW_EMBEDDED);
+        // Elsewhere no visual is mounted whatever the machine holds, so nothing is run to find out.
+        let may_spawn = matches!(
+            env.display_server(),
+            LinuxDisplayServer::X11 | LinuxDisplayServer::XWayland
+        );
+        let webkit_runtime = detect_webkit_runtime(may_spawn);
+        let sandbox = detect_sandbox_probe(&env, may_spawn);
         Self {
             env,
             rune_native_view_supported,
@@ -398,7 +405,7 @@ impl LinuxFallbackReason {
                 ),
                 None => "Wayland compositor lacks verified clipped subsurface embedding; showing still preview.".to_owned(),
             },
-            Self::WebKitRuntimeMissing => "WebKitGTK runtime (libwebkitgtk-6.0 or libwebkit2gtk-4.1) is unavailable; showing still preview.".to_owned(),
+            Self::WebKitRuntimeMissing => "WebKitGTK for GTK 3 (libwebkit2gtk-4.1) is not installed; showing still preview.".to_owned(),
             Self::SandboxPrerequisitesMissing(detail) => format!(
                 "Linux browser sandbox prerequisites are unavailable ({detail}); showing still preview."
             ),
@@ -504,42 +511,30 @@ pub(crate) fn validate_mount_slot(
     Ok((display, runtime))
 }
 
-/// Parses `ldconfig -p` output to detect WebKitGTK 6.0 or WebKit2GTK 4.1
-/// without executing `dlopen`.
+/// Reads whether `ldconfig -p` lists WebKit2GTK 4.1, without opening it.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn parse_ldconfig_webkit_runtime(stdout: &str) -> LinuxWebKitRuntime {
-    let mut found_41 = false;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(WEBKITGTK_6_SONAME) {
-            return LinuxWebKitRuntime::WebKitGtk6;
-        }
-        if trimmed.starts_with(WEBKIT2GTK_41_SONAME) {
-            found_41 = true;
-        }
-    }
-    if found_41 {
+    let found = stdout
+        .lines()
+        .any(|line| line.trim().starts_with(WEBKIT2GTK_41_SONAME));
+    if found {
         LinuxWebKitRuntime::WebKit2Gtk41
     } else {
         LinuxWebKitRuntime::Missing
     }
 }
 
-/// Scans library directories for supported WebKitGTK SONAMEs without loading
-/// them into the process.
+/// Looks for WebKit2GTK 4.1 in `dirs` without opening it.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn find_webkit_runtime_in_dirs(dirs: &[PathBuf]) -> LinuxWebKitRuntime {
-    for dir in dirs {
-        if dir.join(WEBKITGTK_6_SONAME).exists() {
-            return LinuxWebKitRuntime::WebKitGtk6;
-        }
+    if dirs
+        .iter()
+        .any(|dir| dir.join(WEBKIT2GTK_41_SONAME).exists())
+    {
+        LinuxWebKitRuntime::WebKit2Gtk41
+    } else {
+        LinuxWebKitRuntime::Missing
     }
-    for dir in dirs {
-        if dir.join(WEBKIT2GTK_41_SONAME).exists() {
-            return LinuxWebKitRuntime::WebKit2Gtk41;
-        }
-    }
-    LinuxWebKitRuntime::Missing
 }
 
 /// Classifies kernel user-namespace sysctl values and optional `bwrap` probe
@@ -686,20 +681,29 @@ fn detect_sandbox_probe(env: &LinuxDesktopEnv, may_spawn: bool) -> LinuxSandboxP
 /// requirement is not safely satisfied.
 pub(crate) struct LinuxVisualHost {
     decision: LinuxVisualDecision,
+    start_helper: fn() -> Result<Helper, String>,
+    /// The helper every visual is mounted in, started with the first.
+    helper: Option<Helper>,
 }
 
 impl LinuxVisualHost {
     #[cfg(target_os = "linux")]
     pub(crate) fn new() -> Self {
-        Self::from_probe(LinuxHostProbe::detect_system())
+        Self::from_probe(&LinuxHostProbe::detect_system(), start_helper)
     }
 
-    pub(crate) fn from_probe(probe: LinuxHostProbe) -> Self {
-        let decision = evaluate_linux_capabilities(&probe);
-        Self { decision }
+    pub(crate) fn from_probe(
+        probe: &LinuxHostProbe,
+        start_helper: fn() -> Result<Helper, String>,
+    ) -> Self {
+        Self {
+            decision: evaluate_linux_capabilities(probe),
+            start_helper,
+            helper: None,
+        }
     }
 
-    #[cfg(any(all(target_os = "linux", debug_assertions), test))]
+    #[cfg(all(target_os = "linux", debug_assertions))]
     pub(crate) fn decision(&self) -> &LinuxVisualDecision {
         &self.decision
     }
@@ -707,18 +711,22 @@ impl LinuxVisualHost {
 
 impl VisualHost for LinuxVisualHost {
     fn availability(&self) -> VisualHostAvailability {
-        if !WEB_VIEW_EMBEDDED && matches!(self.decision, LinuxVisualDecision::Supported { .. }) {
-            return VisualHostAvailability::Unavailable(WEB_VIEW_NOT_EMBEDDED.to_owned());
-        }
         self.decision.availability()
+    }
+
+    fn supports_live_capture(&self) -> bool {
+        true
+    }
+
+    fn slot_hides_still(&self) -> bool {
+        true
     }
 
     fn ready_to_mount(&self, slot: &NativeView) -> bool {
         let LinuxVisualDecision::Supported { display, .. } = self.decision else {
             return false;
         };
-        WEB_VIEW_EMBEDDED
-            && slot.is_backed()
+        slot.is_backed()
             && slot.in_window()
             && LinuxNativeHandleKind::from_slot(slot).matches_display(display)
     }
@@ -726,19 +734,56 @@ impl VisualHost for LinuxVisualHost {
     fn mount(
         &mut self,
         slot: &NativeView,
-        _request: VisualMountRequest,
-        _wake: Arc<dyn Fn() + Send + Sync>,
+        request: VisualMountRequest,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn HostedVisual>, String> {
-        let handle_kind = LinuxNativeHandleKind::from_slot(slot);
         validate_mount_slot(
             &self.decision,
             slot.is_backed(),
             slot.in_window(),
-            handle_kind,
+            LinuxNativeHandleKind::from_slot(slot),
         )?;
-        // Fail closed until a clipped, sandboxed WebKitGTK is embedded in the slot.
-        Err(WEB_VIEW_NOT_EMBEDDED.to_owned())
+        let parent = x11_window(slot)
+            .ok_or("Linux native view has no X11 window; showing still preview.")?;
+        // One helper holds every visual, which costs half the memory of one each. A helper that ended is replaced by
+        // the next visual to mount.
+        if self.helper.as_ref().is_none_or(Helper::ended) {
+            self.helper = Some((self.start_helper)()?);
+        }
+        let helper = self.helper.as_ref().expect("a helper was just started");
+        Ok(Box::new(helper.mount(parent, request, wake)?))
     }
+}
+
+/// Starts this executable again as the web view helper.
+#[cfg(target_os = "linux")]
+fn start_helper() -> Result<Helper, String> {
+    use std::process::{Command, Stdio};
+
+    let could_not = |error: std::io::Error| {
+        format!("Could not start the web view helper ({error}); showing still preview.")
+    };
+    // The file this process runs, even where an update has since put another in its place.
+    let mut child = Command::new("/proc/self/exe")
+        .arg(helper::HELPER_ARGUMENT)
+        // Left with the screen's own DPI, as Rune is, GTK draws a page's text the size of Shaman's.
+        .env_remove("GDK_SCALE")
+        .env_remove("GDK_DPI_SCALE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(could_not)?;
+    let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(could_not(std::io::ErrorKind::BrokenPipe.into()));
+    };
+    Helper::over(input, output, move || match child.wait() {
+        Ok(status) if !status.success() => {
+            tracing::warn!(%status, "the web view helper failed");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "could not wait for the web view helper"),
+    })
+    .map_err(could_not)
 }
 
 // ---------------------------------------------------------------------------
@@ -756,7 +801,7 @@ impl VisualHost for LinuxVisualHost {
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub(crate) fn verify_linux_visual_host_on_main_thread(captured_png: &[u8]) -> Result<(), String> {
     let live_probe = LinuxHostProbe::detect_system();
-    let mut live_host = LinuxVisualHost::from_probe(live_probe.clone());
+    let mut live_host = LinuxVisualHost::from_probe(&live_probe, start_helper);
     println!(
         "Linux visual host probe: display={}, rune_native_view={}, webkit_runtime={:?}, sandbox={:?}, decision={:?}",
         live_probe.env.display_server().label(),
@@ -779,9 +824,6 @@ pub(crate) fn verify_linux_visual_host_on_main_thread(captured_png: &[u8]) -> Re
         return Err(
             "expected HandleError::Unavailable from a Linux NativeView in no window".to_owned(),
         );
-    }
-    if live_host.availability() == VisualHostAvailability::Available {
-        return Err("LinuxVisualHost must fail closed while Shaman embeds no web view".to_owned());
     }
     if live_host.ready_to_mount(&live_slot) {
         return Err("LinuxVisualHost::ready_to_mount must be false for unbacked slot".to_owned());
@@ -906,12 +948,6 @@ fn verify_shared_isolation_and_fail_closed_mount(
         return Err("expected distinct light and dark --shaman-bg tokens".to_owned());
     }
 
-    if host.availability() == VisualHostAvailability::Available {
-        return Err(format!(
-            "expected no Linux host to offer live visuals, got {:?}",
-            host.decision()
-        ));
-    }
     let test_slot = NativeView::new();
     let visual_id = VisualId::parse("vis_11111111111111111111111111111111")
         .ok_or_else(|| "parse visual_id".to_owned())?;
@@ -926,7 +962,7 @@ fn verify_shared_isolation_and_fail_closed_mount(
         initial_size: [640.0, 360.0],
     };
     if host.mount(&test_slot, mount_req, Arc::new(|| {})).is_ok() {
-        return Err("LinuxVisualHost::mount must fail closed when unsupported".to_owned());
+        return Err("LinuxVisualHost::mount must refuse a slot in no window".to_owned());
     }
 
     Ok(())
@@ -934,8 +970,7 @@ fn verify_shared_isolation_and_fail_closed_mount(
 
 /// Exercises Rune's own `El::native_view` scroll-clipping, partial visibility,
 /// offscreen culling, `El::inert`, and `El::modal` overlay occlusion invariants
-/// on Linux (so whenever Shaman embeds a web view there, layout and occlusion math
-/// are already verified on Linux runners).
+/// on Linux (so the layout and occlusion math beneath a web view is verified on Linux runners).
 #[cfg(any(all(target_os = "linux", debug_assertions), test))]
 fn verify_rune_native_view_clipping_and_modal_geometry() -> Result<(), String> {
     use rune::{Cx, El, Env, Runtime, ScrollSpec, col, el};
@@ -1065,7 +1100,7 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
         },
         rune_native_view_supported: false,
         wayland_clipped_subsurface_supported: false,
-        webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+        webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
         sandbox: healthy_sandbox(),
     };
     let x11_fallback = evaluate_linux_capabilities(&x11_no_rune);
@@ -1092,7 +1127,7 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
         },
         rune_native_view_supported: false,
         wayland_clipped_subsurface_supported: false,
-        webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+        webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
         sandbox: healthy_sandbox(),
     };
     let wayland_fallback = evaluate_linux_capabilities(&wayland_no_rune);
@@ -1157,7 +1192,7 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
         env: LinuxDesktopEnv::default(),
         rune_native_view_supported: true,
         wayland_clipped_subsurface_supported: true,
-        webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+        webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
         sandbox: healthy_sandbox(),
     };
     if !matches!(
@@ -1178,7 +1213,7 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
             },
             rune_native_view_supported: true,
             wayland_clipped_subsurface_supported: true,
-            webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+            webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
             sandbox: healthy_sandbox(),
         };
         if !matches!(
@@ -1237,7 +1272,7 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
             env: x11_no_rune.env.clone(),
             rune_native_view_supported: true,
             wayland_clipped_subsurface_supported: false,
-            webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+            webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
             sandbox: bad_sandbox,
         };
         if !matches!(
@@ -1254,14 +1289,14 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
         env: x11_no_rune.env,
         rune_native_view_supported: true,
         wayland_clipped_subsurface_supported: false,
-        webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+        webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
         sandbox: healthy_sandbox(),
     };
     let x11_decision = evaluate_linux_capabilities(&fully_capable_x11);
     if x11_decision
         != (LinuxVisualDecision::Supported {
             display: LinuxDisplayServer::X11,
-            runtime: LinuxWebKitRuntime::WebKitGtk6,
+            runtime: LinuxWebKitRuntime::WebKit2Gtk41,
         })
     {
         return Err(format!(
@@ -1319,6 +1354,10 @@ fn verify_linux_capability_matrix() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_helper() -> Result<Helper, String> {
+        Err("a test starts no web view helper".to_owned())
+    }
 
     #[test]
     fn display_server_classification_matches_vendored_winit_rules() {
@@ -1431,18 +1470,20 @@ mod tests {
     }
 
     #[test]
-    fn ldconfig_and_directory_probes_prefer_webkitgtk_6_over_41_and_ignore_40() {
+    fn ldconfig_and_directory_probes_find_only_the_webkit_a_foreign_window_can_hold() {
         let ldconfig_both = "\
             \tlibwebkit2gtk-4.0.so.37 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.0.so.37\n\
             \tlibwebkit2gtk-4.1.so.0 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0\n\
             \tlibwebkitgtk-6.0.so.4 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libwebkitgtk-6.0.so.4\n";
         assert_eq!(
             parse_ldconfig_webkit_runtime(ldconfig_both),
-            LinuxWebKitRuntime::WebKitGtk6
+            LinuxWebKitRuntime::WebKit2Gtk41
         );
+        let ldconfig_6_only = "\
+            \tlibwebkitgtk-6.0.so.4 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libwebkitgtk-6.0.so.4\n";
         assert_eq!(
-            LinuxWebKitRuntime::WebKitGtk6.soname(),
-            Some(WEBKITGTK_6_SONAME)
+            parse_ldconfig_webkit_runtime(ldconfig_6_only),
+            LinuxWebKitRuntime::Missing
         );
 
         let ldconfig_41_only = "\
@@ -1471,6 +1512,7 @@ mod tests {
             LinuxWebKitRuntime::Missing
         );
         std::fs::write(dir.path().join("libwebkit2gtk-4.0.so.37"), b"").unwrap();
+        std::fs::write(dir.path().join("libwebkitgtk-6.0.so.4"), b"").unwrap();
         assert_eq!(
             find_webkit_runtime_in_dirs(&[dir.path().to_path_buf()]),
             LinuxWebKitRuntime::Missing
@@ -1479,11 +1521,6 @@ mod tests {
         assert_eq!(
             find_webkit_runtime_in_dirs(&[dir.path().to_path_buf()]),
             LinuxWebKitRuntime::WebKit2Gtk41
-        );
-        std::fs::write(dir.path().join(WEBKITGTK_6_SONAME), b"").unwrap();
-        assert_eq!(
-            find_webkit_runtime_in_dirs(&[dir.path().to_path_buf()]),
-            LinuxWebKitRuntime::WebKitGtk6
         );
     }
 
@@ -1560,7 +1597,7 @@ mod tests {
             },
             rune_native_view_supported: false,
             wayland_clipped_subsurface_supported: false,
-            webkit_runtime: LinuxWebKitRuntime::WebKitGtk6,
+            webkit_runtime: LinuxWebKitRuntime::WebKit2Gtk41,
             sandbox: LinuxSandboxProbe {
                 sandbox_disabled_by_env: false,
                 in_flatpak: false,
@@ -1574,7 +1611,7 @@ mod tests {
         // 1. Capability matrix, shared isolation policy, fail-closed mount, and
         //    Rune NativeView clipping / modal occlusion geometry.
         verify_linux_capability_matrix().expect("Linux capability matrix");
-        let mut host = LinuxVisualHost::from_probe(probe.clone());
+        let mut host = LinuxVisualHost::from_probe(&probe, no_helper);
         verify_shared_isolation_and_fail_closed_mount(&mut host, &captured_png)
             .expect("shared isolation and fail-closed mount");
         verify_rune_native_view_clipping_and_modal_geometry()
@@ -1596,7 +1633,7 @@ mod tests {
         opened.rt.update(|w, _| {
             w.platform = Platform::Linux;
             w.server = ServerStanding::Attached;
-            w.services.visual_host = Box::new(LinuxVisualHost::from_probe(probe));
+            w.services.visual_host = Box::new(LinuxVisualHost::from_probe(&probe, no_helper));
             fixtures::settled(w, AppearanceMode::Light);
             let session = fixtures::session();
             let now = SessionTimestamp(1_700_000_000_000);

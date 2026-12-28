@@ -1735,6 +1735,65 @@ fn sample_document_bundle() -> shaman_client_model::visuals::VisualDocumentBundl
 }
 
 #[test]
+fn a_slot_that_would_hide_the_still_stays_beneath_it_until_its_page_is_ready() {
+    let measurements = VisualMeasurements {
+        viewport_width: 760,
+        content_width: 760,
+        content_height: 420,
+        captured_height: 420,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |_| {});
+    let host = opened.recorded.visual_host.clone();
+    host.set_slot_hides_still(true);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::FetchVisualDocument { request, .. }) => Some(request),
+            _ => None,
+        })
+        .expect("the document is asked for");
+    hand(
+        &mut opened.rt,
+        RuntimeEvent::VisualDocumentFetched {
+            request,
+            result: Ok(sample_document_bundle()),
+        },
+    );
+    settle(&mut opened.rt);
+
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    let shows_still = |rt: &Runtime<Window>| find(rt, &inline_preview_key(&card_key)).is_some();
+    // Whether the still covers the whole of the one slot, which is then attached and never seen.
+    let covers_slot = |rt: &Runtime<Window>| {
+        let [slot] = rt.native_views() else {
+            panic!("one slot is drawn");
+        };
+        slot.occluders.iter().any(|above| {
+            (0..2).all(|at| {
+                above.rect[at] <= slot.rect[at]
+                    && above.rect[at] + above.rect[at + 2] >= slot.rect[at] + slot.rect[at + 2]
+            })
+        })
+    };
+    let mounted = host.mounts()[0].id;
+    assert!(shows_still(&opened.rt));
+    assert!(covers_slot(&opened.rt), "loading");
+
+    host.emit(mounted, crate::os::VisualInstanceEvent::Ready);
+    settle(&mut opened.rt);
+    assert!(!shows_still(&opened.rt));
+    assert!(!covers_slot(&opened.rt), "ready");
+
+    press(&mut opened.rt, &super::inline_restart_key(&card_key));
+    settle(&mut opened.rt);
+    assert!(shows_still(&opened.rt));
+    assert!(covers_slot(&opened.rt), "loading again");
+}
+
+#[test]
 fn interactive_visual_shows_still_while_loading_mounts_native_view_updates_theme_live_and_restarts()
 {
     let measurements = VisualMeasurements {
@@ -3237,6 +3296,127 @@ fn inline_visual_controls_reveal_on_hover_and_focus_and_open_context_menu_via_mo
         .expect("close viewer menu item");
     settle(&mut opened.rt);
     assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_none());
+}
+
+#[test]
+fn more_opens_a_menu_drawn_in_the_window_where_the_platform_has_none() {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+    opened.rt.set_in_window_popup_menus(true);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+    let item =
+        |id: SemanticCommandId| format!("{}-item-{}", crate::popup::POPUP_MENU_KEY, id.as_str());
+
+    // The pointer leaves the card for the menu, which hides More, and the menu stays.
+    let before = focused_key(&opened.rt);
+    press(&mut opened.rt, &super::inline_more_key(&card_key));
+    let (x, y) = opened
+        .rt
+        .find(&item(SemanticCommandId::VisualCopyDescription))
+        .expect("the menu is drawn");
+    opened.rt.pointer_move(x, y);
+    settle(&mut opened.rt);
+    press(
+        &mut opened.rt,
+        &item(SemanticCommandId::VisualCopyDescription),
+    );
+    settle(&mut opened.rt);
+    assert_eq!(opened.recorded.copied.borrow().len(), 1);
+    assert_eq!(
+        focused_key(&opened.rt),
+        before,
+        "the keys stay where they were"
+    );
+
+    press(&mut opened.rt, &super::inline_more_key(&card_key));
+    press(&mut opened.rt, &item(SemanticCommandId::VisualOpen));
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    // Over the viewer, Escape shuts the menu alone.
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    assert!(find(&opened.rt, &item(SemanticCommandId::VisualViewerClose)).is_some());
+    opened.rt.key(Key::Escape.into());
+    settle(&mut opened.rt);
+    assert!(!opened.rt.state.popup_open());
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_some());
+
+    press(&mut opened.rt, super::VIEWER_MORE_KEY);
+    press(&mut opened.rt, &item(SemanticCommandId::VisualViewerClose));
+    settle(&mut opened.rt);
+    assert!(find(&opened.rt, super::VIEWER_DIALOG_KEY).is_none());
+}
+
+#[test]
+fn a_live_page_has_its_keys_back_after_a_menu_drawn_in_the_window() {
+    let measurements = VisualMeasurements {
+        viewport_width: 640,
+        content_width: 640,
+        content_height: 300,
+        captured_height: 300,
+        truncated: false,
+        horizontal_overflow: false,
+    };
+    let (mut opened, mut replies, _, msg_id, _) =
+        open_session_with_placed_visual(measurements, |recorded| {
+            recorded.visual_host.set_auto_ready(true);
+        });
+    fulfill_visual_asks(&mut opened.rt, &mut replies, true, true);
+    opened.rt.set_in_window_popup_menus(true);
+    let card_key = inline_card_key(&UnitKey::Message(msg_id).to_string(), 0);
+
+    let on_card = (
+        super::inline_live_key(&card_key),
+        super::inline_more_key(&card_key),
+    );
+    let in_viewer = (
+        super::VIEWER_LIVE_KEY.to_owned(),
+        super::VIEWER_MORE_KEY.to_owned(),
+    );
+    for (page, more) in [on_card, in_viewer] {
+        if page == super::VIEWER_LIVE_KEY {
+            press(
+                &mut opened.rt,
+                &super::inline_expand_key_for_card(&card_key),
+            );
+            settle(&mut opened.rt);
+        }
+        opened.rt.update({
+            let page = page.clone();
+            move |_, tx| tx.focus(page, false)
+        });
+        settle(&mut opened.rt);
+        assert_eq!(focused_key(&opened.rt).as_ref(), Some(&page));
+
+        press(&mut opened.rt, &more);
+        assert!(opened.rt.state.popup_open());
+        opened.rt.key(Key::Escape.into());
+        settle(&mut opened.rt);
+        assert!(!opened.rt.state.popup_open());
+        assert_eq!(focused_key(&opened.rt).as_ref(), Some(&page));
+
+        // Another window takes the keys. The page would take them back from it, so it waits for the window's return.
+        press(&mut opened.rt, &more);
+        assert!(opened.rt.state.popup_open());
+        opened.rt.window_focus(false);
+        settle(&mut opened.rt);
+        assert!(!opened.rt.state.popup_open());
+        assert_ne!(focused_key(&opened.rt).as_ref(), Some(&page));
+        opened.rt.window_focus(true);
+        settle(&mut opened.rt);
+        assert_eq!(focused_key(&opened.rt).as_ref(), Some(&page));
+    }
 }
 
 #[test]
