@@ -3441,6 +3441,22 @@ fn handle_inline_visual_action_key(
     }
 }
 
+/// Remembers the button `key` as the Transcript's stop once it takes the keys, so leaving the palette comes back to it.
+fn noting_focus(
+    session: &SessionReference,
+    key: &str,
+) -> impl Fn(&mut Window, bool, &mut Tx) + 'static {
+    let session = session.clone();
+    let key = key.to_owned();
+    move |window, focused, _| {
+        if focused {
+            window
+                .transcript_focus
+                .note_focused(session.clone(), key.clone());
+        }
+    }
+}
+
 /// Renders one inline placed visual (between Agent Message paragraphs) or one
 /// unplaced settled-Turn visual card with reserved measured dimensions, live
 /// isolated [`NativeView`] once ready (falling back to the stored still while
@@ -3501,7 +3517,8 @@ pub(crate) fn inline_card(
         .preserve_focus_on_press(true)
         .on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
             handle_inline_visual_action_key(window, ev, &expand_key_target, tx)
-        });
+        })
+        .on_focus_change(noting_focus(session, expand_key));
 
     let more_key = inline_more_key(card_key);
     let more_anchor = more_key.clone();
@@ -3514,13 +3531,14 @@ pub(crate) fn inline_card(
             window.open_visual_context_menu(more_anchor.clone(), more_target.clone(), false, tx);
         })
         .build(kit)
-        .key(more_key)
+        .key(more_key.clone())
         .label(format!("More actions for visual: {display_title}"))
         .tab_index(-1)
         .preserve_focus_on_press(true)
         .on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
             handle_inline_visual_action_key(window, ev, &more_key_target, tx)
-        });
+        })
+        .on_focus_change(noting_focus(session, &more_key));
 
     let dimensions = format!(
         "{}×{} px",
