@@ -57,5 +57,6 @@ fn only_a_debug_build_takes_runes_flags() {
         let picture = pictures.path().join("refused.png");
         assert_refused(&["--snap", picture.to_str().unwrap()]);
         assert!(!picture.exists(), "a release build pictures nothing");
+        assert_refused(&["--snap-scenes", pictures.path().to_str().unwrap()]);
     }
 }

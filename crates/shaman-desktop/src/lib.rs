@@ -75,6 +75,8 @@ mod restart;
 mod restricted;
 #[doc(hidden)]
 pub mod run;
+#[cfg(debug_assertions)]
+mod scene_pictures;
 #[cfg(any(debug_assertions, test))]
 mod scenes;
 #[cfg(test)]
@@ -194,6 +196,10 @@ pub fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if visuals::linux::helper::is_asked_for() {
         return visuals::linux::helper::run();
+    }
+    #[cfg(debug_assertions)]
+    if let Some(dir) = scene_pictures::asked_for() {
+        return scene_pictures::run(&dir);
     }
     let executable = own_executable();
     let poses = launch::poses(
