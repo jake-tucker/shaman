@@ -5,7 +5,7 @@ import UIKit
 /// Per-window navigation, pan/zoom, selection, history, sensitive-detail reveal, and sheet state for the
 /// phone-centred network map (Spec #1276 Phase 4, #1251, #1252, #1275, #1301, #1302).
 ///
-/// Kept strictly in memory per window (never in `UserDefaults` or `KeptScene`), while observations are shared
+/// Kept strictly in memory per window (never on disk or in `KeptScene`), while observations are shared
 /// passively from `DeviceCore.networkMap()`. Sensitive technical details are materialized only on demand and
 /// released automatically whenever leaving inspection.
 @Observable
