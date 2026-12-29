@@ -913,7 +913,10 @@ async fn a_prompt_streams_a_copilot_message_into_the_transcript_and_settles_the_
         copilot
             .methods()
             .into_iter()
-            .filter(|method| method.starts_with("session."))
+            // Once its Turn settles the Session's context is read, whenever that is.
+            .filter(|method| {
+                method.starts_with("session.") && method != "session.metadata.getContextAttribution"
+            })
             .collect::<Vec<_>>(),
         [
             "session.create",
