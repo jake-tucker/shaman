@@ -1048,7 +1048,7 @@ async fn an_answer_whose_answer_was_lost_owes_a_report_once_a_read_finds_the_tur
 async fn an_answer_another_act_gave_in_its_place_owes_the_sidekick_whose_answer_was_lost_nothing() {
     let mut owed = owed(
         "sidekick-remote-report-answered-by-another",
-        timings().with_remote_reach_timeout(Duration::from_millis(500)),
+        timings().with_remote_reach_timeout(Duration::from_secs(2)),
     )
     .await;
     let remote = owed.remote();
@@ -1078,7 +1078,22 @@ async fn an_answer_another_act_gave_in_its_place_owes_the_sidekick_whose_answer_
     // The other Sidekick's Answer is the one the Remote's Agent takes.
     let ((), ()) = tokio::join!(
         async {
-            acted(&mut other, "answer_questionnaire", answer).await;
+            // The route just mended may take longer to be reached over than is
+            // given here, when nothing is done there and it is asked again.
+            timeout(PROGRESS_DEADLINE, async {
+                loop {
+                    let answered = other
+                        .call_tool("answer_questionnaire", answer.clone())
+                        .await;
+                    if answered["isError"] != json!(true) {
+                        break;
+                    }
+                    let refusal = answered["content"][0]["text"].as_str().unwrap_or_default();
+                    assert!(refusal.contains("Nothing was done there"), "{answered}");
+                }
+            })
+            .await
+            .expect("the Remote takes the other Sidekick's Answer");
         },
         async {
             timeout(

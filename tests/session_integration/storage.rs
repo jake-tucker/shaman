@@ -281,6 +281,29 @@ async fn session_discovery_lists_newest_first_and_filters_by_canonical_workspace
         },
         approval_posture: None,
     };
+    // A Session is Active until its Provider has failed to start, which changes
+    // it again.
+    let idle = async |id: SessionId| {
+        tokio::time::timeout(crate::support::PROGRESS_DEADLINE, async {
+            loop {
+                let read = client
+                    .get(format!("{}/v1/sessions/{id}", descriptor.base_url))
+                    .bearer_auth(&descriptor.token)
+                    .send()
+                    .await
+                    .expect("read the Session")
+                    .json::<SessionSnapshot>()
+                    .await
+                    .expect("decode the Session");
+                if read.session.status == SessionStatus::Idle {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Session comes to be Idle");
+    };
     let first = client
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
@@ -293,6 +316,7 @@ async fn session_discovery_lists_newest_first_and_filters_by_canonical_workspace
         .json::<SessionSnapshot>()
         .await
         .expect("decode first Session");
+    idle(first.session.id).await;
     let second = client
         .post(format!("{}/v1/sessions", descriptor.base_url))
         .bearer_auth(&descriptor.token)
@@ -305,6 +329,7 @@ async fn session_discovery_lists_newest_first_and_filters_by_canonical_workspace
         .json::<SessionSnapshot>()
         .await
         .expect("decode second Session");
+    idle(second.session.id).await;
 
     let unauthenticated = client
         .get(format!("{}/v1/sessions", descriptor.base_url))
