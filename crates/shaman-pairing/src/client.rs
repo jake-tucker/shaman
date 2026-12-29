@@ -4331,6 +4331,17 @@ impl PairingHttpClient {
             return;
         }
         let (pass_gen, mut cancel_rx) = {
+            // A changed offer is dialling these ways already, and a second
+            // connection would only take the place of the one it makes. Held
+            // until this pass is claimed, so an offer changing meanwhile finds
+            // it to cancel.
+            let changed_offer = self
+                .changed_offer_retry
+                .lock()
+                .expect("changed-offer direct retry lock is not poisoned");
+            if changed_offer.trying {
+                return;
+            }
             let mut retry = self
                 .direct_retry
                 .lock()
@@ -4370,19 +4381,27 @@ impl PairingHttpClient {
                     drop(pass_wanted_tx);
                     None
                 }
-                outcome = dial_and_verify_staged(
-                    direct_only,
-                    tls,
-                    dialer,
-                    resolver,
-                    limits,
-                    Wanted(pass_wanted_rx),
-                    Some(permits),
-                    health_protocol,
-                    &observations,
-                ) => {
+                winner = async {
+                    // One may have come to stand since this was asked for.
+                    if weak_client.upgrade()?.has_standing_direct_for_input(&direct_only) {
+                        return None;
+                    }
+                    dial_and_verify_staged(
+                        direct_only,
+                        tls,
+                        dialer,
+                        resolver,
+                        limits,
+                        Wanted(pass_wanted_rx),
+                        Some(permits),
+                        health_protocol,
+                        &observations,
+                    )
+                    .await
+                    .winner
+                } => {
                     drop(pass_wanted_tx);
-                    outcome.winner
+                    winner
                 }
             };
             let candidate = {
@@ -4913,9 +4932,6 @@ impl PairingHttpClient {
             self.cancel_direct_retry(false);
             return false;
         }
-        // Supersede any older background `retry_direct_staged` pass so a
-        // withdrawn direct way it was dialling cannot race with this offer.
-        self.cancel_background_direct_retry();
         let req = request;
         let (pass_gen, pass_cancel_rx) = {
             let mut retry = self
@@ -4937,6 +4953,10 @@ impl PairingHttpClient {
             retry.cancel_current = Some(cancel_tx);
             (retry.generation, cancel_rx)
         };
+        // Supersede any older background `retry_direct_staged` pass so a
+        // withdrawn direct way it was dialling cannot race with this offer:
+        // only now that this pass is claimed, as none begins from here on.
+        self.cancel_background_direct_retry();
         self.direct_retries_started.fetch_add(1, Ordering::AcqRel);
 
         let weak_client = Arc::downgrade(self);

@@ -3216,6 +3216,7 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
     let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<tokio::io::DuplexStream>();
 
     let direct_stalled = Arc::new(AtomicBool::new(false));
+    let direct_dials = Arc::new(AtomicUsize::new(0));
     let relay_hits = Arc::new(AtomicUsize::new(0));
 
     let serve_conn = {
@@ -3271,8 +3272,10 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
     let direct_task = {
         let acceptor = acceptor.clone();
         let serve_conn = serve_conn.clone();
+        let direct_dials = Arc::clone(&direct_dials);
         tokio::spawn(async move {
             while let Ok((stream, _)) = direct_listener.accept().await {
+                direct_dials.fetch_add(1, Ordering::AcqRel);
                 let acceptor = acceptor.clone();
                 let serve_conn = serve_conn.clone();
                 tokio::spawn(async move {
@@ -3371,6 +3374,12 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
         },
         PairingProtocol::CURRENT.version,
     );
+    // What is asked over the Relay meanwhile looks for a direct way too, and leaves it to the dial
+    // under way: a second connection could take the first one's place as it is checked.
+    assert_eq!(
+        unwrap_ok(redeemer.probe_remote("laptop").await).status,
+        RemoteStatus::Available
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.standing_hostname_direct().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3378,6 +3387,9 @@ async fn check_connections_evicts_dead_standing_hostname_connection() {
     })
     .await
     .expect("hostname direct connection established");
+
+    assert!(!client.direct_retry.lock().unwrap().trying);
+    assert_eq!(direct_dials.load(Ordering::Acquire), 1);
 
     // Black-hole the standing hostname connection while Relay remains healthy.
     direct_stalled.store(true, Ordering::Release);
