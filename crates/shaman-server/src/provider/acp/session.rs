@@ -793,6 +793,9 @@ impl SessionCore {
         self.mark_interrupted(generation);
         self.mark(SessionMark::TurnInterrupting);
         self.transport.begin_cancel();
+        // Taken before the Provider hears of the cancel: it may end the Turn at once, and a Turn
+        // that ends forgets the requests it left waiting, which must be answered all the same.
+        let waiting = self.transport.take_waiting();
         // A Provider that is gone already has its end reported by the connection.
         let _ = self
             .transport
@@ -803,9 +806,8 @@ impl SessionCore {
                 },
             )
             .await;
-        self.transport.cancel_permissions().await;
+        self.transport.answer_cancelled(waiting).await;
         self.permissions.forget_all();
-        self.transport.cancel_elicitations().await;
         self.elicitations.forget_all();
         Some((generation, self.settled_within(generation, bound).await))
     }
