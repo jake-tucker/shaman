@@ -6,7 +6,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -78,7 +78,6 @@ struct ServerStreamContext {
     limits: H3Limits,
     observer: Option<mpsc::Sender<H3StreamEvent>>,
     in_flight: Arc<AtomicUsize>,
-    draining: AtomicBool,
 }
 
 /// Control handle for an active [`H3ServerConnection`].
@@ -179,7 +178,6 @@ impl H3ServerConnection {
             limits,
             observer,
             in_flight,
-            draining: AtomicBool::new(false),
         });
         Ok((
             Self {
@@ -230,7 +228,6 @@ impl H3ServerConnection {
                 maybe_ack = self.shutdown_rx.recv(), if !draining => {
                     if let Some(ack) = maybe_ack {
                         draining = true;
-                        self.ctx.draining.store(true, Ordering::Release);
                         drain_deadline
                             .as_mut()
                             .reset(tokio::time::Instant::now() + self.ctx.limits.graceful_shutdown_timeout);
@@ -457,6 +454,7 @@ async fn handle_server_stream<S, ResBody>(
 
     let stream_id = req_stream.send_id();
     let send_stopped = ctx.stop_registry.take(stream_id);
+    let watches_stop = send_stopped.is_some();
     let (send_half, recv_half) = req_stream.split();
     let mut send_guard = ServerSendGuard::new(send_half, stream_id, ctx.observer.clone());
 
@@ -557,10 +555,12 @@ async fn handle_server_stream<S, ResBody>(
         if let Some(obs) = &ctx.observer {
             let _ = obs.try_send(H3StreamEvent::Completed { stream_id });
         }
-        // During graceful GOAWAY drain, wait for QUIC to confirm the peer
-        // acknowledged the finished response before dropping the H3 connection
-        // (which emits CONNECTION_CLOSE(H3_NO_ERROR)).
-        if ctx.draining.load(Ordering::Acquire) {
+        // Dropping the H3 connection emits CONNECTION_CLOSE(H3_NO_ERROR), which
+        // discards whatever the peer has yet to receive. A drain may begin the
+        // moment this response is finished, and waits only on the tasks it
+        // finds, so stay until the peer has acknowledged the response or the
+        // connection is gone.
+        if watches_stop {
             let _ = (&mut stopped_fut).await;
         }
     }

@@ -317,6 +317,10 @@ impl H3Client {
                     }
                     send_guard.reset(code);
                 }
+                // The server may answer from the head alone and close the connection before this
+                // request is finished. What arrived before the close can still be read, and reading
+                // it says whether anything did.
+                Err(h3::error::StreamError::ConnectionError { .. }) => {}
                 Err(err) => {
                     let delivered = !is_provably_rejected(&err);
                     return Err(H3SendError {
