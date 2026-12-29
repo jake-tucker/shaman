@@ -5389,15 +5389,25 @@ mod tests {
         /// each command is a connection of its own, and two transports
         /// open at once take turns; it has no resource manager, so what is
         /// loaded stays loaded between them, until flushed or `swtpm`
-        /// stops.
+        /// stops. The kernel's would unload another's objects to make room
+        /// for a command's, so a command `swtpm` has no room for is asked
+        /// again shortly, for a while, as the others are let go of.
         struct SwtpmTransport(PathBuf);
 
         impl TpmTransport for SwtpmTransport {
             fn transceive(&mut self, command: &[u8]) -> io::Result<Vec<u8>> {
                 use std::io::Write as _;
-                let mut stream = connect(&self.0)?;
-                stream.write_all(command)?;
-                read_frame(&mut stream)
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let mut stream = connect(&self.0)?;
+                    stream.write_all(command)?;
+                    let answer = read_frame(&mut stream)?;
+                    let full = answer[6..HEADER] == TPM_RC_OBJECT_MEMORY.to_be_bytes();
+                    if !full || Instant::now() >= deadline {
+                        return Ok(answer);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
 
             fn reopen(&mut self) -> io::Result<()> {
