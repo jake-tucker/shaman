@@ -21,8 +21,8 @@ few minutes; later ones are quick. On Linux, building needs `libxkbcommon-dev` a
 Three more checks run in CI (`.github/workflows/desktop.yml`) and can be run by hand:
 
 ```sh
-# The smoke: every scene pictured light and dark by the debug executable, through the GPU (Metal, D3D12, Vulkan).
-# Each must exit 0 and write a picture that is not blank.
+# The smoke: every scene pictured light and dark by one run of the debug executable, through the GPU (Metal, D3D12,
+# Vulkan). It must exit 0 and write each picture, none of them blank.
 SHAMAN_DESKTOP_PICTURES=/tmp/desktop-pictures \
   cargo nextest run --locked --tests -p shaman-desktop --run-ignored only -E 'binary(smoke)'
 
@@ -61,11 +61,11 @@ The Channel is chosen as `shaman` chooses it (`Channel::chosen` in `shaman-manag
 `debug` in a debug build. The app reaches the Channel's Server as the TUI does (`ManagedClientConfig::for_this_user`),
 so the two share one Server, and a development build on the `debug` Channel replaces a Server of another build there,
 the one its user works in: name a Channel of your own for any run, and stop its Server when done. The executable takes
-no argument of its own: anything Rune does not take is refused with exit code 2 before any window opens. A second
-launch on the same Channel hands itself to the window already open (`rune::single_instance`) and exits. Closing the
-window quits the app and leaves its Server running: Rune ends `App::run` as its one window closes, `main` returns and
-lets go of the start, and nothing of the app asks its Server to stop (`tests/source.rs` and `tests/server.rs` hold
-both).
+no argument of its own but a debug build's `--snap-scenes`, below: anything else Rune does not take is refused with exit
+code 2 before any window opens. A second launch on the same Channel hands itself to the window already open
+(`rune::single_instance`) and exits. Closing the window quits the app and leaves its Server running: Rune ends
+`App::run` as its one window closes, `main` returns and lets go of the start, and nothing of the app asks its Server to
+stop (`tests/source.rs` and `tests/server.rs` hold both).
 
 ## Scenes and pictures
 
@@ -103,7 +103,11 @@ exe="$target/debug/shaman-desktop"
 "$exe" --snap out.png --scene mac --theme light --size 960x720  # another size, in points
 "$exe" --tree tree.json --scene linux                   # every element: key, role, label, text, rect, colours
 "$exe" --snap out.png --scene mac --size 760x800 --settle  # the panes given way to a narrow window
+"$exe" --snap-scenes pictures                           # every scene, light and dark, into a directory
 ```
+
+`--snap-scenes` is the app's own ([`src/scene_pictures.rs`](src/scene_pictures.rs)), and is what the smoke runs. It draws
+every scene in one process, so in a few an icon or a scrolled list stands slightly apart from where `--snap` draws it.
 
 How the panes give way to a window short of room is not a scene's but the window's size's: the panes are fitted to the
 window as it is laid out, which a picture takes only with `--settle`. Where each pane gives way follows from

@@ -1,6 +1,9 @@
 //! The smoke: the debug executable pictures every scene in each form through the platform's own GPU backend (Metal,
-//! D3D12 or Vulkan), which no headless test reaches. Each must exit 0 and write a picture that is not blank. No picture
-//! is compared with another; they are kept for a person or an agent to look at.
+//! D3D12 or Vulkan), which no headless test reaches. It must exit 0 and write each picture, none of them blank. No
+//! picture is compared with another; they are kept for a person or an agent to look at.
+//!
+//! One run of the executable takes them all (`src/scene_pictures.rs`): a runner without a GPU spends longer setting up
+//! to draw than drawing.
 //!
 //! Ignored by default, since it needs a GPU adapter (on Linux without one, `mesa-vulkan-drivers`). Run it with
 //! `cargo nextest run -p shaman-desktop --run-ignored only -E 'binary(smoke)'`; `SHAMAN_DESKTOP_PICTURES=<dir>` keeps
@@ -8,8 +11,11 @@
 
 mod support;
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 const EXE: &str = env!("CARGO_BIN_EXE_shaman-desktop");
 
@@ -63,28 +69,48 @@ fn every_scene_is_pictured_in_each_form() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = kept.unwrap_or_else(|| scratch.path().to_owned());
     std::fs::create_dir_all(&dir).unwrap();
-    for scene in scenes() {
-        for form in ["light", "dark"] {
-            let picture = dir.join(format!("{scene}-{form}.png"));
-            let output = support::run_to_deadline(
-                Command::new(EXE)
-                    .arg("--snap")
-                    .arg(&picture)
-                    .args(["--scene", &scene, "--theme", form, "--scale", "2"]),
-            );
-            assert!(
-                output.status.success(),
-                "{scene} in {form} exited {:?}: {}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(
-                !is_blank(&picture),
-                "{scene} in {form} is blank: {}",
-                picture.display()
-            );
+    let mut expected = scenes()
+        .into_iter()
+        .flat_map(|scene| ["light", "dark"].map(|form| format!("{scene}-{form}.png")));
+    let mut child = Command::new(EXE)
+        .arg("--snap-scenes")
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the executable starts");
+    let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let (named, pictures) = mpsc::channel();
+    thread::spawn(move || {
+        for line in stdout.lines() {
+            if named.send(line.expect("a picture's name is text")).is_err() {
+                break;
+            }
+        }
+    });
+    // The deadline is each picture's, not the run's, so one that hangs is named however many come before it.
+    loop {
+        match pictures.recv_timeout(support::DEADLINE) {
+            Ok(name) => {
+                assert_eq!(Some(&name), expected.next().as_ref());
+                assert!(!is_blank(&dir.join(&name)), "{name} is blank");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{:?} was not taken within {:?}, so the executable was killed",
+                    expected.next(),
+                    support::DEADLINE
+                );
+            }
         }
     }
+    let status = child.wait().expect("the executable can be waited on");
+    let next = expected.next();
+    assert!(status.success(), "{status} before {next:?} was taken");
+    assert_eq!(next, None, "a picture was not taken");
 }
 
 /// The software update's every surface is a scene the smoke pictures: the band's pill and its popover, the split
