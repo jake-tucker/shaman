@@ -1516,16 +1516,26 @@ impl Listings {
     /// other way, as by presenting a key other than the one it was paired
     /// under.
     pub fn pairing_ended(&self, fingerprint: &str) -> bool {
+        let held = self
+            .shared
+            .redeemer
+            .records()
+            .into_iter()
+            .find(|stored| !stored.uncommitted && stored.remote.fingerprint == fingerprint);
+        // The redeemer records a refusal of this phone's key, and of no other
+        // kind, a moment before it tells of it, and whoever was refused may
+        // ask between the two.
+        if held
+            .as_ref()
+            .is_some_and(|stored| stored.remote.status == shaman_protocol::RemoteStatus::Revoked)
+        {
+            return true;
+        }
         let Some(generation) = self.shared.ended_generation(fingerprint) else {
             return false;
         };
         // Ended, unless it was paired again since; forgotten, it is ended.
-        self.shared
-            .redeemer
-            .records()
-            .into_iter()
-            .find(|stored| !stored.uncommitted && stored.remote.fingerprint == fingerprint)
-            .is_none_or(|stored| stored.generation == generation)
+        held.is_none_or(|stored| stored.generation == generation)
     }
 
     /// The name the Remote whose key's fingerprint is `fingerprint` is held
@@ -2500,6 +2510,17 @@ impl Listings {
             .remotes
             .retain(|followed| followed.answered.name != name);
         self.shared.render();
+    }
+
+    /// Has the redeemer hold the Remote `name` no more, ahead of the listing.
+    pub(crate) fn forget_in_redeemer(&self, name: &str) {
+        self.shared
+            .redeemer
+            .change_remotes(|remotes| {
+                remotes.retain(|stored| stored.remote.name != name);
+                Ok(())
+            })
+            .unwrap_or_else(|failure| panic!("{}", failure.message));
     }
 
     /// Changes what the Remote `name`, held by [`Self::hold`], last answered.

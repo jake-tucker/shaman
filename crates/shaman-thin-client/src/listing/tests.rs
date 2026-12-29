@@ -2133,7 +2133,7 @@ fn a_change_a_newer_servers_catalog_sent_is_passed_over_and_the_remote_said_newe
 fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (listings, _directory) = listings(&runtime);
-    let held = |generation| {
+    let held_as = |generation, status: shaman_protocol::RemoteStatus| {
         listings
             .shared
             .redeemer
@@ -2145,7 +2145,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
                         name: "desk".to_owned(),
                         fingerprint: "desk-key".to_owned(),
                         ways: Vec::new(),
-                        status: shaman_protocol::RemoteStatus::Available,
+                        status,
                         icon: None,
                         capabilities: None,
                         posture_ceiling: None,
@@ -2163,6 +2163,7 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
             })
             .unwrap_or_else(|_| panic!("hold the desk"));
     };
+    let held = |generation| held_as(generation, shaman_protocol::RemoteStatus::Available);
     held(1);
     assert!(!listings.pairing_ended("desk-key"), "nothing refused it");
 
@@ -2172,6 +2173,11 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
     assert!(
         !listings.pairing_ended("desk-key"),
         "paired again under the same key, nothing ended the new Pairing"
+    );
+    held_as(2, shaman_protocol::RemoteStatus::Revoked);
+    assert!(
+        listings.pairing_ended("desk-key"),
+        "recorded as refusing this phone's key, though that is yet to be told"
     );
     listings
         .shared
