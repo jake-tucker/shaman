@@ -155,6 +155,12 @@ async fn a_remote_chosen_while_out_of_reach_is_asked_where_it_would_begin_as_it_
 
     paired.serving.route_mut().set_online(true).await;
     comes_to(&mut reader, "it says where it would begin", stands_there).await;
+    // A prompt sent before the models are told of is held for the reader to
+    // send again.
+    comes_to(&mut reader, "it says which agent it begins with", |model| {
+        matches!(model.agent_in_view(), AgentInView::Selected(_))
+    })
+    .await;
 
     // And a prompt begins there, in the directory it answered with.
     reader.write("Steady the menu");

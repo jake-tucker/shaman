@@ -4,9 +4,12 @@
 //! tree on the Remote finding the act done confirms it, so the Sidekick is
 //! owed what came of it as of any act the Remote answered.
 
+use shaman::protocol::QuestionnaireId;
+
 use super::*;
 use crate::session_integration::broker::sidekick::answering::{ask, stood, where_to_run};
 use crate::session_integration::broker::sidekick_acts::refused;
+use crate::support::provider::QuestionnaireDelivery;
 
 /// How the Sidekick's own Server runs in these tests: trying a Remote that
 /// does not answer again soon, and reading what is owed there soon after it
@@ -104,21 +107,14 @@ async fn an_answer_whose_answer_was_lost_is_confirmed_once_a_read_finds_it_deliv
     remote.shutdown().await;
 }
 
-/// Has the Sidekick `sidekick` answer `questionnaire`, waiting in the Remote's
-/// Session `asking`, and the Answer reach the Remote's Agent, whose answer is
-/// lost on the way back as the route to the Remote goes offline: answers the
-/// Sidekick and its refusal.
-async fn answer_lost(
-    remote: &mut Serving,
-    sidekick: McpClient,
+/// Has the Sidekick `sidekick` answer the Questionnaire `id` of the Remote's
+/// Session `asking`, answering the Sidekick and its refusal.
+fn answer_in_background(
+    mut sidekick: McpClient,
     asking: SessionId,
-    asking_provider: &mut ControlledProviderSession,
-    questionnaire: &shaman::protocol::Questionnaire,
-) -> (McpClient, String) {
-    asking_provider.gate_questionnaire_deliveries();
-    let id = questionnaire.id;
-    let answering = tokio::spawn(async move {
-        let mut sidekick = sidekick;
+    id: QuestionnaireId,
+) -> tokio::task::JoinHandle<(McpClient, String)> {
+    tokio::spawn(async move {
         let refusal = refused(
             &mut sidekick,
             "answer_questionnaire",
@@ -131,13 +127,33 @@ async fn answer_lost(
         )
         .await;
         (sidekick, refusal)
-    });
-    let delivery = timeout(
+    })
+}
+
+/// The Answer reaching the Remote's Agent, held there undelivered.
+async fn delivered(asking_provider: &mut ControlledProviderSession) -> QuestionnaireDelivery {
+    timeout(
         PROGRESS_DEADLINE,
         asking_provider.next_questionnaire_delivery(),
     )
     .await
-    .expect("the Answer reaches the Remote's Agent");
+    .expect("the Answer reaches the Remote's Agent")
+}
+
+/// Has the Sidekick `sidekick` answer `questionnaire`, waiting in the Remote's
+/// Session `asking`, and the Answer reach the Remote's Agent, whose answer is
+/// lost on the way back as the route to the Remote goes offline: answers the
+/// Sidekick and its refusal.
+async fn answer_lost(
+    remote: &mut Serving,
+    sidekick: McpClient,
+    asking: SessionId,
+    asking_provider: &mut ControlledProviderSession,
+    questionnaire: &shaman::protocol::Questionnaire,
+) -> (McpClient, String) {
+    asking_provider.gate_questionnaire_deliveries();
+    let answering = answer_in_background(sidekick, asking, questionnaire.id);
+    let delivery = delivered(asking_provider).await;
     remote.route.set_online(false).await;
     delivery.succeed();
     asking_provider.ungate_questionnaire_deliveries();
@@ -178,23 +194,32 @@ async fn an_unknown_act_is_judged_only_by_a_reading_of_its_own_tree() {
         asked.push((asking, asking_provider, questionnaire));
     }
 
-    let mut sidekick = sidekick;
+    // Both answers are lost to the one outage: with an outage each, the first
+    // act might be confirmed between them, and the Reports then owed of it
+    // given up as the Remote stops answering again.
+    let mut answering = Vec::new();
+    let mut deliveries = Vec::new();
     for (asking, asking_provider, questionnaire) in &mut asked {
-        let (answered, refusal) = answer_lost(
-            &mut remote,
-            sidekick,
+        asking_provider.gate_questionnaire_deliveries();
+        answering.push(answer_in_background(
+            sidekick.clone(),
             *asking,
-            asking_provider,
-            questionnaire,
-        )
-        .await;
-        sidekick = answered;
+            questionnaire.id,
+        ));
+        deliveries.push(delivered(asking_provider).await);
+    }
+    remote.route.set_online(false).await;
+    for delivery in deliveries {
+        delivery.succeed();
+    }
+    for answering in answering {
+        let (_, refusal) = answering.await.expect("the Tool answers");
         assert!(
             refusal.contains("It may have been done there all the same"),
             "{refusal}"
         );
-        remote.route.set_online(true).await;
     }
+    remote.route.set_online(true).await;
 
     for (asking, asking_provider, _) in &asked {
         complete_turn(&remote.descriptor(), *asking, asking_provider).await;
