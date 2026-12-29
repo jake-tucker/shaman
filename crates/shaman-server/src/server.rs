@@ -361,6 +361,10 @@ pub struct ServerTimings {
     /// available so the final authenticated intent can reach clients before
     /// graceful transport closure.
     pub shutdown_grace: Duration,
+    /// How long, once a stop has begun, a request a Peer is still sending has
+    /// to arrive whole before it is given up, so that a Peer that has gone
+    /// midway through one does not hold the stop up.
+    pub peer_request_arrival_grace: Duration,
     /// How long a Server's stop, from when it is accepted, may take to let
     /// go gracefully of all it can abandon: the requests in flight, the
     /// Serving listener, and the Providers. A stop that has not by then is
@@ -741,6 +745,7 @@ impl Default for ServerTimings {
             worktree_reclaim_registry_read_timeout: Duration::from_secs(30),
             checkout_skill_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_millis(100),
+            peer_request_arrival_grace: Duration::from_millis(500),
             shutdown_deadline: SHUTDOWN_DEADLINE,
             shutdown_overrun: SHUTDOWN_OVERRUN,
             shutdown_cutoff_margin: CUTOFF_MARGIN,
@@ -2640,6 +2645,7 @@ async fn started(
     )?
     .with_channel(config.channel())
     .with_handshake_timeout(timings.serving_handshake_timeout)
+    .with_arrival_grace(timings.peer_request_arrival_grace)
     .with_pair_back_timings(
         timings.pair_back_invite_ttl,
         timings.pair_back_retry_interval,
@@ -3563,6 +3569,10 @@ async fn started(
         wait_for_shutdown(&mut provider_shutdown_requested).await;
         providers_for_shutdown.shutdown().await;
     });
+    let serving_as_it_stops = serving.clone();
+    task_shutdown.on_stopping(Box::new(move |_| {
+        serving_as_it_stops.stop_awaiting_requests();
+    }));
     let serving_for_shutdown = serving.clone();
     let wsl_for_shutdown = wsl.clone();
     let relays_for_shutdown = relays.clone();
