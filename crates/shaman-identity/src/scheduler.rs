@@ -1911,13 +1911,17 @@ impl SchedulerInner {
                 loop {
                     let now = self.clock.now();
                     if state.shutdown || state.invalidated.is_some() {
+                        // Closed before this worker is counted as gone:
+                        // whoever drops the signer waits for that count alone.
+                        drop(state);
+                        drop(handle.take());
+                        let mut state = self.lock_state();
                         if holding_active {
                             state.active_jobs = state.active_jobs.saturating_sub(1);
                         }
                         state.live_workers = state.live_workers.saturating_sub(1);
                         state.update_gauges();
                         drop(state);
-                        drop(handle.take());
                         for w in wakers {
                             w.wake();
                         }
