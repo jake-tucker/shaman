@@ -1726,14 +1726,18 @@ impl Window {
         let _subscription = self
             .window
             .watch_landing("screen".to_owned(), Arc::new(Heard(sender)));
-        let heard = timeout(
+        let found = timeout(
             PROGRESS_DEADLINE,
             heard.wait_for(|landing| landing.as_ref().is_some_and(&shown)),
         )
-        .await;
-        match heard {
-            Ok(Ok(landing)) => landing.clone().expect("heard"),
-            _ => panic!("the Landing never showed what was looked for"),
+        .await
+        .map(|landing| landing.map(|landing| landing.clone().expect("heard")));
+        match found {
+            Ok(Ok(landing)) => landing,
+            _ => panic!(
+                "the Landing never showed what was looked for; it shows {:?}",
+                heard.borrow()
+            ),
         }
     }
 
