@@ -62,8 +62,9 @@ use crate::{
     provider::{
         ProviderAttachment, ProviderDecisionDelivery, ProviderError, ProviderEvent,
         ProviderEventStream, ProviderFuture, ProviderInterruption, ProviderModelDiscovery,
-        ProviderPostureApplication, ProviderPrompt, ProviderResumeState, ProviderSession,
-        ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderTurnInput,
+        ProviderPostureApplication, ProviderPrompt, ProviderQuestionnaireDelivery,
+        ProviderResumeState, ProviderSession, ProviderSessionConnection, ProviderSessionRequest,
+        ProviderSteerInput, ProviderTurnInput,
         harness::{ProcessGuard, ProcessRegistry},
     },
 };
@@ -482,6 +483,7 @@ pub(super) async fn start(
         selection: applier.clone(),
         permissions: permissions.clone(),
         elicitations: elicitations.clone(),
+        unrecorded_answers: UnrecordedAnswers::default(),
         takes_images,
         availability,
         projection: projection.clone(),
@@ -616,6 +618,38 @@ struct TurnSlot {
     interrupted: bool,
 }
 
+/// The answers given the Provider that Shaman has yet to record. The Provider may end its Turn the
+/// moment it is answered, and an answer is refused its record once its Turn has ended, so the end
+/// waits for these.
+#[derive(Default)]
+struct UnrecordedAnswers(Arc<watch::Sender<usize>>);
+
+impl UnrecordedAnswers {
+    /// Counts an answer unrecorded until what this gives is dropped. Taken before the answer is
+    /// written, so a Turn the answer ends always finds it.
+    fn hold(&self) -> UnrecordedAnswer {
+        self.0.send_modify(|unrecorded| *unrecorded += 1);
+        UnrecordedAnswer(self.0.clone())
+    }
+
+    async fn recorded(&self) {
+        // The sender is held here, so the wait ends only as the count reaches none.
+        let _ = self
+            .0
+            .subscribe()
+            .wait_for(|unrecorded| *unrecorded == 0)
+            .await;
+    }
+}
+
+struct UnrecordedAnswer(Arc<watch::Sender<usize>>);
+
+impl Drop for UnrecordedAnswer {
+    fn drop(&mut self) {
+        self.0.send_modify(|unrecorded| *unrecorded -= 1);
+    }
+}
+
 /// What one Session's connection holds, shared between the Session, the task following each
 /// Turn's `session/prompt`, and the runtime that may say goodbye for it as it stops.
 pub(super) struct SessionCore {
@@ -629,6 +663,7 @@ pub(super) struct SessionCore {
     permissions: Arc<PermissionRequests>,
     /// The session's live form-mode elicitation requests, surfaced as Questionnaires.
     elicitations: Arc<ElicitationRequests>,
+    unrecorded_answers: UnrecordedAnswers,
     /// Whether the Provider takes a Prompt's images, as its handshake said.
     takes_images: bool,
     /// The runtime's standing verdict that the Provider is usable, which a Provider asking for
@@ -740,10 +775,13 @@ impl SessionCore {
 
     /// Waits at most `bound` for Turn `generation` to settle, answering whether it did.
     async fn settled_within(&self, generation: u64, bound: Duration) -> bool {
+        timeout(bound, self.settled(generation)).await.is_ok()
+    }
+
+    /// Waits for Turn `generation` to settle.
+    async fn settled(&self, generation: u64) {
         let mut slot = self.turn.subscribe();
-        timeout(bound, slot.wait_for(|slot| slot.active != Some(generation)))
-            .await
-            .is_ok()
+        let _ = slot.wait_for(|slot| slot.active != Some(generation)).await;
     }
 
     /// Asks the running Turn, if there is one, to stop, and waits at most `bound` for it to.
@@ -955,6 +993,11 @@ async fn follow_prompt(core: Weak<SessionCore>, generation: u64, reply: PendingR
     let Some(core) = core.upgrade() else {
         return;
     };
+    // An interrupt that runs out of patience settles the Turn itself, whatever is unrecorded.
+    tokio::select! {
+        () = core.unrecorded_answers.recorded() => {}
+        () = core.settled(generation) => {}
+    }
     let interrupted = core.is_interrupted(generation);
     let ending = match answer {
         // A connection that ended reports its own end, and a Session stopping reports nothing.
@@ -1038,6 +1081,7 @@ impl ProviderSession for AcpSession {
             // An allowance stands only where the Provider was told to allow: one offered no
             // option to allow once with is answered `cancelled`, and allows nothing more.
             let allowed = reply == Reply::Allow && outcome != PermissionOutcome::Cancelled;
+            let unrecorded = core.unrecorded_answers.hold();
             let answered = core
                 .transport
                 .answer_permission(&held.request_id, outcome)
@@ -1057,6 +1101,8 @@ impl ProviderSession for AcpSession {
             let core = core.clone();
             Ok(ProviderDecisionDelivery::with_follow_up(Box::pin(
                 async move {
+                    // Let go of first: the interrupt waits for the Turn to end.
+                    drop(unrecorded);
                     if decision == Decision::DeclineAndInterrupt {
                         core.interrupt().await?;
                     }
@@ -1073,11 +1119,12 @@ impl ProviderSession for AcpSession {
         &self,
         id: QuestionnaireId,
         submission: QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
+    ) -> ProviderFuture<'_, ProviderQuestionnaireDelivery> {
         Box::pin(async move {
             let core = &self.core;
             let (request_id, response) =
                 core.elicitations.take_answer(id, submission, &core.name)?;
+            let unrecorded = core.unrecorded_answers.hold();
             let answered = core
                 .transport
                 .answer_elicitation(&request_id, response)
@@ -1088,7 +1135,7 @@ impl ProviderSession for AcpSession {
                     core.name
                 )));
             }
-            Ok(())
+            Ok(ProviderQuestionnaireDelivery::holding(unrecorded))
         })
     }
 

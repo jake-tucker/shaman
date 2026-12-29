@@ -28,9 +28,9 @@ use shaman::{
     provider::{
         AttributedProviderEvent, BrokerHandoff, ErrandFuture, ProviderDecisionDelivery,
         ProviderErrand, ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture,
-        ProviderInterruption, ProviderModelDiscovery, ProviderPostureApplication, ProviderRuntime,
-        ProviderSession, ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput,
-        ProviderSubagentId, ProviderTurnInput,
+        ProviderInterruption, ProviderModelDiscovery, ProviderPostureApplication,
+        ProviderQuestionnaireDelivery, ProviderRuntime, ProviderSession, ProviderSessionConnection,
+        ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId, ProviderTurnInput,
     },
     server::{self, ServerConfig, ServerTimings},
 };
@@ -2460,7 +2460,7 @@ impl ProviderSession for ScriptedSession {
         &self,
         id: QuestionnaireId,
         submission: QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
+    ) -> ProviderFuture<'_, ProviderQuestionnaireDelivery> {
         let refused = self
             .submissions
             .refusing
@@ -2480,7 +2480,7 @@ impl ProviderSession for ScriptedSession {
             .lock()
             .unwrap()
             .push((id, submission));
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(ProviderQuestionnaireDelivery::complete()) })
     }
 
     fn start_turn(&self, _input: ProviderTurnInput) -> ProviderFuture<'_, ()> {

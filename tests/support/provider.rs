@@ -19,9 +19,10 @@ use shaman::provider::{
     AttributedProviderEvent, CacheLifetime, ErrandAnswer, ErrandConsumption, ErrandFailed,
     ErrandFuture, ProviderCompactionInput, ProviderDecisionDelivery, ProviderErrand, ProviderError,
     ProviderEvent, ProviderEventAttribution, ProviderEventStream, ProviderFuture, ProviderInput,
-    ProviderInterruption, ProviderModelDiscovery, ProviderPrompt, ProviderRuntime, ProviderSession,
-    ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId,
-    ProviderTurnInput, ProviderWatchId, Report, SubagentReport,
+    ProviderInterruption, ProviderModelDiscovery, ProviderPrompt, ProviderQuestionnaireDelivery,
+    ProviderRuntime, ProviderSession, ProviderSessionConnection, ProviderSessionRequest,
+    ProviderSteerInput, ProviderSubagentId, ProviderTurnInput, ProviderWatchId, Report,
+    SubagentReport,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -1797,7 +1798,7 @@ impl ProviderSession for ControlledSessionHandle {
         &self,
         id: shaman::protocol::QuestionnaireId,
         submission: shaman::protocol::QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
+    ) -> ProviderFuture<'_, ProviderQuestionnaireDelivery> {
         Box::pin(async move {
             let (response, delivered) = oneshot::channel();
             let gated = self.gate_questionnaires.load(Ordering::SeqCst);
@@ -1811,10 +1812,9 @@ impl ProviderSession for ControlledSessionHandle {
             if gated {
                 delivered
                     .await
-                    .map_err(|_| ProviderError::new("test delivery abandoned"))?
-            } else {
-                Ok(())
+                    .map_err(|_| ProviderError::new("test delivery abandoned"))??;
             }
+            Ok(ProviderQuestionnaireDelivery::complete())
         })
     }
 

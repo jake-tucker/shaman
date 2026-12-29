@@ -776,8 +776,11 @@ impl ProviderSession for CodexSession {
         &self,
         id: crate::protocol::QuestionnaireId,
         submission: crate::protocol::QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
-        Box::pin(async move { self.transport.submit_questionnaire(id, submission).await })
+    ) -> ProviderFuture<'_, crate::provider::ProviderQuestionnaireDelivery> {
+        Box::pin(async move {
+            self.transport.submit_questionnaire(id, submission).await?;
+            Ok(crate::provider::ProviderQuestionnaireDelivery::complete())
+        })
     }
 
     fn start_turn(&self, input: ProviderTurnInput) -> ProviderFuture<'_, ()> {

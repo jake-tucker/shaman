@@ -162,6 +162,27 @@ pub(super) async fn next_event(
         .map(|event| event.map(|event| event.event))
 }
 
+/// Fails if the Turn settles in the moment a Provider that has already ended it leaves for that.
+pub(super) async fn assert_nothing_settles(opened: &mut Opened) {
+    let settled = timeout(Duration::from_millis(100), async {
+        while let Some(event) = opened.events.next().await {
+            if let Ok(event) = event
+                && matches!(
+                    event.event,
+                    ProviderEvent::TurnCompleted
+                        | ProviderEvent::TurnFailed { .. }
+                        | ProviderEvent::TurnInterrupted
+                )
+            {
+                return event.event;
+            }
+        }
+        panic!("the Session ended");
+    })
+    .await;
+    assert!(settled.is_err(), "the Turn settled: {settled:?}");
+}
+
 pub(super) fn update(update: Value) -> Value {
     json!({
         "jsonrpc": "2.0",

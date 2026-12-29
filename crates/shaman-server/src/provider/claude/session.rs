@@ -621,8 +621,11 @@ impl ProviderSession for ClaudeSession {
         &self,
         id: crate::protocol::QuestionnaireId,
         submission: crate::protocol::QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
-        Box::pin(async move { self.questionnaires.submit(id, submission).await })
+    ) -> ProviderFuture<'_, crate::provider::ProviderQuestionnaireDelivery> {
+        Box::pin(async move {
+            self.questionnaires.submit(id, submission).await?;
+            Ok(crate::provider::ProviderQuestionnaireDelivery::complete())
+        })
     }
 
     fn start_turn(&self, input: ProviderTurnInput) -> ProviderFuture<'_, ()> {
