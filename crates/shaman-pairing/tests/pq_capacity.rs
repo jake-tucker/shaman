@@ -58,6 +58,7 @@ use shaman_relay::{
     JOINED_CONNECTIONS_PER_ACCOUNT, JOINS_ASKED_PER_SERVER, RelayConfig, RunningRelay,
     ScriptedProvider, VERIFICATION_QUEUE_CAPACITY, VERIFICATIONS_AT_ONCE,
 };
+use shaman_relay_protocol::Refusal;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -318,6 +319,57 @@ async fn log_in_v2(
         Some(shaman_relay_protocol::v2::RelayMessage::LoginDone { .. })
     ));
     conv.close().await;
+}
+
+/// How the relay at `relay_addr` refuses a server which says hello as the
+/// identity made from `seed`, and answers the challenge with a signature of the
+/// right size that is not one.
+async fn refusal_of_a_wrong_proof(relay_addr: &str, seed: [u8; 32]) -> Refusal {
+    use futures_util::{SinkExt, StreamExt};
+    use shaman_relay_protocol::{
+        Bytes, ENDPOINT_PATH, SERVER_FINGERPRINT_HEADER,
+        v2::{RelayMessage, SPOKEN, ServerMessage},
+    };
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    let (signer, _) = software_scheduled_signer(seed, 1);
+    let mut request = format!("{}{ENDPOINT_PATH}", relay_addr.replace("http://", "ws://"))
+        .into_client_request()
+        .expect("the relay's address");
+    request.headers_mut().insert(
+        SERVER_FINGERPRINT_HEADER,
+        signer.fingerprint().to_hex().parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("reach the relay");
+    let mut answers = Vec::new();
+    for said in [
+        ServerMessage::Hello {
+            versions: SPOKEN.to_vec(),
+            identity: Bytes(signer.identity().as_bytes().to_vec()),
+        },
+        ServerMessage::Proof {
+            signature: Bytes(vec![0xAB; shaman_identity::ML_DSA_87_SIGNATURE_LEN]),
+        },
+    ] {
+        let said = serde_json::to_string(&said).unwrap();
+        socket
+            .send(Message::Text(said.into()))
+            .await
+            .expect("send to the relay");
+        let Some(Ok(Message::Text(answer))) = socket.next().await else {
+            panic!("the relay went without answering, after {answers:?}");
+        };
+        answers.push(serde_json::from_str(&answer).expect("a relay's message"));
+    }
+    match <[RelayMessage; 2]>::try_from(answers).expect("two answers") {
+        [
+            RelayMessage::Challenge { .. },
+            RelayMessage::Refused { refusal, .. },
+        ] => refusal,
+        answers => panic!("expected a challenge, then a refusal, got {answers:?}"),
+    }
 }
 
 fn relay_report_from(snap: shaman_relay::RelayWorkloadMetricsSnapshot) -> RelayVerificationReport {
@@ -1051,54 +1103,8 @@ async fn distributed_relay_workload_and_simultaneous_recovery_separate_verificat
     let mut invalid_tasks = Vec::new();
     for i in 0..4u8 {
         let addr = relay_addr.clone();
-        let (fake_signer, _) = software_scheduled_signer([0x90 + i; 32], 1);
         invalid_tasks.push(tokio::spawn(async move {
-            let fp = fake_signer.fingerprint();
-            let ws_url = format!("{}/v1/relay", addr.replace("http://", "ws://"));
-            let mut req =
-                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
-                    ws_url,
-                )
-                .unwrap();
-            req.headers_mut().insert(
-                shaman_relay_protocol::SERVER_FINGERPRINT_HEADER,
-                fp.to_hex().parse().unwrap(),
-            );
-            let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await else {
-                return;
-            };
-            use futures_util::{SinkExt, StreamExt};
-            let hello = shaman_relay_protocol::v2::ServerMessage::Hello {
-                versions: shaman_relay_protocol::v2::SPOKEN.to_vec(),
-                identity: shaman_relay_protocol::Bytes(fake_signer.identity().as_bytes().to_vec()),
-            };
-            let _ = ws
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    serde_json::to_string(&hello).unwrap().into(),
-                ))
-                .await;
-            let _ = ws.next().await; // Challenge
-            // Send a well-sized but completely invalid signature (all 0xAB bytes).
-            let bad_proof = shaman_relay_protocol::v2::ServerMessage::Proof {
-                signature: shaman_relay_protocol::Bytes(vec![
-                    0xAB;
-                    shaman_identity::ML_DSA_87_SIGNATURE_LEN
-                ]),
-            };
-            let _ = ws
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    serde_json::to_string(&bad_proof).unwrap().into(),
-                ))
-                .await;
-            let reply = ws.next().await;
-            assert!(
-                matches!(
-                    reply,
-                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(ref txt)))
-                        if txt.contains("wrong_proof") || txt.contains("unavailable")
-                ),
-                "invalid relay proof must be refused with wrong_proof or unavailable, got {reply:?}"
-            );
+            refusal_of_a_wrong_proof(&addr, [0x90 + i; 32]).await
         }));
     }
 
@@ -1109,7 +1115,19 @@ async fn distributed_relay_workload_and_simultaneous_recovery_separate_verificat
                 .expect("carried reconnect succeeded"),
         );
     }
-    let _ = join_all(invalid_tasks).await;
+    for refusal in join_all(invalid_tasks).await {
+        let refusal = refusal.expect("task joined");
+        assert!(
+            matches!(refusal, Refusal::WrongProof | Refusal::Unavailable),
+            "a wrong proof is refused, or shed amid the burst, got {refusal:?}"
+        );
+    }
+    // Every probe of the burst may have been shed unread, so one more is sent
+    // once the burst is over, which the relay has room to verify.
+    assert_eq!(
+        refusal_of_a_wrong_proof(&relay_addr, [0x94; 32]).await,
+        Refusal::WrongProof
+    );
 
     // Collect relay workload metrics SEPARATELY from endpoint signing metrics.
     let relay_snap = relay
@@ -1128,8 +1146,8 @@ async fn distributed_relay_workload_and_simultaneous_recovery_separate_verificat
         relay_report.peak_waiting_verifications
     );
     assert!(
-        relay_report.verifications_invalid_proof > 0 || relay_report.verifications_shed > 0,
-        "invalid proofs were rejected or shed"
+        relay_report.verifications_invalid_proof > 0,
+        "the relay verified a wrong proof and refused it"
     );
     assert!(
         relay_report.verifications_succeeded >= 32,
