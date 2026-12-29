@@ -1225,21 +1225,23 @@ async fn carry(
 
     let said = async {
         let _ = tokio::io::copy(from_phone, to_server).await;
+        // The server hears that the phone has gone, as it would on a network,
+        // rather than waiting for the rest of what it was saying.
+        let _ = to_server.shutdown().await;
     };
     let answered = async {
         let mut buffer = vec![0; 16 * 1024];
-        loop {
-            let read = match from_server.read(&mut buffer).await {
-                Ok(0) | Err(_) => return,
-                Ok(read) => read,
-            };
+        while let Ok(read) = from_server.read(&mut buffer).await
+            && read > 0
+        {
             if *muted.borrow() {
                 continue;
             }
             if to_phone.write_all(&buffer[..read]).await.is_err() {
-                return;
+                break;
             }
         }
+        let _ = to_phone.shutdown().await;
     };
     tokio::join!(said, answered);
 }
@@ -2210,7 +2212,8 @@ impl LandingOriginListener for Heard<LandingOrigin> {
     }
 }
 
-/// The name of a directory a Session begun in is left Working.
+/// The name of a directory a Session begun in, or in a worktree beneath it,
+/// is left Working.
 pub const WORKING: &str = "working";
 
 /// The name of a directory a Session begun in starts at once, its Turns
@@ -2238,7 +2241,8 @@ struct Submitted {
 }
 
 /// A Provider whose Sessions, but a scripted one, never start: one begun in
-/// a directory named [`WORKING`] waits on it for ever, and any other fails.
+/// a directory named [`WORKING`], or in a worktree beneath one, waits on it for
+/// ever, and any other fails.
 #[derive(Default)]
 struct TestProvider {
     /// Whether it refuses its Skills for now, so a Worktree prepared for it
@@ -2371,7 +2375,12 @@ impl ProviderRuntime for TestProvider {
                 .file_name()
                 .is_some_and(|named| named == name)
         };
-        let (working, scripted) = (named(WORKING), named(SCRIPTED));
+        // A worktree made for a session stands beneath its repository.
+        let working = request
+            .execution_directory
+            .iter()
+            .any(|named| named == WORKING);
+        let scripted = named(SCRIPTED);
         let scripts = self.scripts.clone();
         if scripted && let Some(handoff) = &request.broker {
             self.handoffs.lock().unwrap().push(handoff.clone());
