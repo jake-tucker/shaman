@@ -425,6 +425,37 @@ impl ProviderDecisionDelivery {
     }
 }
 
+/// A Questionnaire's submission the Provider has definitively received, with
+/// whatever holds back the Turn's end until Shaman has durably recorded that
+/// delivery. Dropping it lets the Turn end, so cancellation strands nothing.
+pub struct ProviderQuestionnaireDelivery {
+    _until_recorded: Option<Box<dyn Send>>,
+}
+
+impl ProviderQuestionnaireDelivery {
+    /// A delivery with nothing waiting on its record.
+    pub fn complete() -> Self {
+        Self {
+            _until_recorded: None,
+        }
+    }
+
+    /// A delivery that keeps `held` until it is recorded.
+    pub fn holding(held: impl Send + 'static) -> Self {
+        Self {
+            _until_recorded: Some(Box::new(held)),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProviderQuestionnaireDelivery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderQuestionnaireDelivery")
+            .finish_non_exhaustive()
+    }
+}
+
 /// One Provider event together with the attribution naming the Session it
 /// lands in. A Provider knows nothing of Shaman Sessions, so the attribution
 /// speaks in the Provider's own terms — the conversation itself, or a Subagent
@@ -2474,7 +2505,7 @@ pub trait ProviderSession: Send + Sync + 'static {
         &self,
         id: crate::protocol::QuestionnaireId,
         submission: crate::protocol::QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
+    ) -> ProviderFuture<'_, ProviderQuestionnaireDelivery> {
         let _ = (id, submission);
         Box::pin(async { Err(ProviderError::new("Questionnaire is unavailable")) })
     }

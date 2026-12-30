@@ -209,6 +209,11 @@ pub(crate) struct ServingController {
     /// The Session API Peers' requests are carried on to: none for a Server
     /// at rest, which Serves nobody.
     local_api: Option<LocalApi>,
+    /// Whether this Server has begun stopping.
+    stopping: Arc<watch::Sender<bool>>,
+    /// How long, once this Server is stopping, a Peer's request has to arrive
+    /// whole before it is given up.
+    arrival_grace: tokio::time::Duration,
     active: Arc<Mutex<Option<ActiveServing>>>,
     /// The Serving Settings last adopted, where they ask for Serving and it
     /// could not start — its identity key's store not answering, say: what
@@ -1925,6 +1930,8 @@ impl ServingController {
         let controller = Self {
             replies: Arc::default(),
             local_api,
+            stopping: Arc::new(watch::Sender::new(false)),
+            arrival_grace: defaults.peer_request_arrival_grace,
             active: Arc::new(Mutex::new(None)),
             unstarted: Arc::default(),
             listening,
@@ -2361,6 +2368,33 @@ impl ServingController {
     /// This Server's shared Relays handle.
     pub(crate) fn relays(&self) -> GivenRelays {
         self.relays.clone()
+    }
+
+    /// Bounds how long a Peer's request has to arrive whole once this Server
+    /// is stopping.
+    pub(crate) fn with_arrival_grace(mut self, grace: tokio::time::Duration) -> Self {
+        self.arrival_grace = grace;
+        self
+    }
+
+    /// Has each request a Peer is still sending given up unless the rest of it
+    /// arrives shortly, as this Server is stopping and its stop waits on the
+    /// requests it has begun.
+    pub(crate) fn stop_awaiting_requests(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Resolves once a request asked now has had as long to arrive as it is
+    /// given while this Server stops: never, unless it does.
+    fn arrival_overdue(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stopping = self.stopping.subscribe();
+        let grace = self.arrival_grace;
+        async move {
+            if stopping.wait_for(|stopping| *stopping).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(grace).await;
+        }
     }
 
     /// Bounds how long a connection of a Pairing may take to finish its TLS
@@ -5886,7 +5920,8 @@ async fn forward_peer_api(
     } else {
         disallowed.map(|disallowed| disallowed.boxed())
     };
-    match forward_to_local_api(local_api, request, vouched, gzip, disallowed).await {
+    let overdue = state.controller.arrival_overdue();
+    match forward_to_local_api(local_api, request, vouched, gzip, disallowed, overdue).await {
         Ok(response) => response,
         Err(error) => failure_response(error),
     }
@@ -5934,12 +5969,18 @@ fn listener_routes() -> Routes<ServingState> {
 /// gzipped where `gzip` holds and the answer is JSON or an event stream. An
 /// event stream ends where it stands once `disallowed` resolves: the Peer may no
 /// longer ask for it, though its connection and all else it carries go on.
+///
+/// Where `overdue` resolves with some of `request` yet to arrive, it is given
+/// up. A Peer that has gone leaves the rest unsent, and this Server's stop
+/// would otherwise wait on it. Nothing has acted on such a request, as the
+/// Session API acts on none before it has the whole of it.
 async fn forward_to_local_api(
     api: &LocalApi,
     request: Request<Body>,
     added: HeaderMap,
     gzip: bool,
     disallowed: Option<impl Future<Output = ()> + Send + 'static>,
+    overdue: impl Future<Output = ()>,
 ) -> std::result::Result<Response, PairingFailure> {
     let (parts, body) = passed_on(request, added).into_parts();
     let target = format!(
@@ -5948,14 +5989,37 @@ async fn forward_to_local_api(
         parts.uri.path_and_query().map_or("/", PathAndQuery::as_str)
     );
     let method = parts.method.clone();
-    let response = api
+    // Dropped as the body ends, or is read no further.
+    let (arriving, arrived) = tokio::sync::oneshot::channel::<()>();
+    let mut arriving = Some(arriving);
+    let mut body = body.into_data_stream();
+    let body = futures_util::stream::poll_fn(move |context| {
+        let piece = body.poll_next_unpin(context);
+        if matches!(piece, Poll::Ready(None)) {
+            arriving.take();
+        }
+        piece
+    });
+    let unarrived = async {
+        tokio::select! {
+            biased;
+            _ = arrived => std::future::pending().await,
+            () = overdue => {}
+        }
+    };
+    let asking = api
         .http
         .request(parts.method, target)
         .headers(parts.headers)
-        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
-        .send()
-        .await
-        .map_err(|error| undelivered_or_lost(error.is_connect()))?;
+        .body(reqwest::Body::wrap_stream(body))
+        .send();
+    let response = tokio::select! {
+        biased;
+        response = asking => {
+            response.map_err(|error| undelivered_or_lost(error.is_connect()))?
+        }
+        () = unarrived => return Err(undelivered_or_lost(true)),
+    };
     let status = response.status();
     let mut headers = response.headers().clone();
     let follows = streams_events(&headers);
@@ -8717,6 +8781,100 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://{address}"), arrived, events)
+    }
+
+    /// A stop gives up a Peer's request whose rest does not arrive, whose
+    /// connection to this Server's own API would hold the stop up, and leaves
+    /// one that arrived whole to be answered.
+    #[tokio::test]
+    async fn a_stop_gives_up_a_request_yet_to_arrive_whole_and_no_other() {
+        let (begun, mut asked) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (read, mut bodies) = tokio::sync::mpsc::unbounded_channel();
+        let answer = Arc::new(tokio::sync::Notify::new());
+        let held = answer.clone();
+        let app = axum::Router::new().fallback(move |request: Request<Body>| {
+            let (begun, read, held) = (begun.clone(), read.clone(), held.clone());
+            async move {
+                let _ = begun.send(());
+                let body = axum::body::to_bytes(request.into_body(), usize::MAX).await;
+                let whole = body.is_ok();
+                let _ = read.send(body.ok());
+                if whole {
+                    held.notified().await;
+                }
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the local API");
+        let address = listener.local_addr().expect("read the local API's address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let data = tempfile::tempdir().expect("create a data directory");
+        let controller = ServingController::for_tests(
+            data.path(),
+            IdentityKey::new(data.path()),
+            format!("http://{address}"),
+        )
+        .with_arrival_grace(std::time::Duration::from_millis(20));
+        let carry = |body: Body| {
+            let controller = controller.clone();
+            tokio::spawn(async move {
+                let request = Request::post("/v1/workspaces/resolve")
+                    .header(header::CONTENT_LENGTH, 8)
+                    .body(body)
+                    .expect("a Peer's request");
+                forward_to_local_api(
+                    controller.local_api.as_ref().expect("a local API"),
+                    request,
+                    HeaderMap::new(),
+                    false,
+                    None::<std::future::Ready<()>>,
+                    controller.arrival_overdue(),
+                )
+                .await
+            })
+        };
+        let soon = std::time::Duration::from_secs(10);
+
+        let whole = carry(Body::from("complete"));
+        assert_eq!(
+            tokio::time::timeout(soon, bodies.recv()).await.unwrap(),
+            Some(Some(Bytes::from_static(b"complete")))
+        );
+        let half = carry(Body::from_stream(
+            stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                b"half",
+            ))])
+            .chain(stream::pending()),
+        ));
+        for _ in 0..2 {
+            tokio::time::timeout(soon, asked.recv()).await.unwrap();
+        }
+        assert!(!half.is_finished(), "nothing is given up before the stop");
+
+        controller.stop_awaiting_requests();
+        let given_up = tokio::time::timeout(soon, half)
+            .await
+            .expect("the stop gives it up")
+            .unwrap()
+            .expect_err("it was never answered");
+        assert_eq!(given_up.code, SessionErrorCode::PairingConnectionFailed);
+        assert_eq!(
+            tokio::time::timeout(soon, bodies.recv())
+                .await
+                .expect("the local API hears that no more comes"),
+            Some(None)
+        );
+        assert!(!whole.is_finished());
+        answer.notify_one();
+        let answered = tokio::time::timeout(soon, whole).await.unwrap().unwrap();
+        assert_eq!(
+            answered.map(|answer| answer.status()).ok(),
+            Some(StatusCode::OK)
+        );
     }
 
     /// The listener gzips what this Server's own API answers a Peer that asks

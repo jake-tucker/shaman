@@ -388,10 +388,12 @@ async fn active_session_stream_does_not_delay_graceful_server_shutdown() {
         .await
         .expect("active Session stream does not delay graceful shutdown")
         .expect("shut down server");
-    assert!(
-        timeout(PROGRESS_DEADLINE, events.next())
-            .await
-            .expect("Session stream closes on shutdown")
-            .is_none()
-    );
+    // What the Session came to before the stop may still be on its way.
+    timeout(PROGRESS_DEADLINE, async {
+        while let Some(event) = events.next().await {
+            event.expect("the Session stream ends rather than breaks");
+        }
+    })
+    .await
+    .expect("Session stream closes on shutdown");
 }

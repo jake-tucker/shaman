@@ -63,6 +63,7 @@ pub const MCP_INLINE_PROTOCOL_VERSION: &str = "2026-07-28";
 
 /// The MCP client a Provider harness is: JSON-RPC posted to the Broker
 /// endpoint under the bearer token its start request carried.
+#[derive(Clone)]
 pub struct McpClient {
     http: reqwest::Client,
     endpoint: String,

@@ -3,7 +3,15 @@
 //! script, and one that keeps what it is asked, with a walk of every shared
 //! command over it.
 
-use std::{collections::VecDeque, future::Future, pin::Pin, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use bytes::Bytes;
 use tokio::sync::watch;
@@ -61,6 +69,9 @@ pub struct ScriptedTransport {
     connection_replaced: watch::Sender<u64>,
     allowed: watch::Sender<()>,
     waited_for: Mutex<Vec<Option<PeerCapability>>>,
+    /// Whether readers may open a stream again.
+    reconnects: watch::Sender<bool>,
+    waited_to_reconnect: AtomicUsize,
 }
 
 impl ScriptedTransport {
@@ -72,7 +83,20 @@ impl ScriptedTransport {
             connection_replaced: watch::Sender::new(0),
             allowed: watch::Sender::new(()),
             waited_for: Mutex::new(Vec::new()),
+            reconnects: watch::Sender::new(true),
+            waited_to_reconnect: AtomicUsize::new(0),
         }
+    }
+
+    /// Lets no reader open a stream again from now on, as a transport does
+    /// while its Server is out of reach.
+    pub fn hold_reconnects(&self) {
+        self.reconnects.send_replace(false);
+    }
+
+    /// How many times a reader has waited to be let open a stream again.
+    pub fn waited_to_reconnect(&self) -> usize {
+        self.waited_to_reconnect.load(Ordering::SeqCst)
     }
 
     /// Says to every reader it refused that what it refused is allowed now.
@@ -122,6 +146,15 @@ impl Transport for ScriptedTransport {
 
     fn connection_replaced(&self) -> ConnectionChanges {
         ConnectionChanges::watching(self.connection_replaced.subscribe())
+    }
+
+    async fn wait_for_stream_reconnect(&self) {
+        self.waited_to_reconnect.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .reconnects
+            .subscribe()
+            .wait_for(|reconnects| *reconnects)
+            .await;
     }
 
     async fn allowed_again(&self, wanted: Option<PeerCapability>) {

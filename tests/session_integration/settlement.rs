@@ -345,6 +345,17 @@ async fn settlement_changes_are_announced_on_the_session_catalog_stream() {
     server.shutdown().await.expect("stop server");
 }
 
+/// What the client hears next but for the Session's standing, which changes as
+/// its Provider fails to start, whenever that is.
+async fn next_past_the_failed_start(client: &mut ManagedClient) -> Option<ManagedEvent> {
+    loop {
+        match client.next().await {
+            Some(ManagedEvent::SessionStandingInputsChanged(_)) => {}
+            heard => break heard,
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_managed_client_hears_settlement_changes_for_sessions_it_never_opened() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
@@ -380,7 +391,7 @@ async fn a_managed_client_hears_settlement_changes_for_sessions_it_never_opened(
         .expect("settling stamps the moment it happened");
 
     assert_eq!(
-        timeout(PROGRESS_DEADLINE, client.next())
+        timeout(PROGRESS_DEADLINE, next_past_the_failed_start(&mut client))
             .await
             .expect("the settlement reaches the client"),
         Some(ManagedEvent::SessionSettlementChanged(

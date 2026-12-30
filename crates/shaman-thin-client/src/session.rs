@@ -2405,6 +2405,42 @@ impl Reader {
         }
     }
 
+    /// Waits until the transport lets a stream be opened again, or the Session
+    /// goes by another name, the frame following whatever moves meanwhile: a
+    /// Remote forgotten while it is out of reach is never reached again. Fails
+    /// with why where the Session's Remote is no longer held.
+    async fn until_reconnected(
+        &mut self,
+        listing: &mut watch::Receiver<u64>,
+        local: &mut watch::Receiver<Local>,
+        attaching: &mut watch::Receiver<u64>,
+    ) -> Result<(), String> {
+        let commands = self.commands.clone();
+        let ready = commands.wait_for_stream_reconnect();
+        tokio::pin!(ready);
+        loop {
+            tokio::select! {
+                () = &mut ready => return Ok(()),
+                Ok(()) = self.snapshot_refresh.changed() => {
+                    self.snapshot_refresh.borrow_and_update();
+                    self.awaiting_wake_snapshot = true;
+                    self.show_frame();
+                }
+                Ok(()) = listing.changed() => match self.relist() {
+                    Relisted::Gone => return Err(GONE_REMOTE.to_owned()),
+                    Relisted::Renamed => return Ok(()),
+                    Relisted::Changed | Relisted::Same | Relisted::Refresh => {}
+                },
+                Ok(()) = local.changed() => self.show(),
+                Ok(()) = attaching.changed() => self.fill_attached(),
+                Ok(()) = self.pairings.changed() => self.take_pairings(),
+                Ok(()) = self.standing.changed() => self.show_frame(),
+                Ok(()) = self.tree_seen.changed() => self.show_frame(),
+                Ok(()) = self.behind.changed() => self.show(),
+            }
+        }
+    }
+
     /// Waits `retry_in` before the Session is read again, or less where the
     /// transport says to try now or what the listing knows of the Session
     /// changes; the header follows the listing meanwhile. Fails with why
@@ -2425,44 +2461,17 @@ impl Reader {
         // per-remote recovery worker owns reconnection (`standing != Available`):
         // no background probes and no independent stream retries overriding
         // active/foreground-idle backoff schedules (ADR-0123).
-        let mut waited_for_recovery = false;
-        while self.visibility.is_backgrounded()
+        if self.visibility.is_backgrounded()
             || *self.standing.borrow() != crate::reach::ConnectionStanding::Available
         {
-            waited_for_recovery = true;
-            let commands = self.commands.clone();
-            let ready = commands.wait_for_stream_reconnect();
-            tokio::pin!(ready);
-            tokio::select! {
-                () = &mut ready => break,
-                Ok(()) = self.snapshot_refresh.changed() => {
-                    self.snapshot_refresh.borrow_and_update();
-                    self.awaiting_wake_snapshot = true;
-                    self.show_frame();
-                }
-                Ok(()) = listing.changed() => match self.relist() {
-                    Relisted::Gone => return Err(GONE_REMOTE.to_owned()),
-                    Relisted::Renamed => return Ok(()),
-                    Relisted::Changed | Relisted::Same | Relisted::Refresh => {}
-                },
-                Ok(()) = local.changed() => self.show(),
-                Ok(()) = attaching.changed() => self.fill_attached(),
-                Ok(()) = self.pairings.changed() => self.take_pairings(),
-                Ok(()) = self.standing.changed() => self.show_frame(),
-                Ok(()) = self.tree_seen.changed() => self.show_frame(),
-                Ok(()) = self.behind.changed() => self.show(),
-            }
-        }
-        if waited_for_recovery {
-            return Ok(());
+            return self.until_reconnected(listing, local, attaching).await;
         }
         let until = tokio::time::Instant::now() + retry_in;
         loop {
             let left = until.saturating_duration_since(tokio::time::Instant::now());
             tokio::select! {
                 _ = self.try_now.or_after(left) => {
-                    self.commands.wait_for_stream_reconnect().await;
-                    return Ok(());
+                    return self.until_reconnected(listing, local, attaching).await;
                 }
                 Ok(()) = self.snapshot_refresh.changed() => {
                     self.snapshot_refresh.borrow_and_update();
@@ -2632,6 +2641,11 @@ impl Reader {
             }
             Err(error) if error.deleted_session().is_some() || error.remote_status().is_some() => {
                 Some(self.refusal(&error))
+            }
+            // Forgotten by the redeemer ahead of the listing, and not merely
+            // renamed, which is asked again under its new name.
+            Err(error) if error.is_remote_removed() && self.held_as().is_none() => {
+                Some(Ended::Gone(GONE_REMOTE.to_owned()))
             }
             Err(error) => {
                 tracing::debug!("the session's stream ended: {error}");
@@ -3337,6 +3351,80 @@ mod tests {
             }
         });
         listings.release("desk");
+        assert_eq!(gone_within(&runtime, &mut frame), GONE_REMOTE);
+        runtime.block_on(reader).unwrap();
+    }
+
+    #[test]
+    fn a_remote_forgotten_while_a_due_retry_waits_to_reconnect_shows_the_session_gone() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Map the workspace");
+        listings.hold(desk);
+        let transport = Arc::new(ScriptedTransport::new(Vec::new()));
+        transport.hold_reconnects();
+        let (reader, mut frame) = reading(
+            &runtime,
+            &listings,
+            &reference,
+            transport.clone(),
+            Duration::from_millis(1),
+            Arc::default(),
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(SHOWN_WITHIN, async {
+                while transport.waited_to_reconnect() == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the retry falls due");
+        });
+        listings.release("desk");
+        assert_eq!(gone_within(&runtime, &mut frame), GONE_REMOTE);
+        runtime.block_on(reader).unwrap();
+    }
+
+    #[test]
+    fn a_stream_ended_by_its_remote_being_forgotten_shows_the_session_gone_at_once() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (listings, _directory) = listings(&runtime);
+        let (desk, reference) = listed_on("desk", "Map the workspace");
+        listings.hold(desk);
+        let session_id = listings.opening(&reference).unwrap().session_id;
+        let snapshot = shaman_client::testing::session_snapshot(session_id, 1);
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            Ok(shaman_client::testing::stream_of(&[(
+                shaman_protocol::SESSION_SNAPSHOT_EVENT,
+                Some(1),
+                serde_json::to_string(&snapshot).unwrap(),
+            )])),
+            Err(SessionError::new(
+                SessionErrorCode::RemoteNotFound,
+                "Remote was removed from this machine",
+            )),
+        ]));
+        let (reader, mut frame) = reading(
+            &runtime,
+            &listings,
+            &reference,
+            transport.clone(),
+            Duration::from_secs(60),
+            Arc::default(),
+        );
+        // The redeemer forgets it, which the listing has yet to follow.
+        listings.forget_in_redeemer("desk");
+        runtime.block_on(async {
+            tokio::time::timeout(SHOWN_WITHIN, async {
+                // Has the stream alone opened again, waking nothing else.
+                while transport.asked() < 2 {
+                    transport.say_connection_replaced();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the stream is opened again");
+        });
         assert_eq!(gone_within(&runtime, &mut frame), GONE_REMOTE);
         runtime.block_on(reader).unwrap();
     }

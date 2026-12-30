@@ -8,7 +8,10 @@ use tokio::time::timeout;
 
 use super::{
     fake_provider::{Fake, Rule, Script},
-    tests::{DEADLINE, Opened, Workspace, end_turn, next_event, open, runtime, turn},
+    tests::{
+        DEADLINE, Opened, Workspace, assert_nothing_settles, end_turn, next_event, open, runtime,
+        turn,
+    },
     wire::{INVALID_PARAMS, METHOD_NOT_FOUND},
 };
 use crate::{
@@ -183,6 +186,36 @@ async fn form_elicitation_surfaces_as_questionnaire_and_accept_answers_with_type
             "content": { "env": "staging", "ports": 8080, "dryRun": false }
         })
     );
+    assert_eq!(settle(&mut opened).await, ProviderEvent::TurnCompleted);
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+/// The Provider may end its Turn the moment it is answered, ahead of Shaman recording that it was.
+#[tokio::test]
+async fn a_turn_ends_only_once_the_answer_that_ended_it_is_recorded() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "loadSession": true }))
+        .rule(
+            Rule::on("session/prompt")
+                .once()
+                .hold()
+                .send(elicit(json!("elicit-1"), color_form())),
+        )
+        .rule(Rule::on_reply("elicit-1").answer_held("session/prompt", end_turn()));
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Ask.")).await.unwrap();
+    let questionnaire = next_questionnaire(&mut opened).await;
+
+    let delivery = opened
+        .session
+        .submit_questionnaire(questionnaire.id, QuestionnaireSubmission::Decline)
+        .await
+        .expect("the Questionnaire is declined");
+    reply_to(&fake, json!("elicit-1")).await;
+    assert_nothing_settles(&mut opened).await;
+
+    drop(delivery);
     assert_eq!(settle(&mut opened).await, ProviderEvent::TurnCompleted);
     opened.session.shutdown().await.expect("the Session stops");
 }

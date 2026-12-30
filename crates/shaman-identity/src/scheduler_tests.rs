@@ -1416,3 +1416,51 @@ fn pending_signature_deduplicates_system_timer_and_releases_waker_on_complete_or
         "Poll::Ready must remove its timer entry immediately"
     );
 }
+
+/// Whoever lets go of a key is to find it closed, as another may need its room
+/// in the hardware, even where its worker was already closing it.
+#[test]
+fn dropping_the_signer_waits_for_its_worker_to_have_closed_the_handle() {
+    struct SlowToClose {
+        closing: mpsc::Sender<()>,
+        closed: Arc<AtomicBool>,
+    }
+    impl HardwareSigningJob for SlowToClose {
+        fn sign_attempt(
+            &mut self,
+            _message: &[u8],
+            _guard: &AttemptGuard,
+        ) -> Result<Vec<u8>, JobFailure> {
+            unreachable!("nothing is signed")
+        }
+        fn reopen(&mut self) -> Result<(), JobFailure> {
+            unreachable!("nothing is signed")
+        }
+    }
+    impl Drop for SlowToClose {
+        fn drop(&mut self) {
+            self.closing.send(()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (closing, closing_rx) = mpsc::channel();
+    let closed = Arc::new(AtomicBool::new(false));
+    let job = SlowToClose {
+        closing,
+        closed: Arc::clone(&closed),
+    };
+    let key = SoftwareMlDsa87Signer::from_seed(&[0x42; 32]);
+    let identity = CanonicalIdentity::hardware_ml_dsa_87(key.public_key_bytes());
+    let signer = ScheduledSigner::spawn_hardware(
+        move || Ok((identity, job)),
+        SigningSchedulerConfig::default().with_shutdown_timeout(Duration::from_secs(5)),
+    )
+    .expect("spawn");
+
+    signer.shutdown();
+    closing_rx.recv().unwrap();
+    drop(signer);
+    assert!(closed.load(Ordering::SeqCst));
+}

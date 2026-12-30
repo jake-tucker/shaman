@@ -370,7 +370,7 @@ impl super::identity_custody::IdentityBackend for SoftwareOnlyIdentityBackend {
         match target {
             ProbeTarget::HardwareMlDsa87 | ProbeTarget::HardwareMlDsa65 | ProbeTarget::Hybrid => {
                 CapabilityProbeResult::ConfirmedUnsupported {
-                    reason: UnsupportedReason::NoHardware,
+                    reason: UnsupportedReason::NoBackend,
                     detail: "hardware identity custody is not enabled for this backend".to_owned(),
                     remedy: None,
                 }
@@ -778,9 +778,15 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
                         }
                     }
                     HardwareProbe::Unavailable(cause) => {
+                        let (reason, detail) = match cause {
+                            HardwareCause::NoHardware(detail) => {
+                                (UnsupportedReason::NoHardware, detail.clone())
+                            }
+                            cause => (UnsupportedReason::NoBackend, cause.told()),
+                        };
                         CapabilityProbeResult::ConfirmedUnsupported {
-                            reason: UnsupportedReason::NoHardware,
-                            detail: cause.told(),
+                            reason,
+                            detail,
                             remedy: Some(cause.remediation().to_owned()),
                         }
                     }
@@ -798,7 +804,7 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
                 .hardware_65_probe
                 .clone()
                 .unwrap_or_else(|| CapabilityProbeResult::ConfirmedUnsupported {
-                    reason: UnsupportedReason::NoHardware,
+                    reason: UnsupportedReason::NoBackend,
                     detail: "not configured on fake backend".to_owned(),
                     remedy: None,
                 }),
@@ -809,7 +815,7 @@ impl super::identity_custody::IdentityBackend for FakePqBackend {
                 .hybrid_probe
                 .clone()
                 .unwrap_or_else(|| CapabilityProbeResult::ConfirmedUnsupported {
-                    reason: UnsupportedReason::NoHardware,
+                    reason: UnsupportedReason::NoBackend,
                     detail: "not configured on fake backend".to_owned(),
                     remedy: None,
                 }),

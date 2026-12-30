@@ -25,9 +25,9 @@ use shaman::{
     provider::{
         AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
         ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture, ProviderInterruption,
-        ProviderModelDiscovery, ProviderPostureApplication, ProviderRuntime, ProviderSession,
-        ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId,
-        ProviderTurnInput,
+        ProviderModelDiscovery, ProviderPostureApplication, ProviderQuestionnaireDelivery,
+        ProviderRuntime, ProviderSession, ProviderSessionConnection, ProviderSessionRequest,
+        ProviderSteerInput, ProviderSubagentId, ProviderTurnInput,
     },
     server::{self, RunningServer, ServerConfig, ServerTimings},
 };
@@ -415,8 +415,8 @@ impl ProviderSession for ScriptedSession {
         &self,
         _id: QuestionnaireId,
         _submission: QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    ) -> ProviderFuture<'_, ProviderQuestionnaireDelivery> {
+        Box::pin(async { Ok(ProviderQuestionnaireDelivery::complete()) })
     }
 
     fn start_turn(&self, input: ProviderTurnInput) -> ProviderFuture<'_, ()> {

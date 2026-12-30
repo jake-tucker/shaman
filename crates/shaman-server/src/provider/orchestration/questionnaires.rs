@@ -182,6 +182,8 @@ impl QuestionnaireDeliveries {
                     },
                 )
             });
+            // The Turn may end now that how the delivery went is recorded.
+            drop(delivery);
             let result = if !matches!(settled, Some(Ok(_))) {
                 Err("Questionnaire delivery could not be confirmed".into())
             } else if !delivered {

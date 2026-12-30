@@ -6,7 +6,7 @@
 //! to less than its spawner.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -120,11 +120,9 @@ async fn what_a_server_lets_the_phone_do_is_heard_as_they_pair_and_live_and_kept
     let phone = phone.relaunched_after(|directory| {
         let records = std::fs::read_to_string(directory.join("remotes.json")).expect("kept");
         assert!(records.contains("sessions:read"), "{records}");
-        // Where nothing answers, so only what was kept can be shown.
-        let elsewhere = format!("127.0.0.1:{}", unused_port());
         std::fs::write(
             directory.join("remotes.json"),
-            records.replace(&gone.to_string(), &elsewhere),
+            pointed_elsewhere(&records, gone),
         )
         .expect("point the phone elsewhere");
     });
@@ -151,6 +149,16 @@ async fn what_a_server_lets_the_phone_do_is_heard_as_they_pair_and_live_and_kept
     server.shutdown().await;
 }
 
+/// The Remotes' records `kept`, reaching where nothing answers in place of
+/// `address`, so only what was kept can be shown. The port is replaced wherever
+/// it stands, as the records hold it apart from the address too.
+fn pointed_elsewhere(kept: &str, address: std::net::SocketAddr) -> String {
+    kept.replace(
+        &format!(":{}", address.port()),
+        &format!(":{}", unused_port()),
+    )
+}
+
 /// A port nothing listens on.
 fn unused_port() -> u16 {
     std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -170,17 +178,15 @@ async fn a_limit_only_a_newer_server_knows_is_kept_as_one_unknown_and_holds_to_a
         let kept = std::fs::read_to_string(&records).expect("kept");
         let mut kept: serde_json::Value = serde_json::from_str(&kept).expect("JSON");
         newer(&mut kept);
-        let kept = kept.to_string().replace(
-            &address.to_string(),
-            &format!("127.0.0.1:{}", unused_port()),
-        );
+        let kept = pointed_elsewhere(&kept.to_string(), address);
         std::fs::write(&records, kept).expect("keep what a newer Server said");
     });
     assert_eq!(
         phone.servers().await.remotes[0].access.as_deref(),
         Some("Operate · unknown limit")
     );
-    let landing = phone.landing_until(|_| true).await;
+    // It stands somewhere before it is known what may be done there.
+    let landing = phone.landing_until(|landing| landing.tag.is_some()).await;
     assert_eq!(landing.tag.as_deref(), Some("unknown limit"));
 
     phone.shutdown();
@@ -375,15 +381,15 @@ impl tracing::Subscriber for Refusals {
 }
 
 /// A Server that pauses the phone is asked for each thing the phone was
-/// following once, which tells it why, and then for nothing at all: not on the
+/// following, which tells it why, and then for nothing at all: not on the
 /// readers' backoff, nor as an edit that still withholds it is told.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_server_that_paused_the_phone_is_asked_for_each_thing_once_and_no_more() {
+async fn a_server_that_paused_the_phone_is_asked_why_and_then_for_nothing_more() {
     /// Many times over the longest a reader here waits before it asks again.
     const QUIET: Duration = Duration::from_millis(400);
 
     let refusals = Refusals::heard();
-    let server = ServingServer::start("thin-access-asked-once").await;
+    let server = ServingServer::start("thin-access-asked-why").await;
     let phone = Phone::new();
     pair(&phone, &server, "desk").await;
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
@@ -402,17 +408,29 @@ async fn a_server_that_paused_the_phone_is_asked_for_each_thing_once_and_no_more
         .listing_until(|listing| !listing.withheld.is_empty())
         .await;
     open.frame_until(|frame| frame.withheld.is_some()).await;
-    tokio::time::sleep(QUIET).await;
     let peer = phone.fingerprint();
-    let asked = refusals.of(&peer);
+    // A request under way as the phone's connection is replaced is asked again
+    // over the new one, so a thing may be asked for twice before it is known
+    // to be refused.
+    let asked = tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        let mut asked = refusals.of(&peer);
+        loop {
+            tokio::time::sleep(QUIET).await;
+            let since = refusals.of(&peer);
+            if since == asked {
+                return asked;
+            }
+            asked = since;
+        }
+    })
+    .await
+    .expect("it comes to ask for nothing");
     for followed in ["GET /v1/session-events", "/events"] {
         assert!(
             asked.iter().any(|asked| asked.ends_with(followed)),
             "what it follows is asked for, and refused: {asked:?}"
         );
     }
-    let once = asked.iter().collect::<HashSet<_>>();
-    assert_eq!(once.len(), asked.len(), "each once: {asked:?}");
 
     tokio::time::sleep(QUIET).await;
     server.hold(&[PeerCapability::UsageRead]).await;

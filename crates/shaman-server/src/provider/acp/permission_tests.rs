@@ -8,7 +8,10 @@ use tokio::time::timeout;
 use super::{
     AcpRuntime,
     fake_provider::{Fake, Rule, Script},
-    tests::{DEADLINE, Opened, Workspace, end_turn, next_event, open, runtime, update},
+    tests::{
+        DEADLINE, Opened, Workspace, assert_nothing_settles, end_turn, next_event, open, runtime,
+        update,
+    },
 };
 use crate::{
     protocol::{
@@ -526,6 +529,70 @@ async fn a_posture_of_another_providers_is_refused() {
         );
     }
     opened.session.shutdown().await.expect("the Session stops");
+}
+
+/// The Provider may end its Turn the moment it is answered, ahead of Shaman recording that it was.
+#[tokio::test]
+async fn a_turn_ends_only_once_the_decision_that_ended_it_is_recorded() {
+    let fake = Fake::new();
+    let runtime = runtime(
+        &fake,
+        &script(vec![prompting(
+            asking_to_run("perm-1", "call-1", "make"),
+            "perm-1",
+        )]),
+    );
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+
+    let delivery = opened
+        .session
+        .submit_decision(approval.id, Decision::Accept)
+        .await
+        .expect("the Decision is delivered");
+    answer_to(&fake, "perm-1").await;
+    assert_nothing_settles(&mut opened).await;
+
+    delivery.finish().await.unwrap();
+    assert_eq!(
+        settles_raising(&mut opened).await,
+        (ProviderEvent::TurnCompleted, false)
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+/// A Decision whose record never comes holds up neither an interrupt nor what stops the Session.
+#[tokio::test]
+async fn an_interrupt_ends_a_turn_whose_decision_is_not_recorded() {
+    let fake = Fake::new();
+    let runtime = runtime(
+        &fake,
+        &script(vec![prompting(
+            asking_to_run("perm-1", "call-1", "make"),
+            "perm-1",
+        )]),
+    )
+    .with_interrupt_timeout(std::time::Duration::from_millis(50));
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+    let _unrecorded = opened
+        .session
+        .submit_decision(approval.id, Decision::Accept)
+        .await
+        .expect("the Decision is delivered");
+    answer_to(&fake, "perm-1").await;
+
+    timeout(DEADLINE, opened.session.interrupt_turn())
+        .await
+        .expect("the interrupt is not held up")
+        .unwrap();
+
+    assert_eq!(
+        settles_raising(&mut opened).await,
+        (ProviderEvent::TurnInterrupted, false)
+    );
 }
 
 #[tokio::test]

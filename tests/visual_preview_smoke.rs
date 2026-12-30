@@ -2400,6 +2400,12 @@ async fn real_browser_opens_exported_standalone_html_offline_in_sandboxed_iframe
     );
     let timings = shaman::server::ServerTimings {
         visual_preview_runner: Some(shaman::server::SharedVisualPreviewRunner(Arc::new(runner))),
+        // Every library at once, while the other smoke tests run browsers of their own: a slow
+        // machine takes longer over it than a reader is kept waiting.
+        visual_preview: shaman::visual_preview::VisualPreviewConfig {
+            timeout: std::time::Duration::from_secs(90),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let config = shaman::server::ServerConfig::new(state_dir.path(), channel)

@@ -1436,10 +1436,11 @@ fn hardware_error_to_backend(error: HardwareError, in_wsl: bool) -> BackendError
 #[cfg_attr(not(test), allow(dead_code))]
 fn hardware_error_to_probe(error: HardwareError, in_wsl: bool) -> CapabilityProbeResult {
     match error {
-        HardwareError::Unavailable(cause @ HardwareCause::NoHardware(_)) => {
+        // Why alone, as Windows and macOS give it: whoever shows it says that there is no TPM.
+        HardwareError::Unavailable(HardwareCause::NoHardware(detail)) => {
             CapabilityProbeResult::ConfirmedUnsupported {
                 reason: UnsupportedReason::NoHardware,
-                detail: cause.told(),
+                detail,
                 remedy: Some(linux_no_hardware_hint(in_wsl).to_owned()),
             }
         }
@@ -4804,6 +4805,16 @@ mod tests {
                 remedy.contains(expected_remedy_substr),
                 "remedy={remedy:?} expected {expected_remedy_substr:?}"
             );
+            // What `shaman server identity status --probe` and WSL setup go by.
+            let (_, probed) = crate::serving::IdentityKey::classify_hardware_probe(&report);
+            assert!(
+                matches!(
+                    &probed,
+                    crate::serving::HardwareProbe::Unavailable(HardwareCause::NoHardware(detail))
+                        if *detail == format!("there is no {DEVICE}")
+                ),
+                "{probed:?}"
+            );
             assert!(
                 report.capabilities.software_system.is_some(),
                 "confirmed NoHardware must descend to software_system"
@@ -5231,7 +5242,7 @@ mod tests {
             pairing::relay::RELAYS_FILE,
             protocol::{
                 IdentityBacking, IdentityCleared, IssueInviteRequest, RedeemInviteRequest,
-                RelayLoginOutcome, RelayLoginStanding, RemoteStatus, ServingSettings,
+                RelayLoginOutcome, RelayLoginStanding, RemoteHealth, RemoteStatus, ServingSettings,
                 SettingsSnapshot, Way, WorkspacePaths,
             },
             relays::{RelayController, RelayTimings},
@@ -5378,15 +5389,25 @@ mod tests {
         /// each command is a connection of its own, and two transports
         /// open at once take turns; it has no resource manager, so what is
         /// loaded stays loaded between them, until flushed or `swtpm`
-        /// stops.
+        /// stops. The kernel's would unload another's objects to make room
+        /// for a command's, so a command `swtpm` has no room for is asked
+        /// again shortly, for a while, as the others are let go of.
         struct SwtpmTransport(PathBuf);
 
         impl TpmTransport for SwtpmTransport {
             fn transceive(&mut self, command: &[u8]) -> io::Result<Vec<u8>> {
                 use std::io::Write as _;
-                let mut stream = connect(&self.0)?;
-                stream.write_all(command)?;
-                read_frame(&mut stream)
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let mut stream = connect(&self.0)?;
+                    stream.write_all(command)?;
+                    let answer = read_frame(&mut stream)?;
+                    let full = answer[6..HEADER] == TPM_RC_OBJECT_MEMORY.to_be_bytes();
+                    if !full || Instant::now() >= deadline {
+                        return Ok(answer);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
 
             fn reopen(&mut self) -> io::Result<()> {
@@ -5574,29 +5595,35 @@ mod tests {
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
             assert_eq!(remote.fingerprint, pin);
             assert_eq!(serving.peer_count(), 1);
-            assert_eq!(probe(&peer).await, RemoteStatus::Available);
+            assert_eq!(health(&peer).await.status, RemoteStatus::Available);
             (peer, data)
         }
 
-        async fn assert_revoked(serving: &ServingController, peer: &ServingController) {
+        /// A wrong pin leaves the pairing standing, unavailable: only a server
+        /// that proves the pinned identity may say a pairing is revoked.
+        async fn assert_wrong_pin(serving: &ServingController, peer: &ServingController) {
             // Follow the restarted listener to its new ephemeral port, keeping
-            // the old pin. A connection failure alone does not prove revocation.
+            // the old pin, so that what is refused is the pin and not a port
+            // nothing listens on.
             peer.redeemer()
                 .change_remotes(|remotes| {
                     remotes[0].remote.ways = vec![Way::Direct(serving.address().unwrap())];
+                    // This holds the old port, and is dialled in place of `ways`.
+                    remotes[0].direct_ways = Default::default();
                     remotes[0].answered.clear();
                     Ok(())
                 })
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
-            assert_eq!(probe(peer).await, RemoteStatus::Revoked);
+            let health = health(peer).await;
+            assert_eq!(health.status, RemoteStatus::Unavailable);
+            assert!(health.wrong_pin, "{health:?}");
         }
 
-        async fn probe(peer: &ServingController) -> RemoteStatus {
+        async fn health(peer: &ServingController) -> RemoteHealth {
             peer.redeemer()
                 .probe_remote("workstation")
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message))
-                .status
         }
 
         /// Rotate a running server from a software file to the Linux hybrid
@@ -5719,7 +5746,7 @@ mod tests {
             assert_eq!(read(RELAYS_FILE), logged_out);
             assert!(serving.is_serving());
 
-            assert_revoked(&serving, &first).await;
+            assert_wrong_pin(&serving, &first).await;
             let (second, _second_data) = pair(&serving, &hybrid.fingerprint).await;
             relay.log_in(&relays, &hybrid.fingerprint).await;
 
@@ -5747,7 +5774,7 @@ mod tests {
                 StorageReference::LinuxHybrid { .. }
             ));
             assert_ne!(fresh.fingerprint, hybrid.fingerprint);
-            assert_revoked(&serving, &second).await;
+            assert_wrong_pin(&serving, &second).await;
             let (third, _third_data) = pair(&serving, &fresh.fingerprint).await;
             relay.log_in(&relays, &fresh.fingerprint).await;
 

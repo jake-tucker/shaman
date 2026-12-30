@@ -1518,7 +1518,7 @@ mod tests {
         secret_store::FakeSecretStore,
         serving::{
             FakePqBackend, HardwareCause, HardwareError, IdentityKeeping, PermanentLossReason,
-            Selection,
+            Selection, identity_selection::UnsupportedReason,
         },
     };
 
@@ -3161,6 +3161,42 @@ mod tests {
             }),
             "rotating to hardware must revoke software consent"
         );
+    }
+
+    /// A machine with no hardware to keep a key in is told so, and what can be
+    /// done about it there; only a build that never looks for hardware blames
+    /// itself. Asking either writes nothing.
+    #[tokio::test]
+    async fn status_probe_tells_a_machine_without_hardware_from_a_build_without_a_backend() {
+        let unsupported = |reason| CapabilityProbeResult::ConfirmedUnsupported {
+            reason,
+            detail: "nothing answers".to_owned(),
+            remedy: None,
+        };
+        for (reason, cause) in [
+            (
+                UnsupportedReason::NoHardware,
+                HardwareCause::NoHardware("nothing answers".to_owned()),
+            ),
+            (UnsupportedReason::NoBackend, HardwareCause::NoBackend),
+        ] {
+            let fixture = Fixture::new();
+            fixture
+                .hardware
+                .set_probe(HardwareProbe::Unavailable(cause.clone()));
+            fixture.hardware.set_hybrid_probe(Some(unsupported(reason)));
+            let probe = fixture
+                .admin(false, true)
+                .status(true)
+                .await
+                .unwrap()
+                .hardware_probe
+                .unwrap();
+            assert_eq!(probe.outcome, HardwareProbeOutcome::Unavailable);
+            assert_eq!(probe.cause, Some(cause.told()));
+            assert_eq!(probe.remediation.as_deref(), Some(cause.remediation()));
+            assert!(!fixture.path().join("server-identity-policy.json").exists());
+        }
     }
 
     #[tokio::test]

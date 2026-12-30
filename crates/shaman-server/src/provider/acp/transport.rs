@@ -215,6 +215,20 @@ impl TransportState {
         )
     }
 
+    /// Has the request `id` wait among `pending`, answering whether it does: none does once the
+    /// Turn is being cancelled. Asked under the lock those waiting are taken under, so a request
+    /// made as the cancel begins is either among them or refused here.
+    fn waits(&self, pending: &StdMutex<Vec<Value>>, id: &Value) -> bool {
+        let mut pending = pending
+            .lock()
+            .expect("ACP pending request ID lock is not poisoned");
+        let waits = !self.cancelling.load(Ordering::Acquire);
+        if waits {
+            pending.push(id.clone());
+        }
+        waits
+    }
+
     fn take_permission(&self, request_id: &Value) -> Option<Value> {
         take_pending_id(&self.permissions, request_id)
     }
@@ -540,10 +554,23 @@ impl AcpTransport {
         let _ = self.channel.state.selection.set(observer);
     }
 
-    /// Answers every `session/request_permission` still waiting `cancelled`.
-    pub(super) async fn cancel_permissions(&self) {
-        for request_id in self.channel.state.take_permissions() {
+    /// Takes every request still waiting on the user, for [`Self::answer_cancelled`] to answer.
+    /// Nothing else answers or forgets them from here, a Turn that ends meanwhile included.
+    pub(super) fn take_waiting(&self) -> WaitingRequests {
+        WaitingRequests {
+            permissions: self.channel.state.take_permissions(),
+            elicitations: self.channel.state.take_elicitations(),
+        }
+    }
+
+    /// Answers every `session/request_permission` of `waiting` `cancelled`, and every
+    /// `elicitation/create` `cancel`.
+    pub(super) async fn answer_cancelled(&self, waiting: WaitingRequests) {
+        for request_id in waiting.permissions {
             self.channel.answer_permission_cancelled(&request_id).await;
+        }
+        for request_id in waiting.elicitations {
+            self.channel.answer_elicitation_cancelled(&request_id).await;
         }
     }
 
@@ -587,13 +614,6 @@ impl AcpTransport {
         Ok(true)
     }
 
-    /// Answers every `elicitation/create` still waiting `cancel`.
-    pub(super) async fn cancel_elicitations(&self) {
-        for request_id in self.channel.state.take_elicitations() {
-            self.channel.answer_elicitation_cancelled(&request_id).await;
-        }
-    }
-
     /// Drops any `elicitation/create` IDs left unanswered once their Turn's events have been
     /// processed in order.
     pub(super) fn forget_elicitations(&self) {
@@ -619,6 +639,12 @@ impl AcpTransport {
         close_transport(&self.channel.state);
         self.channel.close_stdin().await;
     }
+}
+
+/// The IDs of requests the Provider made that wait on the user, taken to be answered.
+pub(super) struct WaitingRequests {
+    permissions: Vec<Value>,
+    elicitations: Vec<Value>,
 }
 
 /// Fails every request still out with `error`.
@@ -768,15 +794,10 @@ async fn serve_request(
                     )
                     .await;
             };
-            if state.cancelling.load(Ordering::Acquire) {
+            if !state.waits(&state.permissions, &id) {
                 channel.answer_permission_cancelled(&id).await;
                 return Ok(());
             }
-            state
-                .permissions
-                .lock()
-                .expect("ACP permission lock is not poisoned")
-                .push(id.clone());
             let _ = state.incoming.send(AcpIncoming::PermissionRequested {
                 request_id: id,
                 params,
@@ -810,15 +831,10 @@ async fn serve_request(
                     )
                     .await;
             }
-            if state.cancelling.load(Ordering::Acquire) {
+            if !state.waits(&state.elicitations, &id) {
                 channel.answer_elicitation_cancelled(&id).await;
                 return Ok(());
             }
-            state
-                .elicitations
-                .lock()
-                .expect("ACP elicitation lock is not poisoned")
-                .push(id.clone());
             let _ = state.incoming.send(AcpIncoming::ElicitationRequested {
                 request_id: id,
                 params,

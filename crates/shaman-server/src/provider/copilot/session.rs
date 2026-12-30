@@ -1289,10 +1289,11 @@ impl ProviderSession for CopilotSession {
         &self,
         id: crate::protocol::QuestionnaireId,
         submission: crate::protocol::QuestionnaireSubmission,
-    ) -> ProviderFuture<'_, ()> {
+    ) -> ProviderFuture<'_, crate::provider::ProviderQuestionnaireDelivery> {
         Box::pin(async move {
             self.require_running_turn("answer")?;
-            self.questionnaires.submit(id, submission)
+            self.questionnaires.submit(id, submission)?;
+            Ok(crate::provider::ProviderQuestionnaireDelivery::complete())
         })
     }
 
