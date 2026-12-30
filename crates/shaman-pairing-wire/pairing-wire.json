@@ -1,5 +1,5 @@
 {
-  "protocol_version": 187,
+  "protocol_version": 188,
   "protocol_floor": 151,
   "headers": {
     "accept-encoding": {
@@ -16538,6 +16538,24 @@
         {
           "type": "object",
           "properties": {
+            "running_subagents": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "session_running_subagents_changed"
+            }
+          },
+          "required": [
+            "type",
+            "running_subagents"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "waiting_on_subagents": {
               "type": [
                 "string",
@@ -18359,6 +18377,11 @@
             "$ref": "#/$defs/WatchSummary"
           },
           "default": []
+        },
+        "running_subagents": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
         },
         "attachments": {
           "type": "array",
@@ -21971,6 +21994,9 @@
         "kind": {
           "$ref": "#/$defs/WatchKind",
           "default": "provider"
+        },
+        "subagent": {
+          "type": "boolean"
         }
       },
       "required": [

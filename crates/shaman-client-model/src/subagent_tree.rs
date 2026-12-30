@@ -13,8 +13,8 @@ use std::{
 };
 
 use shaman_protocol::{
-    Activity, ActivityStatus, Origin, ProviderId, SessionId, SessionReference, SessionSnapshot,
-    SubagentTreeChange, SubagentTreeEntry, SubagentTreeSnapshot, SubagentTreeTopLevel,
+    Activity, Origin, ProviderId, SessionId, SessionReference, SessionSnapshot, SubagentTreeChange,
+    SubagentTreeEntry, SubagentTreeSnapshot, SubagentTreeTopLevel,
 };
 
 use crate::{
@@ -492,15 +492,43 @@ impl SubagentTreeReading {
     pub fn working_count(&self) -> usize {
         self.depth_first()
             .iter()
-            .filter(|entry| !entry.node.unanswered && entry.node.status == ActivityStatus::Active)
+            .filter(|entry| entry.node.is_working())
             .count()
     }
 
-    /// The Sessions whose branch holds work still going: every working
+    /// How many entries, at any depth, are Monitoring now.
+    pub fn monitoring_count(&self) -> usize {
+        self.depth_first()
+            .iter()
+            .filter(|entry| entry.node.is_monitoring())
+            .count()
+    }
+
+    /// What a header counting the tree's entries says beside the count of
+    /// those running: "3 active, 1 monitoring", naming neither where there
+    /// are none of it, and nothing where nothing runs.
+    pub fn running_words(&self) -> Option<String> {
+        let said = [
+            (self.working_count(), "active"),
+            (self.monitoring_count(), "monitoring"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, word)| format!("{count} {word}"))
+        .collect::<Vec<_>>();
+        (!said.is_empty()).then(|| said.join(", "))
+    }
+
+    /// The Sessions whose branch holds work still going.
+    fn live_branches(&self) -> HashSet<EntryKey<'_>> {
+        self.branches_with(SubagentTreeEntry::is_working)
+    }
+
+    /// The Sessions whose branch holds an entry `going` says is: every such
     /// Subagent, and each Session above it — each known by its Origin and
     /// identity, so one of a Remote's never lends its work to one of this
     /// Server's sharing its identity.
-    fn live_branches(&self) -> HashSet<EntryKey<'_>> {
+    fn branches_with(&self, going: fn(&SubagentTreeEntry) -> bool) -> HashSet<EntryKey<'_>> {
         let parents = self
             .tree
             .subagents
@@ -509,8 +537,7 @@ impl SubagentTreeReading {
             .collect::<HashMap<_, _>>();
         let mut live = HashSet::new();
         for entry in &self.tree.subagents {
-            // What is not read now is no work going.
-            if entry.unanswered || entry.status != ActivityStatus::Active {
+            if !going(entry) {
                 continue;
             }
             // A Session already marked had the Sessions above it marked with
@@ -529,11 +556,12 @@ impl SubagentTreeReading {
     /// Every entry beneath the top-level Session depth-first: each Subagent
     /// after the Session that spawned it, its own descendants after it. Among
     /// sibling Subagents, a branch with work still going anywhere in it comes
-    /// before the settled ones, and within each the most recently spawned
-    /// comes first. A Subagent whose spawner the tree does not reach stands
-    /// for nothing here.
+    /// first, then one with a Subagent Monitoring, then the settled ones, and
+    /// within each the most recently spawned comes first. A Subagent whose
+    /// spawner the tree does not reach stands for nothing here.
     pub fn depth_first(&self) -> Vec<TreeEntry<'_>> {
         let live = self.live_branches();
+        let monitoring = self.branches_with(SubagentTreeEntry::is_monitoring);
         let mut children: HashMap<EntryKey<'_>, Vec<&SubagentTreeEntry>> = HashMap::new();
         for entry in &self.tree.subagents {
             children
@@ -545,6 +573,7 @@ impl SubagentTreeReading {
             siblings.sort_by_key(|entry| {
                 (
                     std::cmp::Reverse(live.contains(&key_of(entry))),
+                    std::cmp::Reverse(monitoring.contains(&key_of(entry))),
                     std::cmp::Reverse(entry.spawn_order),
                 )
             });
@@ -628,7 +657,7 @@ impl SubagentTreeReading {
                 if !live.contains(&key) || !visited.insert(key) {
                     continue;
                 }
-                if !entry.unanswered && entry.status == ActivityStatus::Active {
+                if entry.is_working() {
                     out.push(entry);
                 } else {
                     collect_working_subagents(key, children, live, visited, out);
@@ -1154,7 +1183,7 @@ fn snapshot_provider(snapshot: &SessionSnapshot) -> Option<ProviderId> {
 mod tests {
     use std::path::PathBuf;
 
-    use shaman_protocol::SubagentTreeRevision;
+    use shaman_protocol::{ActivityStatus, SubagentTreeRevision};
 
     use super::*;
     use crate::{
@@ -1364,6 +1393,68 @@ mod tests {
             .map(|item| (item.reference.clone(), item.depth()))
             .collect::<Vec<_>>();
         assert_eq!(working, vec![(studio(r), 0), (studio(c), 1)]);
+    }
+
+    #[test]
+    fn branches_monitoring_stand_between_those_working_and_those_settled() {
+        let root = SessionId::new();
+        let entry = |spawn_order, parent, status, monitoring: bool| SubagentTreeEntry {
+            monitoring_since: monitoring.then_some(shaman_protocol::SessionTimestamp(1)),
+            ..subagent(
+                SessionId::new(),
+                parent,
+                spawn_order,
+                "Explore",
+                "Look",
+                status,
+            )
+        };
+        let working = entry(0, root, ActivityStatus::Active, false);
+        // Settled itself, over one of its own that Monitors.
+        let above = entry(1, root, ActivityStatus::Completed, false);
+        let beneath = entry(0, above.session_id, ActivityStatus::Completed, true);
+        let failed = entry(2, root, ActivityStatus::Failed, true);
+        let settled = entry(3, root, ActivityStatus::Completed, false);
+        // Not read now, so nothing of it is known to run.
+        let mut unanswered = entry(4, root, ActivityStatus::Completed, true);
+        unanswered.unanswered = true;
+        let expected = [&working, &failed, &above, &beneath, &unanswered, &settled]
+            .map(|entry| entry.session_id);
+        let reading = |subagents| {
+            SubagentTreeReading::new(
+                Origin::Local,
+                SubagentTreeSnapshot {
+                    revision: SubagentTreeRevision::INITIAL,
+                    top_level: top(root, "Main work"),
+                    subagents,
+                },
+            )
+        };
+
+        let tree = reading(vec![
+            working.clone(),
+            above,
+            beneath.clone(),
+            failed,
+            settled.clone(),
+            unanswered,
+        ]);
+        assert_eq!(
+            tree.depth_first()
+                .iter()
+                .map(|entry| entry.node.session_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            tree.running_words().as_deref(),
+            Some("1 active, 2 monitoring")
+        );
+        assert_eq!(
+            reading(vec![working]).running_words().as_deref(),
+            Some("1 active")
+        );
+        assert_eq!(reading(vec![settled]).running_words(), None);
     }
 
     #[test]

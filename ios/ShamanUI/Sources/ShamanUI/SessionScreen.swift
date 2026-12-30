@@ -814,8 +814,7 @@ private struct BarView: View {
   var body: some View {
     let tint: Color =
       switch bar.kind {
-      case .working: .blue
-      case .monitoring: .teal
+      case .working, .monitoring: .blue
       case .waiting: .orange
       }
     HStack(spacing: 8) {

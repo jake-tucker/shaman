@@ -109,6 +109,7 @@ impl SessionStoreState {
                 SessionChange::SessionWorkingChanged { .. }
                     | SessionChange::SessionMonitoringChanged { .. }
                     | SessionChange::SessionWatchesChanged { .. }
+                    | SessionChange::SessionRunningSubagentsChanged { .. }
                     | SessionChange::SessionWaitingOnSubagentsChanged { .. }
             )
         });
@@ -368,7 +369,8 @@ impl SessionStoreState {
     /// settling commits nothing, so the Watch table calls it directly. The
     /// Watches live below each Session ride the same revision as its
     /// Monitoring reading, so a reader told the Session is Monitoring is told
-    /// what it is waiting on at once. Whatever it re-derives then re-derives
+    /// what it is waiting on at once, and so does how many Subagents below it
+    /// run. Whatever it re-derives then re-derives
     /// what is pending of a scheduled Compaction in the same line
     /// ([`Self::reconcile_pending_compactions`]), since work in a tree holds
     /// one back.
@@ -376,7 +378,9 @@ impl SessionStoreState {
         let ancestry = self.ancestry(session_id);
         for current in &ancestry.sessions {
             let reading = self.subtree_liveness(*current);
-            let watches = self.subtree_watches(*current);
+            let subtree = self.subtree(*current);
+            let watches = self.subtree_watches(&subtree);
+            let running_subagents = self.running_subagents(&subtree);
             let Some(record) = self.sessions.get_mut(current) else {
                 continue;
             };
@@ -396,6 +400,9 @@ impl SessionStoreState {
             }
             if record.snapshot.watches != watches {
                 changes.push(SessionChange::SessionWatchesChanged { watches });
+            }
+            if record.snapshot.running_subagents != running_subagents {
+                changes.push(SessionChange::SessionRunningSubagentsChanged { running_subagents });
             }
             if changes.is_empty() {
                 continue;
@@ -611,6 +618,38 @@ impl SessionStoreState {
             working_since,
             monitoring_since,
         }
+    }
+
+    /// How many Subagents below the Session heading `subtree` run, as their
+    /// entries in its tree say it: each whose own work goes on, and each whose
+    /// Session is Monitoring, those on Remotes as they last stood. Read with
+    /// every Session below already re-derived, as a derivation climbing the
+    /// tree leaves them.
+    fn running_subagents(&self, subtree: &[SessionId]) -> usize {
+        let local = subtree
+            .iter()
+            .skip(1)
+            .filter(|current| {
+                self.sessions.get(current).is_some_and(|record| {
+                    let snapshot = &record.snapshot;
+                    if snapshot.session.monitoring_since.is_some() {
+                        return true;
+                    }
+                    if self.is_deferred(**current) {
+                        return false;
+                    }
+                    // One just spawned works before its first Turn begins.
+                    if snapshot.turns.is_empty() {
+                        return snapshot.session.working_since.is_some();
+                    }
+                    snapshot
+                        .turns
+                        .iter()
+                        .any(|turn| turn.status == TurnStatus::Active)
+                })
+            })
+            .count();
+        local + self.running_remote_subagents(subtree)
     }
 
     /// The last uninterrupted live-work interval across the subtree, as when

@@ -104,6 +104,7 @@ mod tests {
             description: "waiting".into(),
             started_at: crate::protocol::SessionTimestamp(1),
             kind,
+            subagent: false,
         };
         assert!(!any_ends_with_its_provider(&[
             watch(WatchKind::PullRequest),

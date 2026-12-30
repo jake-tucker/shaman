@@ -72,6 +72,7 @@ fn session_snapshot(workspace: &std::path::Path, sections: usize) -> SessionSnap
         pending_approvals_revision: shaman_protocol::SessionRevision(0),
         watches: Vec::new(),
         waiting_on_subagents: None,
+        running_subagents: 0,
         current_model: None,
         subagent_usage: None,
         total_cost: None,

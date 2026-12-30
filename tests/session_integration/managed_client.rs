@@ -1057,6 +1057,7 @@ fn failed_session_snapshot(session_id: SessionId, workspace: &std::path::Path) -
         pending_approvals_revision: shaman::protocol::SessionRevision(0),
         watches: Vec::new(),
         waiting_on_subagents: None,
+        running_subagents: 0,
         current_model: None,
         subagent_usage: None,
         total_cost: None,

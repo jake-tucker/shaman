@@ -232,6 +232,7 @@ impl WorkflowWatch {
     pub(super) fn holding(&self) -> Option<WatchSummary> {
         (!self.ended).then(|| WatchSummary {
             kind: WatchKind::WorkflowRun,
+            subagent: false,
             description: format!(
                 "Watching {} · {}",
                 self.summary.description, self.summary.status

@@ -1095,6 +1095,13 @@ async fn a_settled_subagents_watch_reads_monitoring_on_its_entry_and_the_top_lev
         "a working Subagent is not Monitoring"
     );
 
+    assert_eq!(
+        read_session(&descriptor, fixture.session_id)
+            .await
+            .running_subagents,
+        1,
+        "a working Subagent is counted while its parent works"
+    );
     settle(provider, None, "task-1", ProviderSubagentStatus::Completed).await;
     provider
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
@@ -1133,6 +1140,13 @@ async fn a_settled_subagents_watch_reads_monitoring_on_its_entry_and_the_top_lev
             .monitoring_since,
         "the top-level entry's Monitoring reads what its Sidebar row reads"
     );
+    let waiting = read_session(&descriptor, fixture.session_id).await;
+    assert_eq!(waiting.running_subagents, 1, "one Monitoring is counted");
+    assert!(
+        waiting.monitors_only_subagents(),
+        "its only Watch is its Subagent's: {:?}",
+        waiting.watches
+    );
     let (reopened, _) = open_tree(&descriptor, fixture.session_id).await;
     assert_eq!(
         named(&reopened.subagents, "Explore").monitoring_since,
@@ -1160,6 +1174,8 @@ async fn a_settled_subagents_watch_reads_monitoring_on_its_entry_and_the_top_lev
             .any(|change| monitoring_in(change, None) == Some(None)),
         "the Watch settling ends the top level's Monitoring and the entry's alike: {idle:?}"
     );
+    let idle = read_session(&descriptor, fixture.session_id).await;
+    assert_eq!(idle.running_subagents, 0, "nothing below it runs any more");
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
 }

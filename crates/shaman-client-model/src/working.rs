@@ -7,7 +7,7 @@ use std::borrow::Cow;
 
 use shaman_protocol::{
     Activity, ModelId, ProviderId, SessionSnapshot, SessionStatus, SessionTimestamp, TurnStatus,
-    WatchSummary,
+    WatchSummary, counted_subagents, waiting_for_subagents,
 };
 
 use crate::submission::{ClaimState, ProvisionalSession, ProvisionalSessionPhase};
@@ -17,10 +17,18 @@ use crate::submission::{ClaimState, ProvisionalSession, ProvisionalSessionPhase}
 pub enum WorkingState {
     CreatingWorktree,
     Working,
-    /// Working spent on Subagents rather than the Agent's own work: its Turn
-    /// has settled with Subagents still working, or the Turn's only work is
-    /// the Agent waiting on them through the Broker.
-    WaitingForSubagents,
+    /// Waiting on Subagents rather than the Agent's own work: its Turn has
+    /// settled with Subagents still working, the Turn's only work is the
+    /// Agent waiting on them through the Broker, or nothing works and every
+    /// Watch still holding is a Subagent's.
+    WaitingForSubagents {
+        /// How many Subagents, at any depth, work or are Monitoring; none
+        /// where the Session's Server counts none.
+        count: usize,
+        /// Whether nothing works, so that the Session is Monitoring and
+        /// interrupting it stops its Subagents' Watches.
+        monitoring: bool,
+    },
     /// Nothing is Working, but Watches the Agent left running may still wake
     /// it (ADR 0030). Interrupting stops them rather than any Turn.
     Monitoring,
@@ -35,15 +43,28 @@ pub enum WorkingState {
 
 impl WorkingState {
     /// What the indicator says first.
-    pub const fn label(self) -> &'static str {
-        match self {
+    pub fn label(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::CreatingWorktree => "Creating worktree",
             Self::Working => "Working",
-            Self::WaitingForSubagents => "Waiting for subagents",
+            Self::WaitingForSubagents { count, .. } => return waiting_for_subagents(count),
             Self::Monitoring => "Monitoring",
             Self::WaitingToMove => "Waiting to move",
             Self::Moving => "Moving session",
-        }
+        })
+    }
+
+    /// Whether the Session is only Monitoring, so that interrupting it stops
+    /// Watches and nothing else.
+    pub const fn stops_watches(self) -> bool {
+        matches!(
+            self,
+            Self::Monitoring
+                | Self::WaitingForSubagents {
+                    monitoring: true,
+                    ..
+                }
+        )
     }
 }
 
@@ -71,7 +92,8 @@ pub struct WorkingIndicator {
 impl WorkingIndicator {
     /// What `snapshot`'s Working Indicator says, where it has one: Working,
     /// or waiting on Subagents, while its Session works; Monitoring while
-    /// only its Watches are left; while `moving`, as this Client has asked
+    /// only its Watches are left, or waiting on Subagents where every one of
+    /// those is a Subagent's; while `moving`, as this Client has asked
     /// its Server to Move it and heard nothing back, Moving; and while a Move
     /// it asked for waits on the work under way, Waiting to move.
     pub fn of(snapshot: &SessionSnapshot, moving: bool) -> Option<Self> {
@@ -84,11 +106,22 @@ impl WorkingIndicator {
             {
                 WorkingState::Working
             } else {
-                WorkingState::WaitingForSubagents
+                WorkingState::WaitingForSubagents {
+                    count: snapshot.running_subagents,
+                    monitoring: false,
+                }
             };
             (state, Some(since))
         } else if let Some(since) = snapshot.monitoring_since() {
-            (WorkingState::Monitoring, Some(since))
+            let state = if snapshot.monitors_only_subagents() {
+                WorkingState::WaitingForSubagents {
+                    count: snapshot.running_subagents,
+                    monitoring: true,
+                }
+            } else {
+                WorkingState::Monitoring
+            };
+            (state, Some(since))
         } else if moving {
             (WorkingState::Moving, None)
         } else if snapshot.session.pending_move.is_some() {
@@ -103,7 +136,7 @@ impl WorkingIndicator {
             state,
             since,
             watching: (state == WorkingState::Monitoring)
-                .then(|| watching_subject(&snapshot.watches))
+                .then(|| monitored_subject(snapshot))
                 .flatten(),
             model,
             stilled_remote: None,
@@ -152,7 +185,7 @@ impl WorkingIndicator {
     /// woven before `"when <remote> last answered"`) while stilled.
     pub fn label(&self) -> Cow<'static, str> {
         match &self.stilled_remote {
-            None => Cow::Borrowed(self.state.label()),
+            None => self.state.label(),
             Some(remote) => Cow::Owned(stilled_label(self.state, self.watching.as_deref(), remote)),
         }
     }
@@ -211,6 +244,25 @@ pub fn model_named(model: &ModelId) -> &str {
         "auto" => "Auto",
         id => id,
     }
+}
+
+/// What a Session Monitoring for a Watch of its own waits on: its own Watches,
+/// as [`watching_subject`] names them, then how many Subagents run beneath it,
+/// where any do.
+pub fn monitored_subject(snapshot: &SessionSnapshot) -> Option<String> {
+    let own = snapshot
+        .watches
+        .iter()
+        .filter(|watch| !watch.subagent)
+        .cloned()
+        .collect::<Vec<_>>();
+    let subagents =
+        (snapshot.running_subagents > 0).then(|| counted_subagents(snapshot.running_subagents));
+    let said = watching_subject(&own)
+        .into_iter()
+        .chain(subagents)
+        .collect::<Vec<_>>();
+    (!said.is_empty()).then(|| said.join(" · "))
 }
 
 /// How the Working Indicator names what a Monitoring Session waits on: its one
@@ -331,7 +383,7 @@ mod tests {
         let moving = WorkingIndicator::of(&snapshot, true).expect("moving");
         assert_eq!(
             (moving.state.label(), moving.since, moving.working_model()),
-            ("Moving session", None, None)
+            (Cow::Borrowed("Moving session"), None, None)
         );
     }
 
@@ -390,10 +442,56 @@ mod tests {
         subagents.session.status = SessionStatus::Idle;
         subagents.session.working_since = Some(SessionTimestamp(5_000));
         let waiting = WorkingIndicator::of(&subagents, false).expect("waiting for subagents");
-        assert_eq!(waiting.state, WorkingState::WaitingForSubagents);
         assert_eq!(waiting.state.label(), "Waiting for subagents");
+        assert!(!waiting.state.stops_watches());
         assert_eq!(waiting.since, Some(SessionTimestamp(5_000)));
         assert_eq!(waiting.working_model(), None);
+        // Its Server counting them, it says for how many.
+        subagents.running_subagents = 3;
+        let waiting = WorkingIndicator::of(&subagents, false).expect("waiting for subagents");
+        assert_eq!(waiting.state.label(), "Waiting for 3 subagents");
+        assert_eq!(waiting.watching, None);
+    }
+
+    #[test]
+    fn a_session_monitoring_only_for_its_subagents_waits_for_them_and_stops_their_watches() {
+        let watch = |description: &str, subagent| WatchSummary {
+            description: description.to_owned(),
+            started_at: SessionTimestamp(5_000),
+            kind: shaman_protocol::WatchKind::Provider,
+            subagent,
+        };
+        let mut snapshot = fixtures::snapshot();
+        snapshot.session.status = SessionStatus::Idle;
+        snapshot.session.monitoring_since = Some(SessionTimestamp(5_000));
+        snapshot.running_subagents = 1;
+        let says = |snapshot: &SessionSnapshot| {
+            let indicator = WorkingIndicator::of(snapshot, false).expect("monitoring");
+            assert_eq!(indicator.since, Some(SessionTimestamp(5_000)));
+            assert!(indicator.state.stops_watches());
+            (
+                indicator.state.label().into_owned(),
+                indicator.watching.clone(),
+            )
+        };
+
+        // A Subagent on a Remote brings none of its Watches with it.
+        let waiting = ("Waiting for 1 subagent".to_owned(), None);
+        assert_eq!(says(&snapshot), waiting);
+        snapshot.watches = vec![watch("tail the log", true)];
+        assert_eq!(says(&snapshot), waiting);
+
+        // A Watch of its own is what it is Monitoring, the Subagents beside it.
+        snapshot.watches.push(watch("Linux build", false));
+        let monitoring = |subject: &str| ("Monitoring".to_owned(), Some(subject.to_owned()));
+        assert_eq!(says(&snapshot), monitoring("Linux build · 1 subagent"));
+        snapshot.watches.push(watch("Windows build", false));
+        assert_eq!(says(&snapshot), monitoring("2 watches · 1 subagent"));
+
+        // A Server that counts no Subagents leaves it as its Watches say.
+        snapshot.running_subagents = 0;
+        snapshot.watches = vec![watch("Linux build", false)];
+        assert_eq!(says(&snapshot), monitoring("Linux build"));
     }
 
     #[test]
@@ -426,6 +524,7 @@ mod tests {
                 description: format!("watch {index}"),
                 started_at: SessionTimestamp(5_000),
                 kind: shaman_protocol::WatchKind::Provider,
+                subagent: false,
             })
             .collect();
         let stilled = WorkingIndicator::of(&snapshot, false)
@@ -444,6 +543,7 @@ mod tests {
             description: "python3 - <<'EOF'\n  print(1)\nEOF".to_owned(),
             started_at: SessionTimestamp(5_000),
             kind: shaman_protocol::WatchKind::Provider,
+            subagent: false,
         }];
         assert_eq!(
             watching_subject(&watches).as_deref(),

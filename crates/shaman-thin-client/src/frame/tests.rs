@@ -4,9 +4,9 @@
 //! behind "Review". A real Serving Server is read in `shaman-served-tests`'s `tests/thin_client/session.rs`.
 
 use shaman_protocol::{
-    Activity, ActivityId, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, Prompt,
-    PromptOrder, SessionId, SessionStatus, SkillId, SkillInvocation, TextSpan, TranscriptItem,
-    Turn, TurnStatus, WorkspacePaths,
+    Activity, ActivityId, ActivityStatus, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject,
+    Prompt, PromptOrder, SessionId, SessionStatus, SkillId, SkillInvocation, TextSpan,
+    TranscriptItem, Turn, TurnStatus, WatchSummary, WorkspacePaths,
 };
 
 use shaman_client_model::remote_access::RemoteAccess;
@@ -435,6 +435,7 @@ fn a_monitoring_session_names_its_watch_or_counts_them() {
         description: "the nightly backup".to_owned(),
         started_at: SessionTimestamp(30_000),
         kind: shaman_protocol::WatchKind::Provider,
+        subagent: false,
     }];
     let bar = framed(&monitoring, &Local::default(), false)
         .bar
@@ -449,6 +450,7 @@ fn a_monitoring_session_names_its_watch_or_counts_them() {
         description: "the deploy".to_owned(),
         started_at: SessionTimestamp(31_000),
         kind: shaman_protocol::WatchKind::Provider,
+        subagent: false,
     });
     assert_eq!(
         framed(&monitoring, &Local::default(), false)
@@ -457,6 +459,25 @@ fn a_monitoring_session_names_its_watch_or_counts_them() {
             .as_deref(),
         Some("2 watches")
     );
+
+    // Where the Watches left are its Subagents', it waits for those, and Stop
+    // still stops what holds it.
+    monitoring.running_subagents = 1;
+    assert_eq!(
+        framed(&monitoring, &Local::default(), false)
+            .bar
+            .and_then(|bar| bar.watching)
+            .as_deref(),
+        Some("2 watches · 1 subagent")
+    );
+    monitoring.watches.clear();
+    let bar = framed(&monitoring, &Local::default(), false)
+        .bar
+        .expect("a bar");
+    assert_eq!(bar.kind, BarKind::Monitoring);
+    assert_eq!(bar.words, "Waiting for 1 subagent");
+    assert_eq!(bar.watching, None);
+    assert_eq!(bar.stop.as_deref(), Some("Stop"));
 }
 
 #[test]
@@ -775,29 +796,31 @@ fn subagent_row(name: &str, status: ActivityStatus) -> Activity {
 }
 
 #[test]
-fn after_a_turn_settles_with_subagents_working_the_bar_names_what_it_waits_on() {
+fn after_a_turn_settles_with_subagents_working_the_bar_counts_those_it_waits_for() {
     let mut waiting = working();
     waiting.session.status = SessionStatus::Idle;
     waiting.activities = vec![
         subagent_row("Explorer", ActivityStatus::Active),
         subagent_row("Writer", ActivityStatus::Completed),
     ];
+    waiting.running_subagents = 1;
     let bar = framed(&waiting, &Local::default(), false)
         .bar
         .expect("a bar");
-    assert_eq!(bar.words, "Waiting on Explorer");
+    assert_eq!(bar.words, "Waiting for 1 subagent");
     assert_eq!(bar.kind, BarKind::Working);
     assert_eq!(bar.stop.as_deref(), Some("Stop"), "Stop there stops them");
 
     waiting
         .activities
         .push(subagent_row("Reviewer", ActivityStatus::Active));
+    waiting.running_subagents = 2;
     assert_eq!(
         framed(&waiting, &Local::default(), false)
             .bar
             .map(|bar| bar.words)
             .as_deref(),
-        Some("Waiting on 2 subagents")
+        Some("Waiting for 2 subagents")
     );
 
     // While its Turn works of its own, it is Working.

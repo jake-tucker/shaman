@@ -6,9 +6,10 @@
 //! comes back, its Reports with it, once the Remote answers again.
 
 use shaman::protocol::{Approval, ApprovalId, ApprovalSubject, SubagentInterventions};
-use shaman::provider::ProviderWatchId;
+use shaman::provider::{ProviderWatchId, ProviderWatchOutcome};
 
 use super::*;
+use crate::session_integration::subagent_tree::open_tree;
 
 /// An Approval to run the project's tests.
 pub(super) fn approval() -> Approval {
@@ -165,10 +166,10 @@ async fn a_stretch_settling_while_the_remote_is_not_heard_is_reported_once_it_an
 }
 
 #[tokio::test]
-async fn a_watch_left_running_on_the_remote_has_the_parent_monitoring_once_nothing_works() {
+async fn a_watch_left_running_on_the_remote_has_the_parent_monitoring_until_it_is_interrupted() {
     let mut paired = PairedServers::start("remote-delegation-monitoring", timings()).await;
     let mut delegating = delegating(&mut paired.peer).await;
-    let (_session_id, provider) = working_remote(&mut paired, &mut delegating).await;
+    let (session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
     provider
         .emit_and_wait_until_observed(ProviderEvent::WatchStarted {
             watch_id: ProviderWatchId::new("logs"),
@@ -198,6 +199,57 @@ async fn a_watch_left_running_on_the_remote_has_the_parent_monitoring_once_nothi
     )
     .await;
     assert_eq!(parent.session.working_since, None);
+    assert_eq!(
+        parent.running_subagents, 1,
+        "the Subagent Monitoring on the Remote is counted, though its Watch is not listed here"
+    );
+    assert!(
+        parent.monitors_only_subagents(),
+        "nothing of its own holds it: {:?}",
+        parent.watches
+    );
+
+    // Interrupting the parent stops the Watch on the Remote, which owed it no
+    // more work.
+    let interrupt = format!("/v1/sessions/{}/interrupt", delegating.caller);
+    let (interrupted, ()) = tokio::join!(paired.peer.ask(Method::POST, &interrupt, None), async {
+        let stop = timeout(PROGRESS_DEADLINE, provider.next_watches_stop())
+            .await
+            .expect("the Watch stop reaches the Provider on the Remote");
+        assert_eq!(stop.watches(), ["logs"]);
+        stop.succeed();
+    },);
+    assert!(interrupted.status().is_success());
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::WatchSettled {
+            watch_id: ProviderWatchId::new("logs"),
+            outcome: ProviderWatchOutcome::Stopped,
+            summary: None,
+            woke_agent: false,
+        })
+        .await;
+    let idle = read_until(
+        &paired.peer,
+        delegating.caller,
+        "the parent waits on nothing once the Watch is stopped",
+        |snapshot| snapshot.session.monitoring_since.is_none(),
+    )
+    .await;
+    assert_eq!(idle.running_subagents, 0);
+    assert_eq!(
+        latest_row_status(&idle, session_id).map(|(status, _)| status),
+        Some(ActivityStatus::Completed),
+        "only its Watch was stopped, so its row keeps its outcome"
+    );
+    let (tree, _updates) = open_tree(&paired.peer.descriptor(), delegating.caller).await;
+    assert_eq!(
+        tree.subagents
+            .iter()
+            .find(|entry| entry.session_id == session_id)
+            .map(|entry| entry.status),
+        Some(ActivityStatus::Completed),
+        "and so does its entry"
+    );
     paired.shutdown().await;
 }
 

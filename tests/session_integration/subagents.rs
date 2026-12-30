@@ -284,9 +284,13 @@ async fn subagent_attributed_content_fills_the_child_session_and_never_the_paren
         &fixture.client,
         fixture.server.descriptor(),
         fixture.session_id,
-        SessionRevision(4),
+        SessionRevision(5),
     )
     .await;
+    assert_eq!(
+        parent.running_subagents, 1,
+        "spawning it commits its row, then that it runs"
+    );
     let Activity::Subagent {
         session_id: child_id,
         ..
@@ -339,12 +343,12 @@ async fn subagent_attributed_content_fills_the_child_session_and_never_the_paren
         &fixture.client,
         fixture.server.descriptor(),
         fixture.session_id,
-        SessionRevision(4),
+        SessionRevision(5),
     )
     .await;
     assert_eq!(
         parent.revision,
-        SessionRevision(4),
+        SessionRevision(5),
         "nothing of the Subagent's work commits to the parent"
     );
     assert_eq!(parent.messages.len(), 1, "only the user's own Prompt");

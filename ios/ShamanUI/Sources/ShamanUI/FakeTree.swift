@@ -413,6 +413,14 @@
       member.working != nil && stopped(member) == nil
     }
 
+    private func monitoring(_ member: Member) -> Bool {
+      member.monitoring && stopped(member) == nil
+    }
+
+    private var monitoringCount: Int {
+      shown.filter(monitoring).count
+    }
+
     private var workingCount: Int {
       // Lights works in the attic, where it spans Servers.
       shown.filter(working).count + (spansServers ? 1 : 0)
@@ -450,9 +458,12 @@
         let stoppedAfter = stopped(member)
         let working = member.working != nil && stoppedAfter == nil
         let (marker, worked): (Tone, String?) =
-          if let stoppedAfter { (.stopped, stoppedAfter) } else if let settled = member.settled {
+          if monitoring(member) {
+            (.running, nil)
+          } else if let settled = member.settled {
+            // Stopping one that is only Monitoring stops its Watches, and leaves the outcome it settled with.
             settled
-          } else { (.running, nil) }
+          } else if let stoppedAfter { (.stopped, stoppedAfter) } else { (.running, nil) }
         let outcome = marker == .failed ? "Failed" : marker == .stopped ? "Stopped" : nil
         // One waiting on the reader says what it waits on in place of its time.
         let needs = needs(member.session).map { "Needs \($0)" }
@@ -462,13 +473,20 @@
           line: ([name(member), member.model] + [outcome].compactMap { $0 }).joined(separator: " · "),
           providerGlyph: nil, note: nil,
           dimmed: false,
-          trailing: needs ?? (working ? nil : member.monitoring ? "monitoring" : worked), needsYou: needs != nil,
-          since: member.working.flatMap { working && needs == nil ? opened.addingTimeInterval(-$0) : nil },
-          open: open == member.session, stop: working && member.stoppable ? "Stop" : nil)
+          trailing: needs ?? (monitoring(member) ? "Monitoring" : worked), needsYou: needs != nil,
+          since: needs != nil
+            ? nil
+            : monitoring(member)
+              ? opened.addingTimeInterval(-60)
+              : member.working.flatMap { working ? opened.addingTimeInterval(-$0) : nil },
+          open: open == member.session,
+          stop: (working || monitoring(member)) && member.stoppable ? "Stop" : nil)
       }
-      let working = workingCount
+      let running = [(workingCount, "working"), (monitoringCount, "monitoring")]
+        .filter { $0.0 > 0 }
+        .map { "\($0.0) \($0.1)" }
       return SubagentTree(
-        title: "Subagents", count: working > 0 ? "\(count) · \(working) working" : "\(count)",
+        title: "Subagents", count: running.isEmpty ? "\(count)" : "\(count) · \(running.joined(separator: ", "))",
         loading: nil, failed: nil, rows: [top] + rows + (spansServers ? Self.closed : []))
     }
 
@@ -481,14 +499,14 @@
     func frame(of session: String, top: SessionFrame, apart: Bool = false) -> SessionFrame {
       guard let member = Self.member(session) else {
         var frame = top
-        // While the Agent only waits on its Subagents, the bar names which.
-        let waiting = shown.filter { $0.depth == 1 && working($0) }
+        // While the Agent only waits on its Subagents, the bar says for how many.
+        let waiting = workingCount + monitoringCount
         frame.bar =
-          waiting.isEmpty
+          waiting == 0
           ? nil
           : Bar(
-            kind: .working,
-            words: waiting.count == 1 ? "Waiting on \(name(waiting[0]))" : "Waiting on \(waiting.count) subagents",
+            kind: workingCount > 0 ? .working : .monitoring,
+            words: "Waiting for \(waiting) subagent\(waiting == 1 ? "" : "s")",
             since: opened.addingTimeInterval(-190), watching: nil, stop: "Stop", review: nil)
         frame.tree = button
         return frame
@@ -499,7 +517,7 @@
             kind: .working, words: member.queued > 0 ? "Working · \(member.queued) queued" : "Working",
             since: opened.addingTimeInterval(-began), watching: nil,
             stop: member.stoppable ? "Stop" : nil, review: nil)
-        } else if member.monitoring {
+        } else if monitoring(member) {
           Bar(
             kind: .monitoring, words: "Monitoring", since: opened.addingTimeInterval(-60),
             watching: "the nightly backup", stop: "Stop", review: nil)

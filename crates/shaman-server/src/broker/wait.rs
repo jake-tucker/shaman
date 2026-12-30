@@ -299,6 +299,7 @@ fn moves_a_turn(update: &SessionUpdate) -> bool {
             SessionChange::TurnAdded { .. }
                 | SessionChange::TurnStatusChanged { .. }
                 | SessionChange::SessionWatchesChanged { .. }
+                | SessionChange::SessionRunningSubagentsChanged { .. }
                 | SessionChange::SessionWorkingChanged { .. }
                 | SessionChange::SessionMonitoringChanged { .. }
                 | SessionChange::SubagentStatusChanged { .. }

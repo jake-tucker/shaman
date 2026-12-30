@@ -155,6 +155,7 @@ impl Moved {
             | SessionChange::SessionWorkingChanged { .. }
             | SessionChange::SessionMonitoringChanged { .. }
             | SessionChange::SessionWatchesChanged { .. }
+            | SessionChange::SessionRunningSubagentsChanged { .. }
             | SessionChange::SessionWaitingOnSubagentsChanged { .. }
             | SessionChange::SessionStatusChanged { .. }
             | SessionChange::QueuedDelegationsChanged { .. }

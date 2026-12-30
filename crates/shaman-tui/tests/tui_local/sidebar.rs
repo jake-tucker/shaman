@@ -396,7 +396,7 @@ fn the_right_slot_says_monitoring_and_how_long_with_an_info_rail_while_a_watch_i
 }
 
 #[test]
-fn a_monitoring_rail_holds_steady_while_a_working_rail_shimmers() {
+fn a_monitoring_rail_shimmers_as_a_working_rail_does() {
     let workspace = workspace_dir();
     let mut application = sidebar_showing(
         workspace.path(),
@@ -428,17 +428,17 @@ fn a_monitoring_rail_holds_steady_while_a_working_rail_shimmers() {
     }
 
     let after = rendered_application_buffer(&application, WIDE, 20);
+    let rail = |buffer: &Buffer, row| buffer.cell((0, row)).expect("Rail cell").style();
     assert_ne!(
-        after.cell((0, working_row)).expect("Rail cell").style(),
-        before.cell((0, working_row)).expect("Rail cell").style(),
+        rail(&after, working_row),
+        rail(&before, working_row),
         "a working rail shimmers while its agent works"
     );
-    assert_standing_rail(&after, waiting, PANDA.info, PANDA.panel);
     for row in waiting - 1..=waiting + 1 {
         assert_eq!(
-            after.cell((0, row)).expect("Rail cell").style(),
-            before.cell((0, row)).expect("Rail cell").style(),
-            "a monitoring session's agent is waiting, so its rail holds steady"
+            rail(&after, row),
+            rail(&after, working_row),
+            "a monitoring rail fades in step with a working one"
         );
     }
 }

@@ -830,6 +830,7 @@ fn escape_in_an_empty_composer_stops_what_holds_a_session_monitoring() {
         description: "Watching pull request #142".to_owned(),
         started_at: SessionTimestamp(NOW - 120_000),
         kind: WatchKind::PullRequest,
+        subagent: false,
     }];
     desk.session.revision.0 += 1;
     desk.show();

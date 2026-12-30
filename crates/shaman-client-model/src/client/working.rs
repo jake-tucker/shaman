@@ -55,12 +55,12 @@ impl ClientModel {
                 .snapshot()
                 .is_some_and(|snapshot| snapshot.session.is_subagent());
             return match (indicator.state, indicator.since) {
-                (WorkingState::Monitoring, Some(since))
-                    if self.watch_stop_requested(reference, since) =>
+                (state, Some(since))
+                    if state.stops_watches() && self.watch_stop_requested(reference, since) =>
                 {
                     Some(InterruptStage::Requested)
                 }
-                (WorkingState::Monitoring, _) => Some(stage),
+                (state, _) if state.stops_watches() => Some(stage),
                 (WorkingState::Moving, _) => None,
                 _ => (!subagent_view).then_some(stage),
             };

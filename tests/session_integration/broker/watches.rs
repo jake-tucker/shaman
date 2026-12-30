@@ -79,7 +79,21 @@ async fn monitor_one_watch_each(
     let mut descriptions = watched(&parent);
     descriptions.sort_unstable();
     assert_eq!(descriptions, ["cargo test", "tail the build log"]);
+    let subagents = parent
+        .watches
+        .iter()
+        .filter(|watch| watch.subagent)
+        .map(|watch| watch.description.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        subagents,
+        ["cargo test"],
+        "a reader is told which Watch is a Subagent's and which the Session's own"
+    );
+    assert_eq!(parent.running_subagents, 1, "its Subagent is Monitoring");
     let child = read_session(&delegating.descriptor, child_id).await;
+    assert!(child.watches.iter().all(|watch| !watch.subagent));
+    assert_eq!(child.running_subagents, 0, "nothing below it runs");
     assert_eq!(
         watched(&child),
         ["cargo test"],

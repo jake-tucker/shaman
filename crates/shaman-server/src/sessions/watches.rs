@@ -402,6 +402,7 @@ impl SessionStoreState {
                 description: watch.description.clone(),
                 started_at: watch.started_at,
                 kind: WatchKind::Provider,
+                subagent: false,
             })
             .collect::<Vec<_>>();
         watches.sort_by(|left, right| {
@@ -436,14 +437,16 @@ impl SessionStoreState {
     }
 
     /// What a reader viewing the Session is told it waits on: every Watch
-    /// holding anywhere in its subtree, those the Server runs among them, earliest first, the way Monitoring rolls
-    /// up through the tree.
-    pub(super) fn subtree_watches(&self, session_id: SessionId) -> Vec<WatchSummary> {
-        let mut watches = self
-            .subtree(session_id)
-            .into_iter()
-            .filter_map(|current| self.sessions.get(&current))
-            .flat_map(|record| {
+    /// holding anywhere in its subtree, those the Server runs among them,
+    /// earliest first, the way Monitoring rolls up through the tree. Each says
+    /// whether it is a Subagent's rather than the Session's own, which heads
+    /// `subtree`.
+    pub(super) fn subtree_watches(&self, subtree: &[SessionId]) -> Vec<WatchSummary> {
+        let mut watches = subtree
+            .iter()
+            .enumerate()
+            .filter_map(|(depth, current)| Some((depth > 0, self.sessions.get(current)?)))
+            .flat_map(|(subagent, record)| {
                 record
                     .live()
                     .into_iter()
@@ -452,8 +455,10 @@ impl SessionStoreState {
                         description: watch.description.clone(),
                         started_at: watch.started_at,
                         kind: WatchKind::Provider,
+                        subagent: false,
                     })
                     .chain(record.holding_server_watches())
+                    .map(move |watch| WatchSummary { subagent, ..watch })
             })
             .collect::<Vec<_>>();
         watches.sort_by(|left, right| {

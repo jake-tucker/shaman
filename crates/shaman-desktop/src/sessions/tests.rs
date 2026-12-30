@@ -215,7 +215,7 @@ fn detailed_and_balanced_keep_the_rail_and_the_standings_word_in_its_colour() {
 }
 
 #[test]
-fn working_rails_fade_in_and_out_over_four_seconds_while_other_standings_hold_steady() {
+fn working_and_monitoring_rails_fade_in_and_out_over_four_seconds_while_others_hold_steady() {
     for scene in ["sidebar-detailed", "sidebar-balanced"] {
         let mut rt = Opening::new().open().rt;
         holding_time(&mut rt);
@@ -235,8 +235,12 @@ fn working_rails_fade_in_and_out_over_four_seconds_while_other_standings_hold_st
             "{scene}: starts at full opacity, got {}",
             at_start.opacity
         );
-        // Non-working Rails — including Monitoring in the same info colour — hold steady.
-        for steady in [&approval, &failed, &monitoring, &quiet] {
+        assert!(
+            element(&rt, &monitoring).loop_phase.is_some(),
+            "{scene}: Monitoring Rail loops as a Working one does"
+        );
+        // The Rails of Sessions with nothing running hold steady.
+        for steady in [&approval, &failed, &quiet] {
             let rail = element(&rt, steady);
             assert_eq!(rail.loop_phase, None, "{scene}: {steady} does not loop");
             assert!(
@@ -254,10 +258,9 @@ fn working_rails_fade_in_and_out_over_four_seconds_while_other_standings_hold_st
             "{scene}: fades to half opacity at 2s, got {}",
             at_trough.opacity
         );
-        // Monitoring remains steady at full opacity at the trough too.
         assert!(
-            (element(&rt, &monitoring).opacity - 1.0).abs() < 0.01,
-            "{scene}: Monitoring Rail holds steady"
+            (element(&rt, &monitoring).opacity - at_trough.opacity).abs() < 0.02,
+            "{scene}: Monitoring Rail fades in step with a Working one"
         );
 
         // Two seconds back (4s total): back to full opacity.

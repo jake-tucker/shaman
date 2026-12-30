@@ -70,8 +70,8 @@ final class SubagentTests: XCTestCase {
   func testASubagentsRowPushesItsSessionToAnyDepthAndBackReturnsToTheListItWasTappedIn() {
     let app = launched(opening: delegating)
     XCTAssertTrue(
-      element("session.barWords", holding: "Waiting on 2 subagents", in: app).waitForExistence(timeout: 10),
-      "the parent's bar names what its Agent waits on")
+      element("session.barWords", holding: "Waiting for 4 subagents", in: app).waitForExistence(timeout: 10),
+      "the parent's bar counts the subagents its Agent waits for, one of them only monitoring")
     let card = elements("session.turn", in: app).firstMatch
     XCTAssertTrue(card.waitForExistence(timeout: 10))
     card.tap()
@@ -143,7 +143,7 @@ final class SubagentTests: XCTestCase {
     XCTAssertEqual(button.label, "6 subagents, 3 working", "counted once read")
     XCTAssertTrue(app.treeButtonWears("3"), "wearing how many work")
     XCTAssertTrue(top.isSelected, "the open session is highlighted")
-    XCTAssertEqual(app.staticTexts["tree.count"].label, "6 · 3 working")
+    XCTAssertEqual(app.staticTexts["tree.count"].label, "6 · 3 working, 1 monitoring")
     attach("The tree as a sheet")
     // Every entry is drawn once the last is reached, the sheet rising as it is dragged where it does not show it.
     app.scrolled(
@@ -154,7 +154,7 @@ final class SubagentTests: XCTestCase {
     XCTAssertTrue(order[1].contains("Run the lock's tests"), order[1])
     XCTAssertTrue(order[2].contains("Find what held the lock"), order[2])
     XCTAssertTrue(order[3].contains("Grep the logs for the lock"), order[3])
-    XCTAssertTrue(order[4].contains("monitoring"), "a settled subagent watching reads monitoring: \(order[4])")
+    XCTAssertTrue(order[4].contains("Monitoring 1m"), "a settled subagent watching reads monitoring: \(order[4])")
 
     // Chosen, an entry not on the stack is pushed.
     element("tree.row", holding: "Grep the logs for the lock", in: app).tap()
@@ -185,7 +185,7 @@ final class SubagentTests: XCTestCase {
     app.buttons["tree.stop"].tap()
     let stopped = element("tree.row", holding: "haiku · Stopped", in: app)
     XCTAssertTrue(stopped.waitForExistence(timeout: 10), "stopped, without asking first")
-    XCTAssertEqual(app.staticTexts["tree.count"].label, "6 · 2 working")
+    XCTAssertEqual(app.staticTexts["tree.count"].label, "6 · 2 working, 1 monitoring")
     XCTAssertTrue(app.treeButtonWears("2"), "the badge follows")
     attach("A subagent stopped by a swipe")
 

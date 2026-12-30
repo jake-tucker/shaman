@@ -5,7 +5,7 @@
 use shaman_client_model::{model_picker::posture_plain_words, remote_access::RemoteAccess};
 use shaman_protocol::{
     ApprovalId, ApprovalPosture, ApprovalPostureApplication, ClaudePermissionMode, PeerCapability,
-    PeerGrant, PeerGrantPreset, PostureCeiling, SessionApprovalPosture,
+    PeerGrant, PeerGrantPreset, PostureCeiling, SessionApprovalPosture, SessionId,
 };
 
 use super::{

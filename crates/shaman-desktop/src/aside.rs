@@ -63,8 +63,8 @@ pub(crate) const NONE_YET: &str = "None yet";
 /// The key of the Session's stand-in entry in the Subagents Section before its tree arrives.
 pub(crate) const OWN_ENTRY: &str = "aside-own-session";
 
-/// What a settled entry says in place of its time while Monitoring.
-const MONITORING: &str = "monitoring";
+/// What a settled entry says before how long it has been Monitoring.
+const MONITORING: &str = "Monitoring";
 
 /// What an entry whose Remote does not answer says in place of its Model and time.
 pub(crate) const NOT_ANSWERING: &str = "not answering";
@@ -285,11 +285,11 @@ fn unified_entries(window: &Window) -> Vec<AsideEntry> {
             let subagent = entry.node;
             let reachable = tree.reference_to(subagent.origin.as_deref(), subagent.session_id);
             let can_open = reachable.is_some() && !subagent.unanswered;
-            let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+            let running = subagent.is_working() || subagent.is_monitoring();
             let reference = reachable.unwrap_or_else(|| {
                 SessionReference::new(tree.origin().clone(), subagent.session_id)
             });
-            let can_stop = working && can_open && window.model.entry_offers_stop(&reference);
+            let can_stop = running && can_open && window.model.entry_offers_stop(&reference);
             items.push(AsideEntry::Session {
                 reference,
                 can_open,
@@ -441,7 +441,7 @@ fn resolved_changes(window: &Window) -> Option<ResolvedChanges> {
 /// Changes touched, most recently changed first.
 fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &Kit) -> El {
     match resolved_changes(window) {
-        None => section_shell(SectionKind::Changes, name, None, 0, el(), cap, kit),
+        None => section_shell(SectionKind::Changes, name, None, None, el(), cap, kit),
         Some(ResolvedChanges { entries, .. }) if entries.is_empty() => {
             empty_section(SectionKind::Changes, name, cap, kit)
         }
@@ -460,7 +460,7 @@ fn changes_section(window: &Window, name: &'static str, cap: Option<f32>, kit: &
                 SectionKind::Changes,
                 name,
                 Some(entries.len()),
-                0,
+                None,
                 list,
                 cap,
                 kit,
@@ -614,7 +614,7 @@ fn subagents_section(
                     SectionKind::Subagents,
                     default_name,
                     Some(0),
-                    0,
+                    None,
                     stand_in_entry(header.title, header.title_pending, kit),
                     cap,
                     kit,
@@ -633,7 +633,6 @@ fn subagents_section(
     match status {
         SubagentTreeStatus::Ready(tree) => {
             let count = tree.entry_count();
-            let working = tree.working_count();
             let now = window.session_clock.now();
             let focused_key = window
                 .aside_focused
@@ -677,7 +676,7 @@ fn subagents_section(
                     SectionKind::Subagents,
                     default_name,
                     Some(count),
-                    working,
+                    tree.running_words(),
                     list,
                     cap,
                     kit,
@@ -694,7 +693,7 @@ fn subagents_section(
                         SectionKind::Subagents,
                         default_name,
                         Some(0),
-                        0,
+                        None,
                         stand_in_entry(title, title_pending, kit),
                         cap,
                         kit,
@@ -717,7 +716,7 @@ fn subagents_section(
                     SectionKind::Subagents,
                     default_name,
                     None,
-                    0,
+                    None,
                     body,
                     cap,
                     kit,
@@ -739,7 +738,7 @@ fn subagents_section(
                     SectionKind::Subagents,
                     default_name,
                     None,
-                    0,
+                    None,
                     body,
                     cap,
                     kit,
@@ -752,7 +751,7 @@ fn subagents_section(
                 SectionKind::Subagents,
                 default_name,
                 None,
-                0,
+                None,
                 el(),
                 cap,
                 kit,
@@ -784,24 +783,24 @@ fn empty_section(kind: SectionKind, name: &'static str, cap: Option<f32>, kit: &
             .font(kit.ty.small)
             .color(kit.c.text_faint),
     );
-    section_shell(kind, name, Some(0), 0, body, cap, kit)
+    section_shell(kind, name, Some(0), None, body, cap, kit)
 }
 
-/// One Section frame: header (name, optional count, optional active count) over
-/// an independently scrolling `body`.
+/// One Section frame: header (name, optional count, optional words for what runs)
+/// over an independently scrolling `body`.
 fn section_shell(
     kind: SectionKind,
     name: &'static str,
     count: Option<usize>,
-    working: usize,
+    running: Option<String>,
     body: El,
     cap: Option<f32>,
     kit: &Kit,
 ) -> El {
     let key = kind.key();
     let c = &kit.c;
-    let label = match (count, working) {
-        (Some(count), w) if w > 0 => format!("{name} {count} ({w} active)"),
+    let label = match (count, &running) {
+        (Some(count), Some(running)) => format!("{name} {count} ({running})"),
         (Some(count), _) => format!("{name} {count}"),
         (None, _) => name.to_owned(),
     };
@@ -832,9 +831,9 @@ fn section_shell(
             window.aside_state.note_header_height(kind, rect[3]);
         })
         .child(name_and_count);
-    if working > 0 {
+    if let Some(running) = running {
         header = header.child(
-            text(format!("({working} active)"))
+            text(format!("({running})"))
                 .key(format!("{key}-active"))
                 .font(kit.ty.small_medium)
                 .color(c.info.icon),
@@ -940,12 +939,12 @@ fn top_level_row(
     kit: &Kit,
 ) -> (El, bool) {
     let top = tree.top_level();
-    let working = top.status == Some(ActivityStatus::Active);
+    let running = top.is_working() || top.is_monitoring();
     let time = work_time(
-        working,
+        top.is_working(),
         top.worked_ms,
         top.own_working_since,
-        top.monitoring_since.is_some(),
+        top.monitoring_since,
         now,
     );
     let waiting = top
@@ -971,7 +970,11 @@ fn top_level_row(
         .gap(6.0)
         .center_y()
         .child(marker_slot(
-            top.status.and_then(WorkStanding::of_status),
+            if running {
+                Some(WorkStanding::Running)
+            } else {
+                top.status.and_then(WorkStanding::of_status)
+            },
             kit,
         ))
         .child(title_el);
@@ -1016,13 +1019,13 @@ fn top_level_row(
         content,
         kit,
     );
-    (row_el, working && top.own_working_since.is_some())
+    (row_el, running)
 }
 
 /// A Subagent's entry in the Subagents Section, indented by depth: its Marker
 /// and Title, then its name and confirmed Model with its outcome, time or
 /// `"Needs intervention"`, and a secondary-press menu offering Stop while
-/// working and stoppable. Where it lives on another Server or works in another
+/// it runs and is stoppable. Where it lives on another Server or works in another
 /// Workspace than its spawner, a third line between the two names where,
 /// subdued. One on a Server this Client holds no Pairing with says so in its
 /// Model's place and opens nothing; one whose Remote does not answer is dimmed,
@@ -1045,14 +1048,14 @@ fn subagent_row(
     let reach = tree.entry_reach(subagent);
     let reachable = reach.origin().is_some();
     let not_paired = reach.not_paired();
-    let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+    let running = subagent.is_working() || subagent.is_monitoring();
     let time = (!subagent.unanswered)
         .then(|| {
             work_time(
-                working,
+                subagent.is_working(),
                 subagent.worked_ms,
                 subagent.working_since,
-                subagent.monitoring_since.is_some(),
+                subagent.monitoring_since,
                 now,
             )
         })
@@ -1061,7 +1064,7 @@ fn subagent_row(
         .waits()
         .filter(|_| !subagent.unanswered && window.model.is_origin_reachable(&reference.origin));
     let can_open = reachable && !subagent.unanswered;
-    let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
+    let offers_stop = running && reachable && window.model.entry_offers_stop(reference);
     let stop_disabled = !window.model.can_stop_entry(reference);
 
     let title_str = if subagent.unanswered && subagent.title.trim().is_empty() {
@@ -1070,9 +1073,13 @@ fn subagent_row(
         subagent.title.clone()
     };
 
-    let standing = (!subagent.unanswered)
-        .then(|| WorkStanding::of_status(subagent.status))
-        .flatten();
+    let standing = if running {
+        Some(WorkStanding::Running)
+    } else {
+        (!subagent.unanswered)
+            .then(|| WorkStanding::of_status(subagent.status))
+            .flatten()
+    };
     let line1 = row()
         .w_full()
         .min_w(0.0)
@@ -1161,7 +1168,7 @@ fn subagent_row(
         content,
         kit,
     );
-    (row_el, working && subagent.working_since.is_some())
+    (row_el, running)
 }
 
 /// An entry's lines: its Title's, then the line naming where it works where it names one, then its detail line; and
@@ -1329,7 +1336,7 @@ fn work_time(
     working: bool,
     worked_ms: Option<u64>,
     working_since: Option<SessionTimestamp>,
-    monitoring: bool,
+    monitoring_since: Option<SessionTimestamp>,
     now: SessionTimestamp,
 ) -> Option<String> {
     if working {
@@ -1337,8 +1344,8 @@ fn work_time(
             let earlier = worked_ms.unwrap_or(0);
             working_duration(SessionTimestamp(since.0.saturating_sub(earlier)), now.0)
         })
-    } else if monitoring {
-        Some(MONITORING.to_owned())
+    } else if let Some(since) = monitoring_since {
+        Some(format!("{MONITORING} {}", working_duration(since, now.0)))
     } else {
         worked_ms.map(humanized_duration)
     }
@@ -1368,7 +1375,7 @@ fn entry_spoken(
 /// Key handler for the Aside as one unified list across its Sections:
 /// - List keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a Mac alone) walk all entries.
 /// - `Return` opens the focused entry.
-/// - `X` stops the focused entry immediately if working and stoppable.
+/// - `X` stops the focused entry immediately if working or Monitoring and stoppable.
 /// - `Esc` returns focus to the composer (or Subagent bar).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.overlay_open() || window.model.key_surface() != KeySurface::Aside {

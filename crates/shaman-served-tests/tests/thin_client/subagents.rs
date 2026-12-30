@@ -210,7 +210,7 @@ async fn a_subagents_row_opens_its_session_and_the_tree_offers_every_session_of_
     assert_eq!(sheet.rows[1].stop.as_deref(), Some("Stop"));
 
     // The Turn settles with the Subagent still working: the parent's bar
-    // names what it waits on.
+    // says how many it waits for.
     say(
         &script,
         ProviderEventAttribution::OwningSession,
@@ -221,7 +221,7 @@ async fn a_subagents_row_opens_its_session_and_the_tree_offers_every_session_of_
             frame
                 .bar
                 .as_ref()
-                .is_some_and(|bar| bar.words == "Waiting on Explorer")
+                .is_some_and(|bar| bar.words == "Waiting for 1 subagent")
         })
         .await;
     assert_eq!(

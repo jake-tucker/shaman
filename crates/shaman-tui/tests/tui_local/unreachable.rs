@@ -1715,6 +1715,7 @@ fn a_monitoring_session_with_watches_weaves_them_into_its_stilled_indicator() {
             description: format!("watch {index}"),
             started_at: shaman_protocol::SessionTimestamp(5_000),
             kind: shaman_protocol::WatchKind::Provider,
+            subagent: false,
         })
         .collect();
     application

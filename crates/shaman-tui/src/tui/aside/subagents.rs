@@ -42,7 +42,7 @@ pub(in crate::tui) struct SubagentsSection;
 
 /// What a settled Subagent's entry says in place of its time while its
 /// Session is Monitoring.
-const MONITORING: &str = "monitoring";
+const MONITORING: &str = "Monitoring";
 
 /// What the entry of a Subagent whose Remote does not answer says in place
 /// of its Model and time, which it has nothing current to say of — and in
@@ -109,10 +109,10 @@ impl Section for SubagentsSection {
         if open_top_level {
             current = Some(rows.len());
         }
-        let (row, working) = top_level_row(tree, open_top_level, context);
-        animates |= working;
+        let (row, running) = top_level_row(tree, open_top_level, context);
+        animates |= running;
         rows.push(row);
-        if working && let Some(row) = rows.last_mut() {
+        if running && let Some(row) = rows.last_mut() {
             spinner::overlay_frame(&mut row.lines, &[0], context.spinner_frame / 3);
         }
         for entry in tree.depth_first() {
@@ -123,10 +123,10 @@ impl Section for SubagentsSection {
             {
                 current = Some(rows.len());
             }
-            let (row, working) = subagent_row(tree, &entry, entry.node, context);
-            animates |= working;
+            let (row, running) = subagent_row(tree, &entry, entry.node, context);
+            animates |= running;
             rows.push(row);
-            if working && let Some(row) = rows.last_mut() {
+            if running && let Some(row) = rows.last_mut() {
                 // The Spinner turns at the pace the Transcript row's does.
                 spinner::overlay_frame(&mut row.lines, &[0], context.spinner_frame / 3);
             }
@@ -135,8 +135,7 @@ impl Section for SubagentsSection {
             header: SectionHeader {
                 name: self.name(),
                 count: Some(tree.entry_count()),
-                // Nothing working goes unsaid rather than counted as none.
-                working: Some(tree.working_count()).filter(|working| *working > 0),
+                running: tree.running_words(),
             },
             rows,
             current,
@@ -145,7 +144,7 @@ impl Section for SubagentsSection {
     }
 }
 
-/// A Subagent's entry, and whether it works. It takes two lines where it
+/// A Subagent's entry, and whether it works or is Monitoring. It takes two lines where it
 /// works where its spawner does: its Marker and Title, then its name and time
 /// beneath, so the Title has the width to say what the Subagent was asked and
 /// the name still says which kind of agent it was. Where it lives on another
@@ -165,15 +164,20 @@ fn subagent_row(
     // One on a Server this Client holds no Pairing with says so beside its
     // name, and opens nothing.
     let not_paired = reach.not_paired();
-    let (marker, marker_style) = subagent_marker(subagent.status, theme);
+    let outcome_style = subagent_marker(subagent.status, theme).1;
     // One whose Remote does not answer names itself, dimmed, and says nothing
     // of its work: no Marker, outcome, time or Intervention.
-    let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+    let running = subagent.is_working() || subagent.is_monitoring();
+    let (marker, marker_style) = if running {
+        subagent_marker(ActivityStatus::Active, theme)
+    } else {
+        subagent_marker(subagent.status, theme)
+    };
     let time = work_time(
-        working,
+        subagent.is_working(),
         subagent.worked_ms,
         subagent.working_since,
-        subagent.monitoring_since.is_some(),
+        subagent.monitoring_since,
         context.now,
     );
     let title = if subagent.unanswered {
@@ -233,7 +237,7 @@ fn subagent_row(
                 })
             },
             outcome: (!subagent.unanswered)
-                .then(|| outcome_word(subagent.status).map(|word| (word, marker_style)))
+                .then(|| outcome_word(subagent.status).map(|word| (word, outcome_style)))
                 .flatten(),
             right: (!subagent.unanswered)
                 .then(|| right_slot(subagent.waits(), time, theme))
@@ -255,10 +259,10 @@ fn subagent_row(
             SessionReference::new(tree.origin().clone(), subagent.session_id)
         }))),
     };
-    (row, working)
+    (row, running)
 }
 
-/// The top-level Session's entry, and whether it works: its own Marker and
+/// The top-level Session's entry, and whether it works or is Monitoring: its own Marker and
 /// Title, where any Subagent of the tree works elsewhere the Workspace it
 /// works in, and the Provider and Model its Agent Selection names, with the
 /// time its own Turns took. The rule the entries beneath it hang from begins
@@ -270,7 +274,7 @@ fn top_level_row(
 ) -> (SectionRow, bool) {
     let top_level = tree.top_level();
     let reference = tree.reference_to(None, top_level.session_id);
-    let (mut lines, working) = session_lines(
+    let (mut lines, running) = session_lines(
         &SessionParts {
             title: if top_level.title_pending {
                 shaman_client_model::header::INITIALISING_TITLE
@@ -283,7 +287,7 @@ fn top_level_row(
             status: top_level.status,
             worked_ms: top_level.worked_ms,
             working_since: top_level.own_working_since,
-            monitoring: top_level.monitoring_since.is_some(),
+            monitoring_since: top_level.monitoring_since,
             waiting: top_level.waits(),
         },
         tree.top_level_continuation_guides(),
@@ -316,7 +320,7 @@ fn top_level_row(
         ),
         key: Some(entry_key(tree, top_level.session_id)),
     };
-    (row, working)
+    (row, running)
 }
 
 /// What the top-level Session's entry says of it.
@@ -329,14 +333,14 @@ struct SessionParts<'a> {
     worked_ms: Option<u64>,
     /// When the work the Session itself does now began, while it does any.
     working_since: Option<SessionTimestamp>,
-    monitoring: bool,
+    monitoring_since: Option<SessionTimestamp>,
     /// What waits on the reader in the Session's own Transcript, where
     /// anything does.
     waiting: Option<Waiting>,
 }
 
-/// The lines of the top-level Session's entry, and whether it works: its
-/// Marker and Title, and the Provider and Model of its Agent Selection, with
+/// The lines of the top-level Session's entry, and whether it works or is
+/// Monitoring: its Marker and Title, and the Provider and Model of its Agent Selection, with
 /// its outcome where the Marker would not tell, and the time a Subagent's
 /// entry carries. `beneath` leads its second line.
 fn session_lines(
@@ -348,13 +352,19 @@ fn session_lines(
 ) -> (Vec<Line<'static>>, bool) {
     let theme = context.theme;
     let width = usize::from(context.width);
-    let marker = parts.status.map(|status| subagent_marker(status, theme));
     let working = parts.status == Some(ActivityStatus::Active);
+    let running = working || parts.monitoring_since.is_some();
+    let marker = if running {
+        Some(ActivityStatus::Active)
+    } else {
+        parts.status
+    }
+    .map(|status| subagent_marker(status, theme));
     let time = work_time(
         working,
         parts.worked_ms,
         parts.working_since,
-        parts.monitoring,
+        parts.monitoring_since,
         context.now,
     );
     // Its Provider and Model are named as its own Server's catalog names
@@ -404,7 +414,7 @@ fn session_lines(
             context,
         ),
     ];
-    (lines, working)
+    (lines, running)
 }
 
 /// The first line of the entry of a Subagent whose Remote does not answer:
@@ -439,14 +449,14 @@ fn unanswered_title_line(
 
 /// What an entry's time slot says of its work: counting up while it works,
 /// from what its settled Turns worked and the moment the work it does now
-/// began; **monitoring** for a settled entry whose Watches outlive it, since
-/// they may wake it yet; and otherwise the time all its Turns took, or
+/// began; **Monitoring**, and for how long, for a settled entry whose Watches
+/// outlive it, since they may wake it yet; and otherwise the time all its Turns took, or
 /// nothing where Shaman never learned when its work ended.
 fn work_time(
     working: bool,
     worked_ms: Option<u64>,
     working_since: Option<SessionTimestamp>,
-    monitoring: bool,
+    monitoring_since: Option<SessionTimestamp>,
     now: SessionTimestamp,
 ) -> Option<String> {
     if working {
@@ -456,8 +466,8 @@ fn work_time(
             let earlier = worked_ms.unwrap_or(0);
             ticking(SessionTimestamp(since.0.saturating_sub(earlier)), now)
         })
-    } else if monitoring {
-        Some(MONITORING.to_owned())
+    } else if let Some(since) = monitoring_since {
+        Some(format!("{MONITORING} {}", ticking(since, now)))
     } else {
         worked_ms.map(humanized_duration)
     }
@@ -497,7 +507,7 @@ impl SubagentsSection {
             header: SectionHeader {
                 name: self.name(),
                 count: Some(0),
-                working: None,
+                running: None,
             },
             rows: vec![unpointable(line)],
             current: Some(0),
@@ -512,7 +522,7 @@ impl SubagentsSection {
             header: SectionHeader {
                 name: self.name(),
                 count: None,
-                working: None,
+                running: None,
             },
             rows,
             current: None,

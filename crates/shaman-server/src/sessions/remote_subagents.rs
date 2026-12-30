@@ -238,6 +238,17 @@ impl RemoteLink {
                 || !self.meta.open_rows.is_empty())
     }
 
+    /// Whether a Watch holds it, or a Session beneath it there, for this
+    /// Server.
+    fn is_monitoring(&self) -> bool {
+        self.meta.let_go.is_none()
+            && (self.meta.reading.monitoring_since.is_some()
+                || self
+                    .descendants
+                    .iter()
+                    .any(|entry| entry.monitoring_since.is_some()))
+    }
+
     /// Takes up how its Remote said it stood in the reading this Server
     /// asked for as the `asked`th. A Remote holding nothing queued behind it
     /// with nothing working begins nothing more, so whatever this Server
@@ -291,7 +302,11 @@ impl RemoteLink {
             status: activity_status(let_go.unwrap_or(reading.status)),
             worked_ms: reading.worked_ms,
             working_since: reading.working_since.filter(|_| let_go.is_none()),
-            monitoring_since: reading.monitoring_since.filter(|_| let_go.is_none()),
+            // One let go of is Monitoring for no one here, whatever its Remote
+            // has yet to say of the Watches it was asked to stop.
+            monitoring_since: reading
+                .monitoring_since
+                .filter(|_| self.meta.let_go.is_none()),
             needs_intervention: reading.needs_intervention,
             waiting: reading.waiting,
             workspace_path: reading.workspace_path.clone(),
@@ -1322,10 +1337,10 @@ impl SessionStore {
 
     /// Lets go of every remote brokered Subagent an interrupt of
     /// `session_id` stops — each spawned by it or by a Session beneath it
-    /// whose work owes more — at once: its open rows settle as interrupted,
-    /// what was queued behind it here is dropped, and nothing more it does
-    /// reports or sets anyone Working. Answers each, for its Remote to be
-    /// asked to stop it.
+    /// whose work owes more, or whose Watches hold it — at once: its open
+    /// rows settle as interrupted, what was queued behind it here is dropped,
+    /// and nothing more it does reports or sets anyone Working or Monitoring.
+    /// Answers each, for its Remote to be asked to stop it.
     pub(crate) fn interrupt_remote_beneath(&self, session_id: SessionId) -> Vec<RemoteTarget> {
         let mut state = self
             .state
@@ -1339,7 +1354,9 @@ impl SessionStore {
             .remote_subagents
             .links
             .values()
-            .filter(|link| subtree.contains(&link.parent) && link.owes_more())
+            .filter(|link| {
+                subtree.contains(&link.parent) && (link.owes_more() || link.is_monitoring())
+            })
             .map(RemoteLink::target)
             .collect::<Vec<_>>();
         for target in &stopped {
@@ -2108,6 +2125,25 @@ impl SessionStoreState {
             };
         }
         (working, monitoring)
+    }
+
+    /// How many of the remote brokered Subagents spawned by any of `subtree`,
+    /// and of the Sessions beneath them there, work or are Monitoring, passing
+    /// over each this Server let go of.
+    pub(super) fn running_remote_subagents(&self, subtree: &[SessionId]) -> usize {
+        self.remote_subagents
+            .links
+            .values()
+            .filter(|link| subtree.contains(&link.parent) && link.meta.let_go.is_none())
+            .map(|link| {
+                usize::from(link.is_working() || link.meta.reading.monitoring_since.is_some())
+                    + link
+                        .descendants
+                        .iter()
+                        .filter(|entry| entry.is_working() || entry.is_monitoring())
+                        .count()
+            })
+            .sum()
     }
 
     /// What waits on the user in the trees the remote brokered Subagents

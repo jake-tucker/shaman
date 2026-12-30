@@ -204,8 +204,16 @@ fn an_entry_reads_as_the_sections_does() {
     );
 
     let monitoring = row("Watcher");
-    assert_eq!(monitoring.trailing.as_deref(), Some("monitoring"));
-    assert_eq!(monitoring.since, None);
+    assert_eq!(
+        monitoring.marker,
+        Some(Tone::Running),
+        "one Monitoring moves as one Working does"
+    );
+    assert_eq!(monitoring.trailing.as_deref(), Some("Monitoring"));
+    assert_eq!(
+        monitoring.since,
+        Some(UNIX_EPOCH + Duration::from_millis(5_000))
+    );
 
     let waiting = row("Asker");
     assert_eq!(

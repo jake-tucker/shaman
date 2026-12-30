@@ -1,7 +1,7 @@
 //! Draw-time brightness sweeps at the speed of the original “Working” label,
 //! followed by one second at rest. Distances are measured in terminal columns.
 
-use std::{cell::Cell, f64::consts::PI, time::Duration};
+use std::{cell::RefCell, f64::consts::PI, time::Duration};
 
 use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -19,15 +19,16 @@ const BAND_HALF_WIDTH: f64 = 5.0;
 /// or transcript cache dependency is needed when the label changes.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Clock {
-    origin: Cell<Option<(&'static str, usize)>>,
+    origin: RefCell<Option<(String, usize)>>,
 }
 
 impl Clock {
-    pub(super) fn frame(&self, label: &'static str, frame: usize) -> usize {
-        let origin = match self.origin.get() {
-            Some((previous, origin)) if previous == label => origin,
+    pub(super) fn frame(&self, label: &str, frame: usize) -> usize {
+        let mut held = self.origin.borrow_mut();
+        let origin = match &*held {
+            Some((previous, origin)) if previous == label => *origin,
             _ => {
-                self.origin.set(Some((label, frame)));
+                *held = Some((label.to_owned(), frame));
                 frame
             }
         };

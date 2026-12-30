@@ -584,7 +584,7 @@ impl Aside {
                     let header = SectionHeader {
                         name: section.name(),
                         count: None,
-                        working: None,
+                        running: None,
                     };
                     lines.push(header_line(&header, content.width, theme));
                     lines.push(Line::styled(
@@ -733,7 +733,8 @@ fn focus_painted(line: Line<'static>, width: u16, theme: &Theme) -> Line<'static
 }
 
 /// A Section's header: its name, its count beside it where it knows one,
-/// and how many of those are working, in the working Marker's colour.
+/// and how many of those are running, in the working Marker's colour, cut
+/// short where the line runs out.
 fn header_line(header: &SectionHeader, width: u16, theme: &Theme) -> Line<'static> {
     let mut spans = vec![Span::styled(
         truncate_to_width(header.name, usize::from(width)),
@@ -742,9 +743,13 @@ fn header_line(header: &SectionHeader, width: u16, theme: &Theme) -> Line<'stati
     if let Some(count) = header.count {
         spans.push(Span::styled(format!(" {count}"), theme.text.subdued));
     }
-    if let Some(working) = header.working {
+    if let Some(running) = &header.running {
+        let drawn: usize = spans.iter().map(|span| span.content.width()).sum();
         spans.push(Span::styled(
-            format!(" ({working} active)"),
+            truncate_to_width(
+                &format!(" ({running})"),
+                usize::from(width).saturating_sub(drawn),
+            ),
             theme.accent.primary,
         ));
     }

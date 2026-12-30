@@ -274,6 +274,7 @@ mod tests {
                 description,
                 started_at,
                 kind,
+                subagent: false,
             }],
         }
         .without_forge();

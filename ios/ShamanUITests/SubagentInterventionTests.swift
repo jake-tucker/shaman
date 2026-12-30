@@ -150,7 +150,7 @@ final class SubagentInterventionTests: XCTestCase {
     XCTAssertTrue(app.window.frame.contains(words.frame), "the words are cut short within the bar")
     attach("A bar naming a subagent by a long name")
 
-    // Answered in its Session, the parent waits on two; with one stopped, the bar names the one left.
+    // Answered in its Session, the parent waits for them all; with one stopped, the bar counts those left.
     app.buttons["session.review"].tap()
     let accept = app.buttons["approval.acceptOnce"]
     XCTAssertTrue(accept.waitForExistence(timeout: 10))
@@ -160,7 +160,7 @@ final class SubagentInterventionTests: XCTestCase {
     XCTAssertTrue(app.otherElements["approval.sheet"].waitForNonExistence(timeout: 10))
     app.back.tap()
     titled("Find what holds the session lock", in: app)
-    bar("Waiting on 2 subagents", in: app)
+    bar("Waiting for 4 subagents", in: app)
     app.buttons["session.tree"].tap()
     let tester = app.cells.containing(NSPredicate(format: "label CONTAINS %@", "Run the lock's tests")).firstMatch
     XCTAssertTrue(tester.waitForExistence(timeout: 10))
@@ -171,11 +171,9 @@ final class SubagentInterventionTests: XCTestCase {
     // The open one chosen only closes the sheet.
     element("tree.row", holding: "Find what holds the session lock", in: app).tap()
     XCTAssertTrue(app.otherElements["tree.sheet"].waitForNonExistence(timeout: 10))
-    let waiting = elements("session.barWords", in: app)
-      .matching(NSPredicate(format: "label BEGINSWITH %@", "Waiting on security")).firstMatch
-    XCTAssertTrue(waiting.waitForExistence(timeout: 10))
+    bar("Waiting for 3 subagents", in: app)
     onScreen("session.stop", in: app, "Stop")
     onScreen("session.send", in: app, "Send")
-    attach("A bar waiting on a subagent by a long name")
+    attach("A bar waiting for the subagents left")
   }
 }

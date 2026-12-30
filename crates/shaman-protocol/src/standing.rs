@@ -4,6 +4,8 @@
 //! Sidekick's `list_sessions` — so what a Sidekick is told of a Session is
 //! what the user sees of it.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use super::{AutoSettle, SessionListItem, SessionTimestamp, TurnStatus};
@@ -108,6 +110,25 @@ impl Waiting {
             Owed::Answer => "Needs an answer",
             Owed::You => "Needs you",
         }
+    }
+}
+
+/// How many Subagents run beneath a Session, as a Client counts them:
+/// "1 subagent", "3 subagents".
+pub fn counted_subagents(count: usize) -> String {
+    match count {
+        1 => "1 subagent".to_owned(),
+        count => format!("{count} subagents"),
+    }
+}
+
+/// What a Session waiting on its Subagents says, whether they work or are
+/// Monitoring: "Waiting for 3 subagents", or "Waiting for subagents" where its
+/// Server counts none of them.
+pub fn waiting_for_subagents(count: usize) -> Cow<'static, str> {
+    match count {
+        0 => Cow::Borrowed("Waiting for subagents"),
+        count => Cow::Owned(format!("Waiting for {}", counted_subagents(count))),
     }
 }
 

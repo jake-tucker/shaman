@@ -42,7 +42,7 @@ struct TreeSheet: View {
 /// The tree an open Session belongs to, in its sheet or the Aside: its top-level Session first, then every Subagent
 /// beneath the one that spawned it, in the order the core gives, the open Session highlighted. Choosing an entry hands
 /// its Session to `choose`; one the core gives none for, on a Server this phone cannot open it on, takes no tap, and is
-/// greyed only where the core says nothing of its work is current. A working Subagent that can be stopped alone is
+/// greyed only where the core says nothing of its work is current. A running Subagent that can be stopped alone is
 /// stopped by a swipe, which asks nothing first. It crosses from the core only while it is up.
 struct TreeScreen: View {
   let model: SessionModel
@@ -186,7 +186,9 @@ private struct TreeRowView: View {
       Group {
         if let since = row.since {
           TimelineView(.periodic(from: .now, by: 1)) { context in
-            Text(verbatim: RunningTime.working(since: since, now: context.date))
+            let running = RunningTime.working(since: since, now: context.date)
+            // What it says before its time, where the time is not of its own work.
+            Text(verbatim: row.trailing.map { "\($0) \(running)" } ?? running)
           }
         } else if let trailing = row.trailing {
           Text(verbatim: trailing)
@@ -236,7 +238,7 @@ struct PlaceLine: View {
   }
 }
 
-/// The symbol an entry's Marker stands as: a spinner while it works, and its outcome once it settles.
+/// The symbol an entry's Marker stands as: a spinner while it works or is Monitoring, and its outcome once it settles.
 private struct MarkerSymbol: View {
   let tone: Tone?
 

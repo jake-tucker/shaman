@@ -7520,9 +7520,9 @@ fn paint_standing_rails(
     let mut origins = state.rail_origins.borrow_mut();
     origins.retain(|reference, _| {
         rails.iter().any(|rail| {
-            rail.working
+            rail.running
                 .as_ref()
-                .is_some_and(|(working, _)| working == reference)
+                .is_some_and(|(running, _)| running == reference)
         })
     });
     let buffer = frame.buffer_mut();
@@ -7533,7 +7533,7 @@ fn paint_standing_rails(
         } else {
             feedback
         };
-        let animation_frame = rail.working.as_ref().map(|(reference, since)| {
+        let animation_frame = rail.running.as_ref().map(|(reference, since)| {
             let (previous_since, origin) = origins
                 .entry(reference.clone())
                 .or_insert((*since, state.spinner_frame));
@@ -7563,11 +7563,9 @@ fn paint_standing_rails(
 }
 
 struct StandingRail {
-    /// Where the Rail shimmers: the row of a Working Session, keyed by when
-    /// that work began so the shimmer restarts with it. A Monitoring Rail
-    /// holds steady in the same info color, because the shimmer says the
-    /// Agent is doing something and a Monitoring Session's Agent is waiting.
-    working: Option<(crate::protocol::SessionReference, SessionTimestamp)>,
+    /// Where the Rail shimmers: the row of a Working or a Monitoring Session,
+    /// alike, keyed by when that began so the shimmer restarts with it.
+    running: Option<(crate::protocol::SessionReference, SessionTimestamp)>,
     rows: std::ops::Range<u16>,
     standing: SessionStanding,
     focused: bool,
@@ -7730,16 +7728,24 @@ fn sidebar_lines(
             top = top.saturating_add(u16::try_from(spare).unwrap_or_default());
             room -= spare;
         }
-        let working = match &entry {
-            SidebarEntry::Row(row) if row.standing == Some(SessionStanding::Working) => {
-                match row.shelf {
+        let running = match &entry {
+            SidebarEntry::Row(row) => match (row.standing, &row.shelf) {
+                (
+                    Some(SessionStanding::Working),
                     SidebarShelf::Active {
                         working_since: Some(since),
                         ..
-                    } => Some((row.reference.clone(), since)),
-                    _ => None,
-                }
-            }
+                    },
+                )
+                | (
+                    Some(SessionStanding::Monitoring),
+                    SidebarShelf::Active {
+                        monitoring_since: Some(since),
+                        ..
+                    },
+                ) => Some((row.reference.clone(), *since)),
+                _ => None,
+            },
             _ => None,
         };
         let standing = entry.standing();
@@ -7752,7 +7758,7 @@ fn sidebar_lines(
         let bottom = top.saturating_add(u16::try_from(drawn.len()).unwrap_or_default());
         if let Some(standing) = standing {
             rails.push(StandingRail {
-                working,
+                running,
                 rows: top..bottom,
                 standing,
                 focused,
@@ -9471,7 +9477,7 @@ fn render_session_surface(
                 binding_label(&CommandId::RequestInterrupt),
                 state
                     .shimmer_clock
-                    .frame(context.state.label(), state.spinner_frame),
+                    .frame(&context.state.label(), state.spinner_frame),
                 theme,
                 truecolor,
             );
@@ -10014,9 +10020,9 @@ fn working_indicator_line(
         .map(|since| working_elapsed(since, SessionTimestamp(now)));
     // Interrupting a Monitoring Session stops its Watches and nothing else,
     // so the gesture is offered as stopping them.
-    let monitoring = context.state == WorkingState::Monitoring;
+    let stops_watches = context.state.stops_watches();
     let guidance = context.interrupt.map(|interrupt| {
-        shaman_client_model::keys::interrupt_guidance(interrupt, monitoring, interrupt_binding)
+        shaman_client_model::keys::interrupt_guidance(interrupt, stops_watches, interrupt_binding)
     });
     let metadata = match (elapsed, guidance) {
         (None, None) => String::new(),
@@ -11253,6 +11259,7 @@ mod tests {
             pending_approvals_revision: crate::protocol::SessionRevision(0),
             watches: Vec::new(),
             waiting_on_subagents: None,
+            running_subagents: 0,
             current_model: None,
             subagent_usage: None,
             total_cost: None,
@@ -11693,6 +11700,7 @@ mod tests {
                     pending_approvals_revision: crate::protocol::SessionRevision(0),
                     watches: Vec::new(),
                     waiting_on_subagents: None,
+                    running_subagents: 0,
                     current_model: None,
                     subagent_usage: None,
                     total_cost: None,
@@ -11786,6 +11794,7 @@ mod tests {
                     pending_approvals_revision: crate::protocol::SessionRevision(0),
                     watches: Vec::new(),
                     waiting_on_subagents: None,
+                    running_subagents: 0,
                     current_model: None,
                     subagent_usage: None,
                     total_cost: None,

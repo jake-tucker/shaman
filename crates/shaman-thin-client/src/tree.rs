@@ -1241,9 +1241,14 @@ fn provider_of(
 
 /// How many of the entries `below`, as [`depth_first`] walks them, work now.
 fn working_count(below: &[(u32, &SubagentTreeEntry)]) -> usize {
+    below.iter().filter(|(_, entry)| entry.is_working()).count()
+}
+
+/// How many of the entries `below` are Monitoring now.
+fn monitoring_count(below: &[(u32, &SubagentTreeEntry)]) -> usize {
     below
         .iter()
-        .filter(|(_, entry)| !entry.unanswered && entry.status == ActivityStatus::Active)
+        .filter(|(_, entry)| entry.is_monitoring())
         .count()
 }
 
@@ -1255,11 +1260,14 @@ fn key(entry: &SubagentTreeEntry) -> Key<'_> {
     (entry.origin.as_deref(), entry.session_id)
 }
 
-/// The Sessions whose branch holds work still going: every working Subagent
-/// and each Session above it, each known by its Origin and identity, so one
-/// of a Remote's never lends its work to one of this Server's sharing its
-/// identity.
-fn live_branches(tree: &SubagentTreeSnapshot) -> HashSet<Key<'_>> {
+/// The Sessions whose branch holds an entry `going` says is: every such
+/// Subagent and each Session above it, each known by its Origin and identity,
+/// so one of a Remote's never lends its work to one of this Server's sharing
+/// its identity.
+fn branches_with(
+    tree: &SubagentTreeSnapshot,
+    going: fn(&SubagentTreeEntry) -> bool,
+) -> HashSet<Key<'_>> {
     let parents = tree
         .subagents
         .iter()
@@ -1272,7 +1280,7 @@ fn live_branches(tree: &SubagentTreeSnapshot) -> HashSet<Key<'_>> {
         .collect::<HashMap<_, _>>();
     let mut live = HashSet::new();
     for entry in &tree.subagents {
-        if entry.unanswered || entry.status != ActivityStatus::Active {
+        if !going(entry) {
             continue;
         }
         // A Session already marked had those above it marked with it, which
@@ -1291,11 +1299,13 @@ fn live_branches(tree: &SubagentTreeSnapshot) -> HashSet<Key<'_>> {
 /// Every entry beneath the top-level Session of `tree` depth-first, with how
 /// deep it stands: each Subagent after the Session that spawned it and its
 /// own after it. Among siblings a branch with work going anywhere in it comes
-/// first, and within each the most recently spawned, so the hierarchy is
+/// first, then one with a Subagent Monitoring, and within each the most
+/// recently spawned, so the hierarchy is
 /// never broken to bring work forward. An entry hanging beneath no Session
 /// of the tree is passed over.
 fn depth_first(tree: &SubagentTreeSnapshot) -> Vec<(u32, &SubagentTreeEntry)> {
-    let live = live_branches(tree);
+    let live = branches_with(tree, SubagentTreeEntry::is_working);
+    let monitoring = branches_with(tree, SubagentTreeEntry::is_monitoring);
     let mut children: HashMap<Key<'_>, Vec<&SubagentTreeEntry>> = HashMap::new();
     for entry in &tree.subagents {
         children
@@ -1306,7 +1316,8 @@ fn depth_first(tree: &SubagentTreeSnapshot) -> Vec<(u32, &SubagentTreeEntry)> {
     for siblings in children.values_mut() {
         siblings.sort_by_key(|entry| {
             (
-                std::cmp::Reverse(live.contains(&(entry.origin.as_deref(), entry.session_id))),
+                std::cmp::Reverse(live.contains(&key(entry))),
+                std::cmp::Reverse(monitoring.contains(&key(entry))),
                 std::cmp::Reverse(entry.spawn_order),
             )
         });
@@ -1387,7 +1398,11 @@ pub(crate) fn sheet(
         open: top_reference == open,
         session: Some(top_reference),
         depth: 0,
-        marker: top.status.map(Tone::from),
+        marker: if top.is_monitoring() {
+            Some(Tone::Running)
+        } else {
+            top.status.map(Tone::from)
+        },
         title: top.title.clone(),
         // The top-level Session names where it works where any Subagent of
         // the tree works elsewhere.
@@ -1407,14 +1422,22 @@ pub(crate) fn sheet(
             waits_on: top
                 .waits()
                 .map(|said| waits_on(state, top.session_id, said)),
-            working: top.status == Some(ActivityStatus::Active),
+            working: top.is_working(),
             worked_ms: top.worked_ms,
             working_since: top.own_working_since,
-            monitoring: top.monitoring_since.is_some(),
+            monitoring_since: top.monitoring_since,
         })
     }];
     let below = depth_first(tree);
-    let (count, working) = (below.len(), working_count(&below));
+    let count = below.len();
+    let running = [
+        (working_count(&below), "working"),
+        (monitoring_count(&below), "monitoring"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, word)| format!("{count} {word}"))
+    .collect::<Vec<_>>();
     rows.extend(
         below
             .into_iter()
@@ -1422,10 +1445,10 @@ pub(crate) fn sheet(
     );
     SubagentTree {
         title: SUBAGENTS.to_owned(),
-        count: Some(if working > 0 {
-            format!("{count} · {working} working")
-        } else {
+        count: Some(if running.is_empty() {
             count.to_string()
+        } else {
+            format!("{count} · {}", running.join(", "))
         }),
         loading: None,
         failed: None,
@@ -1485,11 +1508,16 @@ fn subagent_row(
             stop: None,
         };
     }
-    let working = entry.status == ActivityStatus::Active;
+    let working = entry.is_working();
+    let monitoring = entry.is_monitoring();
     TreeRow {
         id,
         depth,
-        marker: Some(entry.status.into()),
+        marker: Some(if monitoring {
+            Tone::Running
+        } else {
+            entry.status.into()
+        }),
         title: entry.title.clone(),
         place,
         line: Some(
@@ -1500,8 +1528,10 @@ fn subagent_row(
         ),
         note,
         open,
-        stop: (working && session.is_some() && stoppable(state, tree, heading, entry, pairings))
-            .then(|| STOP.to_owned()),
+        stop: ((working || monitoring)
+            && session.is_some()
+            && stoppable(state, tree, heading, entry, pairings))
+        .then(|| STOP.to_owned()),
         session,
         ..slot(Slot {
             waits_on: entry
@@ -1510,7 +1540,7 @@ fn subagent_row(
             working,
             worked_ms: entry.worked_ms,
             working_since: entry.working_since,
-            monitoring: entry.monitoring_since.is_some(),
+            monitoring_since: entry.monitoring_since,
         })
     }
 }
@@ -1554,7 +1584,7 @@ struct Slot {
     working: bool,
     worked_ms: Option<u64>,
     working_since: Option<SessionTimestamp>,
-    monitoring: bool,
+    monitoring_since: Option<SessionTimestamp>,
 }
 
 /// What the entry of the Session `session_id` says it waits on, where it
@@ -1583,8 +1613,8 @@ fn waits_on(state: &TreeState, session_id: SessionId, said: Waiting) -> String {
 
 /// An entry's right-hand slot: that it needs the reader; or, while it works,
 /// the instant its time counts up from, as long before the work now going
-/// as its earlier work took; or that a settled one is monitoring; or how
-/// long it worked.
+/// as its earlier work took; or that a settled one is Monitoring, and the
+/// instant it has been since; or how long it worked.
 fn slot(slot: Slot) -> TreeRow {
     let needs_you = slot.waits_on.is_some();
     let (trailing, since) = if let Some(waits_on) = slot.waits_on {
@@ -1598,8 +1628,8 @@ fn slot(slot: Slot) -> TreeRow {
                 ))
             }),
         )
-    } else if slot.monitoring {
-        (Some("monitoring".to_owned()), None)
+    } else if let Some(since) = slot.monitoring_since {
+        (Some("Monitoring".to_owned()), Some(instant(since)))
     } else {
         (slot.worked_ms.map(humanized_duration), None)
     };

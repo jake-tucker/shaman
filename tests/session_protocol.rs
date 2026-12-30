@@ -841,6 +841,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
         pending_approvals_revision: shaman::protocol::SessionRevision(0),
         watches: Vec::new(),
         waiting_on_subagents: None,
+        running_subagents: 0,
         current_model: None,
         subagent_usage: Some(UsageTotal {
             fresh_input_tokens: Some(2_000),

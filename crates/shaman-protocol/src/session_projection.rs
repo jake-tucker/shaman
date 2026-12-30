@@ -264,6 +264,9 @@ impl ValidatedChanges {
                 SessionChange::SessionWatchesChanged { watches } => {
                     next.watches.clone_from(watches);
                 }
+                SessionChange::SessionRunningSubagentsChanged { running_subagents } => {
+                    next.running_subagents = *running_subagents;
+                }
                 SessionChange::SessionWaitingOnSubagentsChanged {
                     waiting_on_subagents,
                 } => {
@@ -813,6 +816,7 @@ impl<'a> Validation<'a> {
             | SessionChange::SessionWorkingChanged { .. }
             | SessionChange::SessionMonitoringChanged { .. }
             | SessionChange::SessionWatchesChanged { .. }
+            | SessionChange::SessionRunningSubagentsChanged { .. }
             | SessionChange::SessionWaitingOnSubagentsChanged { .. }
             | SessionChange::WorkspaceChanged { .. }
             | SessionChange::Moved { .. }
@@ -2110,6 +2114,7 @@ mod tests {
             pending_approvals_revision: crate::SessionRevision(0),
             watches: Vec::new(),
             waiting_on_subagents: None,
+            running_subagents: 0,
             current_model: None,
             subagent_usage: None,
             total_cost: None,

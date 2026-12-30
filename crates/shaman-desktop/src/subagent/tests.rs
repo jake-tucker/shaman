@@ -969,12 +969,67 @@ fn aside_unified_list_walks_with_list_keys_opens_stops_and_esc_returns_to_compos
     }
 }
 
+/// A settled Subagent whose Watches run on reads in the Aside as a working one does but for its words, the Session
+/// above it says how many it waits for, and each can be stopped.
+#[test]
+fn a_monitoring_subagent_reads_as_a_working_one_does_and_is_counted_and_stopped() {
+    let mut rt = opened().rt;
+    let mut replies = running(&mut rt);
+    pose(&mut rt, "subagent-monitoring");
+
+    assert_eq!(
+        text_of(&rt, "working-indicator-label"),
+        "Waiting for 2 subagents"
+    );
+    assert_eq!(text_of(&rt, "aside-subagents-active"), "(2 monitoring)");
+
+    let open = rt.state.model.open().route().expect("a Session is open");
+    let shaman_client_model::subagent_tree::SubagentTreeStatus::Ready(tree) = rt
+        .state
+        .model
+        .subagent_tree()
+        .status(open, std::time::Instant::now())
+    else {
+        panic!("the tree has arrived");
+    };
+    let entries = tree
+        .depth_first()
+        .iter()
+        .map(|entry| SessionReference::new(Origin::Local, entry.node.session_id))
+        .collect::<Vec<_>>();
+    let [scout, tracer, verifier] = &entries[..] else {
+        panic!("the tree holds three Subagents: {entries:?}");
+    };
+    let said = |rt: &Runtime<Window>, reference| {
+        said_by(rt, &aside::entry_key(reference)).unwrap_or_default()
+    };
+    let monitoring = said(&rt, scout);
+    assert!(monitoring.contains("Monitoring 31m"), "{monitoring:?}");
+    let failed = said(&rt, tracer);
+    assert!(
+        failed.contains("Failed") && failed.contains("Monitoring 2m"),
+        "one that failed says so still: {failed:?}"
+    );
+    let settled = said(&rt, verifier);
+    assert!(!settled.contains("Monitoring"), "{settled:?}");
+
+    secondary_press(&mut rt, &aside::entry_key(scout));
+    assert_eq!(
+        popup_items(&rt),
+        vec![(aside::STOP_SUBAGENT.1.to_owned(), true)]
+    );
+    rt.resolve_popup(Some(aside::STOP_SUBAGENT.0)).unwrap();
+    rt.frame(0.0);
+    assert_eq!(interrupts(&mut replies), vec![scout.clone()]);
+}
+
 #[test]
 fn subagent_debug_scenes_draw_cleanly() {
     for scene in [
         "subagent-session",
         "subagent-intervention",
         "subagent-picker",
+        "subagent-monitoring",
         "sidekick-subagent-picker",
         "subagent-remote-tree",
         "subagent-remote-open",

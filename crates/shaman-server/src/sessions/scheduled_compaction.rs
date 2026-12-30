@@ -1064,6 +1064,7 @@ mod tests {
             pending_approvals_revision: SessionRevision(0),
             watches: Vec::new(),
             waiting_on_subagents: None,
+            running_subagents: 0,
             current_model: None,
             subagent_usage: None,
             total_cost: None,

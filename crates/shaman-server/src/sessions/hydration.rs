@@ -201,6 +201,7 @@ impl SessionStore {
                         .linked_pull_requests
                         .clone_from(&held.snapshot.linked_pull_requests);
                     persisted.snapshot.watches = held.snapshot.watches.clone();
+                    persisted.snapshot.running_subagents = held.snapshot.running_subagents;
                     persisted.snapshot.subagent_usage = held.snapshot.subagent_usage;
                     persisted.snapshot.total_cost = held.snapshot.total_cost;
                     persisted.snapshot.own_cost = held.snapshot.own_cost;

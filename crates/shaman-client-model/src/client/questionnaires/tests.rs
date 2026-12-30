@@ -209,6 +209,7 @@ fn make_snapshot(
         watches: Vec::new(),
         attachments: Vec::new(),
         waiting_on_subagents: None,
+        running_subagents: 0,
         current_model: None,
         queued_delegations: 0,
     }

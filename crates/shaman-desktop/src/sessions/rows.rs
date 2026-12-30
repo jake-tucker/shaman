@@ -138,6 +138,8 @@ struct Said {
     standing: Option<SessionStanding>,
     /// When the Session's active Working stretch began, so a fresh stretch restarts the Rail's fade.
     working_since: Option<SessionTimestamp>,
+    /// When it began Monitoring, likewise.
+    monitoring_since: Option<SessionTimestamp>,
     /// What the right slot says: an active row's, or when a settled row's work ended.
     slot: RightSlot,
     /// How long ago the Session last moved.
@@ -211,6 +213,7 @@ impl Said {
             checkout,
             standing,
             working_since,
+            monitoring_since: active.then(|| session.monitoring_since()).flatten(),
             slot,
             moved: words::compact_age(session.updated_at(), drawing.now),
             settled: !active,
@@ -649,9 +652,14 @@ fn badge_width(badge: Option<RowBadge>, room: BadgeRoom, kit: &Kit) -> Option<f3
 }
 
 /// A row of lines beside the Rail, which stands in the Standing's colour, or in none. While a reachable Session is
-/// Working, the Rail fades smoothly between full and half opacity; a Monitoring Rail holds steady in the same colour.
+/// Working or Monitoring, the Rail fades smoothly between full and half opacity, the same for either.
 fn railed(said: &Said, lines: El, kit: &Kit) -> El {
-    let working_rail = said.standing == Some(SessionStanding::Working) && !said.unreachable;
+    let running_since = match said.standing {
+        Some(SessionStanding::Working) => Some(said.working_since),
+        Some(SessionStanding::Monitoring) => Some(said.monitoring_since),
+        _ => None,
+    }
+    .filter(|_| !said.unreachable);
     let mut rail = el()
         .key(format!("{}-rail", said.key))
         .w(RAIL)
@@ -659,22 +667,19 @@ fn railed(said: &Said, lines: El, kit: &Kit) -> El {
         .radius(RAIL / 2.0)
         .fill(said.tone(kit).unwrap_or(kit.c.bg_base.alpha(0.0)))
         .a11y_hidden();
-    if working_rail {
+    if running_since.is_some() {
         rail = rail.sequence(
             Sequence::new(WORKING_RAIL_BEATS)
                 .repeating()
                 .fps(WORKING_RAIL_FPS),
         );
     }
-    // Key the Rail's wrapper by the active stretch of work so a fresh Working stretch restarts the fade at full
+    // Key the Rail's wrapper by the active stretch so a fresh Working or Monitoring stretch restarts the fade at full
     // strength, and stopping removes the loop track cleanly rather than keeping a cooled track on the same node.
-    let slot_key = if working_rail {
-        match said.working_since {
-            Some(since) => format!("{}-rail-working-{}", said.key, since.0),
-            None => format!("{}-rail-working", said.key),
-        }
-    } else {
-        format!("{}-rail-steady", said.key)
+    let slot_key = match running_since {
+        Some(Some(since)) => format!("{}-rail-working-{}", said.key, since.0),
+        Some(None) => format!("{}-rail-working", said.key),
+        None => format!("{}-rail-steady", said.key),
     };
     let rail_slot = el()
         .key(format!("{}-rail-slot", said.key))
@@ -706,7 +711,7 @@ fn railed(said: &Said, lines: El, kit: &Kit) -> El {
 /// or an age. Resting the pointer on it shows its card.
 fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
     let mark = match (said.standing, said.tone(kit)) {
-        (Some(SessionStanding::Working), Some(color)) => {
+        (Some(SessionStanding::Working | SessionStanding::Monitoring), Some(color)) => {
             Spinner::new().size(12.0).color(color).build(kit)
         }
         (_, Some(color)) => el().size(8.0, 8.0).radius(4.0).fill(color),

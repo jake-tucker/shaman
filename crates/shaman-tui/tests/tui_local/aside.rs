@@ -2006,10 +2006,10 @@ fn the_top_level_entry_wears_its_own_marker_and_time_beneath_its_title() {
     assert!(application.wants_spinner());
 }
 
-/// A settled Subagent whose Watches outlive it keeps the Marker it settled
-/// with and says **monitoring** where its time would stand, and the settled
-/// top-level Session Monitoring through it says so alike — both standing at
-/// their times again once the Watches settle.
+/// A settled Subagent whose Watches outlive it moves as a Working one does and
+/// says **Monitoring** and for how long where its time would stand, and the
+/// settled top-level Session Monitoring through it says so alike — both
+/// standing at their outcomes and times again once the Watches settle.
 #[test]
 fn a_monitoring_subagent_and_the_top_level_monitoring_through_it_say_so_in_their_times_place() {
     let workspace = workspace_dir();
@@ -2030,30 +2030,28 @@ fn a_monitoring_subagent_and_the_top_level_monitoring_through_it_say_so_in_their
 
     let explore = entry_lines(&application, "Explore");
     assert!(
-        explore[0].starts_with("└ ✓ ") && explore[1].ends_with(" monitoring"),
-        "the settled marker stays, and monitoring stands in its time's place: {explore:?}"
+        explore[0].contains(" ⠋ ") && explore[1].ends_with(" Monitoring 20s"),
+        "it wears the working marker, and says Monitoring in its time's place: {explore:?}"
     );
     assert!(
-        !aside_row(&application, "Plan").contains("monitoring"),
+        !entry_lines(&application, "Plan")
+            .iter()
+            .any(|line| line.contains("Monitoring")),
         "only the subagent whose session is monitoring says so"
     );
     let rows = aside_rows(&application, WIDTH);
     assert_eq!(
         rows[1..3],
-        ["✓ Map every seam", "│ Claude · opus            monitoring"],
-        "the settled top-level entry keeps its outcome and says monitoring where its \
-         time would stand, as a subagent's does: {rows:#?}"
+        ["⠋ Map every seam", "│ Claude · opus        Monitoring 20s"],
+        "the settled top-level entry says so as a subagent's does: {rows:#?}"
     );
     advance_session_clock(&now, 5_000);
     assert_eq!(
         aside_rows(&application, WIDTH)[2],
-        "│ Claude · opus            monitoring",
-        "nothing of it ticks while it only monitors"
+        "│ Claude · opus        Monitoring 25s",
+        "its time counts as a working one's does"
     );
-    assert!(
-        !application.wants_spinner(),
-        "nothing in the tree works, so nothing spins"
-    );
+    assert!(application.wants_spinner(), "so it arms the tick");
 
     change(
         &mut application,

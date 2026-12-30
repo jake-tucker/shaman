@@ -153,7 +153,7 @@ pub(super) struct WorkingIndicatorSlotContext {
 impl WorkingIndicatorSlotContext {
     pub(super) fn label(&self) -> std::borrow::Cow<'static, str> {
         match &self.stilled_remote {
-            None => std::borrow::Cow::Borrowed(self.state.label()),
+            None => self.state.label(),
             Some(remote) => std::borrow::Cow::Owned(shaman_client_model::working::stilled_label(
                 self.state,
                 self.watching.as_deref(),

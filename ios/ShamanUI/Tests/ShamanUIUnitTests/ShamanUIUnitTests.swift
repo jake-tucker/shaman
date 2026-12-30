@@ -1901,7 +1901,7 @@ private final class CountedSession: OpenedSession {
     #expect(indexer.dimmed && indexer.session == nil && indexer.stop == nil)
     #expect(indexer.line == "Indexer · not answering")
     #expect(row("Map the lock's callers")?.note == "Update workstation to open this here")
-    #expect(tree.count == "10 · 5 working")
+    #expect(tree.count == "10 · 5 working, 1 monitoring")
     #expect(lights.trailing == "Needs approval", "what waits there is said, though nothing of it is acted on here")
   }
 

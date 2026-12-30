@@ -1357,6 +1357,7 @@ impl ClientModel {
             watches: Vec::new(),
             attachments: self.drafts.uploaded(&provisional.prompt().attachments),
             waiting_on_subagents: None,
+            running_subagents: 0,
             current_model: None,
             queued_delegations: 0,
         })

@@ -246,7 +246,7 @@ impl ClientModel {
             .map(|e| e.status)
             .or_else(|| latest_turn_activity_status(snapshot));
 
-        let marker = if working {
+        let marker = if working || monitoring {
             WorkStanding::Running
         } else {
             latest_status
@@ -518,8 +518,8 @@ impl ClientModel {
         self.subagent_picker.reconcile(&working);
     }
 
-    /// Whether `target`, a working Subagent, can be stopped from the Aside or
-    /// picker right now.
+    /// Whether `target`, a working or Monitoring Subagent, can be stopped from
+    /// the Aside or picker right now.
     pub fn can_stop_entry(&self, target: &SessionReference) -> bool {
         if self.acts_on_origin_are_refused(&target.origin) {
             return false;
@@ -685,6 +685,7 @@ mod tests {
             watches: Vec::new(),
             attachments: Vec::new(),
             waiting_on_subagents: None,
+            running_subagents: 0,
             current_model: None,
             queued_delegations: 0,
         }

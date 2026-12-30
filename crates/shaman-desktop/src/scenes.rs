@@ -1043,6 +1043,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("subagent-picker", |w| {
         pose_subagent_tree(w, SubagentScenePose::TopLevelPicker);
     }),
+    // A settled Session waiting on the Watches its settled Subagents left running: each Monitoring in the Subagents
+    // Section, one of them having failed, over one with nothing left running.
+    ("subagent-monitoring", |w| {
+        pose_subagent_tree(w, SubagentScenePose::Monitoring);
+    }),
     // A Sidekick's Session with its Subagents in the Aside, as any Session's are, and the Subagent Picker docked over
     // the composer; the Session it began stands in the Sidebar as a row of its own.
     ("sidekick-subagent-picker", |w| {
@@ -4889,6 +4894,7 @@ enum SubagentScenePose {
     GrandchildIntervention,
     TopLevelPicker,
     ReadingBack,
+    Monitoring,
 }
 
 /// Poses a nested Subagent tree (`top` -> `scout` -> `tracer`, plus settled `verifier`) for visual inspection.
@@ -4942,6 +4948,37 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
     };
 
     match pose {
+        SubagentScenePose::Monitoring => {
+            let now = window.session_clock.now().0;
+            let ago = |ms| Some(shaman_protocol::SessionTimestamp(now.saturating_sub(ms)));
+            let since = ago(31 * 60_000);
+            tree.top_level.status = Some(shaman_protocol::ActivityStatus::Completed);
+            tree.top_level.working_since = None;
+            tree.top_level.own_working_since = None;
+            tree.top_level.monitoring_since = since;
+            let [scout, tracer, _] = &mut tree.subagents[..] else {
+                unreachable!("the tree holds three Subagents");
+            };
+            for (entry, status, since) in [
+                (scout, shaman_protocol::ActivityStatus::Completed, since),
+                (
+                    tracer,
+                    shaman_protocol::ActivityStatus::Failed,
+                    ago(2 * 60_000),
+                ),
+            ] {
+                entry.status = status;
+                entry.working_since = None;
+                entry.needs_intervention = false;
+                entry.monitoring_since = since;
+            }
+            let mut snapshot = fixtures::snapshot(&top, TITLES[0]);
+            fixtures::settled_conversation(&mut snapshot, 3);
+            snapshot.session.monitoring_since = since;
+            snapshot.running_subagents = 2;
+            fixtures::open(window, snapshot);
+            fixtures::subagent_tree(window, top_ref, tree);
+        }
         SubagentScenePose::ChildOpen => {
             let mut snapshot = fixtures::snapshot(&scout, "Inspect the Aside tree");
             snapshot.session.status = shaman_protocol::SessionStatus::Active;

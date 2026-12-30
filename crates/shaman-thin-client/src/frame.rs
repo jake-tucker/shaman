@@ -13,11 +13,11 @@ use std::{
 use shaman_client_model::{
     remote_access::{self, AboveCeiling},
     subagent_picker::queued_words,
+    working::monitored_subject,
 };
 use shaman_protocol::{
-    Activity, ActivityStatus, CheckoutKind, CheckoutRevision, PromptDelivery, PromptId,
-    PromptStatus, PromptWithdrawal, SessionId, SessionSnapshot, SessionStatus, SessionTimestamp,
-    WatchSummary,
+    Activity, CheckoutKind, CheckoutRevision, PromptDelivery, PromptId, PromptStatus,
+    PromptWithdrawal, SessionSnapshot, SessionStatus, SessionTimestamp, waiting_for_subagents,
 };
 
 use crate::{
@@ -166,15 +166,16 @@ impl From<shaman_protocol::SessionWatches> for WatchList {
 pub struct Bar {
     pub kind: BarKind,
     /// "Working", "Monitoring", "Approval waiting" or "Questionnaire
-    /// waiting", or, while the Agent only waits on its Subagents, which:
-    /// "Waiting on 2 subagents", "Waiting on Explorer"; or who beneath it
+    /// waiting", or, while the Agent only waits on its Subagents, for how
+    /// many: "Waiting for 2 subagents"; or who beneath it
     /// needs the reader: "Explorer needs approval", "Explorer needs an
     /// answer", "Explorer needs you", "2 subagents need you".
     pub words: String,
     /// When the work began, as its Server gave it, which Swift counts the
     /// elapsed time from: none while an Intervention waits.
     pub since: Option<SystemTime>,
-    /// What a Monitoring Session waits on: its one Watch, or how many.
+    /// What a Session Monitoring for a Watch of its own waits on: its one
+    /// Watch, or how many, and how many Subagents run beneath it.
     pub watching: Option<String>,
     /// The tap that stops it, and on a Subagent's Session whatever it
     /// delegated; none where a Subagent cannot be stopped alone.
@@ -1018,13 +1019,13 @@ fn bar(snapshot: &SessionSnapshot, stops_work: bool) -> Option<Bar> {
         )
     } else {
         let since = snapshot.monitoring_since()?;
-        (
-            BarKind::Monitoring,
-            "Monitoring".to_owned(),
-            since,
-            watching(&snapshot.watches),
-            true,
-        )
+        let (words, watching) = if snapshot.monitors_only_subagents() {
+            let words = waiting_for_subagents(snapshot.running_subagents);
+            (words.into_owned(), None)
+        } else {
+            ("Monitoring".to_owned(), monitored_subject(snapshot))
+        };
+        (BarKind::Monitoring, words, since, watching, true)
     };
     Some(Bar {
         kind,
@@ -1038,48 +1039,12 @@ fn bar(snapshot: &SessionSnapshot, stops_work: bool) -> Option<Bar> {
 
 /// What a Working Session's bar says: "Working", or, once its Turn has
 /// settled with Subagents still at work or while its Turn's only work is its
-/// Agent's wait on them, which it waits on: the one by its name, several by
-/// how many.
+/// Agent's wait on them, that it waits for them, and for how many.
 fn working_words(snapshot: &SessionSnapshot) -> String {
     if snapshot.session.status == SessionStatus::Active && !snapshot.only_waiting_on_subagents() {
         return "Working".to_owned();
     }
-    let mut seen = Vec::<SessionId>::new();
-    let working = snapshot
-        .activities
-        .iter()
-        .filter_map(|activity| match activity {
-            Activity::Subagent {
-                status: ActivityStatus::Active,
-                session_id,
-                name,
-                ..
-            } => Some((*session_id, name)),
-            _ => None,
-        })
-        .filter(|(session_id, _)| {
-            let new = !seen.contains(session_id);
-            seen.push(*session_id);
-            new
-        })
-        .map(|(_, name)| name.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>();
-    match working.as_slice() {
-        [one] if !one.is_empty() => format!("Waiting on {one}"),
-        [_] => "Waiting on 1 subagent".to_owned(),
-        [] => "Waiting on subagents".to_owned(),
-        several => format!("Waiting on {} subagents", several.len()),
-    }
-}
-
-/// What a Monitoring Session waits on, as the Working Indicator names it:
-/// its one Watch by its description, or several by how many.
-fn watching(watches: &[WatchSummary]) -> Option<String> {
-    match watches {
-        [] => None,
-        [watch] => Some(watch.description.clone()),
-        several => Some(format!("{} watches", several.len())),
-    }
+    waiting_for_subagents(snapshot.running_subagents).into_owned()
 }
 
 /// The Prompts queued for after the working Turn, oldest first, and then

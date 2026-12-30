@@ -168,7 +168,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 187;
+pub const PROTOCOL_VERSION: u32 = 188;
 
 /// The first protocol version whose issue listings take
 /// [`IssueFilter::mentions`] and [`IssueFilter::sort`]: a Server speaking an
@@ -252,7 +252,9 @@ pub use references::*;
 pub use relay::*;
 pub use remote_url::RemoteUrl;
 pub use source_control::*;
-pub use standing::{SessionStanding, StandingReading, Waiting};
+pub use standing::{
+    SessionStanding, StandingReading, Waiting, counted_subagents, waiting_for_subagents,
+};
 pub use usage_metrics::*;
 pub use visual_preview::*;
 pub use workflows::*;
@@ -7879,6 +7881,32 @@ macro_rules! waits_in_tree {
 }
 waits_in_tree!(SubagentTreeTopLevel, SubagentTreeEntry);
 
+impl SubagentTreeEntry {
+    /// Whether its own work goes on now, as far as its Server is heard.
+    pub fn is_working(&self) -> bool {
+        !self.unanswered && self.status == ActivityStatus::Active
+    }
+
+    /// Whether its own work has settled with Watches still holding it, or a
+    /// Session beneath it, as far as its Server is heard.
+    pub fn is_monitoring(&self) -> bool {
+        !self.unanswered && self.status != ActivityStatus::Active && self.monitoring_since.is_some()
+    }
+}
+
+impl SubagentTreeTopLevel {
+    /// Whether its own work goes on now.
+    pub fn is_working(&self) -> bool {
+        self.status == Some(ActivityStatus::Active)
+    }
+
+    /// Whether its own work has settled with Watches still holding it, or a
+    /// Session beneath it.
+    pub fn is_monitoring(&self) -> bool {
+        !self.is_working() && self.monitoring_since.is_some()
+    }
+}
+
 /// One change to a tree after its snapshot. An entry never moves: a spawn
 /// joins its spawner's Subagents last, and nothing else reorders them.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -9069,6 +9097,11 @@ pub struct WatchSummary {
     /// say (added at protocol 145).
     #[serde(default)]
     pub kind: WatchKind,
+    /// Whether it is a Subagent's, somewhere beneath the Session told of it,
+    /// rather than that Session's own (added at protocol 188): one told of by
+    /// a Server that did not say reads as its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -9128,6 +9161,13 @@ pub struct SessionSnapshot {
     /// them, so they ride the Session's own stream and no listing.
     #[serde(default)]
     pub watches: Vec<WatchSummary>,
+    /// How many Subagents beneath this Session, at any depth and on any
+    /// Server, work or are Monitoring now: those the Subagent tree's entries
+    /// say so of. Derived by the server beside [`Self::watches`], which leave
+    /// out those of a Subagent on a Remote, and never stored. None on one told
+    /// of by a Server older than protocol 188, which did not count them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub running_subagents: usize,
     /// What the server stores for every Attachment this Session's Prompts
     /// and Messages bind, once each and ordered by id, so a client describes
     /// an Attachment beneath the Message binding it from the snapshot alone.
@@ -9294,6 +9334,14 @@ impl SessionSnapshot {
     /// carried by the Session itself.
     pub const fn monitoring_since(&self) -> Option<SessionTimestamp> {
         self.session.monitoring_since
+    }
+
+    /// Whether this Session is Monitoring for its Subagents alone: some of
+    /// them run, and no holding Watch is its own.
+    pub fn monitors_only_subagents(&self) -> bool {
+        self.monitoring_since().is_some()
+            && self.running_subagents > 0
+            && self.watches.iter().all(|watch| watch.subagent)
     }
 
     /// Whether the only work open in this Session's current Turn is its
@@ -9523,6 +9571,12 @@ pub enum SessionChange {
     /// see start.
     SessionWatchesChanged {
         watches: Vec<WatchSummary>,
+    },
+    /// How many Subagents beneath the Session work or are Monitoring now,
+    /// derived by the server as any of them begins or stops; see
+    /// [`SessionSnapshot::running_subagents`].
+    SessionRunningSubagentsChanged {
+        running_subagents: usize,
     },
     /// The Turn in which the Session's Agent now waits on its Subagents, or
     /// `None` once no such wait is open: set by the server as a

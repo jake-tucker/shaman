@@ -318,6 +318,7 @@ impl SessionRecord {
                     description: format!("Watching pull request #{}", watch.pull_request.number),
                     started_at: watch.holding_since?,
                     kind: WatchKind::PullRequest,
+                    subagent: false,
                 })
             })
             .chain(
@@ -1490,7 +1491,7 @@ mod tests {
         {
             let state = store.state.lock().unwrap();
             assert!(state.own_watches(session_id).is_empty());
-            let told = state.subtree_watches(session_id);
+            let told = state.subtree_watches(&state.subtree(session_id));
             assert_eq!(told.len(), 1);
             assert_eq!(told[0].kind, WatchKind::PullRequest);
             assert_eq!(told[0].description, "Watching pull request #7");
